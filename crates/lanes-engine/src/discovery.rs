@@ -5,9 +5,10 @@
 //! changes. A starting app asks everyone to answer right away (`query`), and a quitting app says
 //! goodbye (`bye`) so it disappears immediately. Peers not heard from for 5 s are dropped.
 //!
-//! Some networks drop broadcasts (guest Wi-Fi, mesh systems, other subnets). Addresses in
-//! `direct` (e.g. the PC this copy of Lanes was downloaded from) get every beacon unicast with
-//! `query` set, so they answer each time and both sides keep seeing each other.
+//! Some networks drop broadcasts in one direction (Wi-Fi access points often don't pass them on
+//! to wireless clients). So every PC we've heard from also gets our beacons directly: if either
+//! side's broadcasts get through, both see each other. Addresses in `direct` (PCs on another
+//! subnet) are asked directly from the start, with `query` set so they answer.
 //!
 //! The beacon carries the PC's certificate fingerprint; connecting pins it, so a spoofed beacon
 //! can't impersonate a paired PC.
@@ -58,6 +59,8 @@ pub struct Peer {
     pub sharing: bool,
     pub version: String,
     pub last_seen: Instant,
+    /// Where its beacons come from (its discovery socket), for answering directly.
+    pub discovery: SocketAddr,
 }
 
 pub type PeerTable = Arc<Mutex<BTreeMap<Fingerprint, Peer>>>;
@@ -139,6 +142,18 @@ impl Discovery {
             }
         };
 
+        // PCs we've heard from get our beacon directly too (see the module docs).
+        let send_known = |b: &Beacon| {
+            let bytes = serde_json::to_vec(b).expect("beacon serializes");
+            let known: Vec<SocketAddr> = peers.lock().expect("lock").values().map(|p| p.discovery).collect();
+            let socket = &socket;
+            async move {
+                for t in known {
+                    let _ = socket.send_to(&bytes, t).await;
+                }
+            }
+        };
+
         let hello = beacon(&me.borrow(), true, false);
         send_all(&hello).await;
         send_direct(&hello).await;
@@ -150,6 +165,7 @@ impl Discovery {
                     let b = beacon(&me.borrow(), false, false);
                     send_all(&b).await;
                     send_direct(&b).await;
+                    send_known(&b).await;
                     let now = Instant::now();
                     let mut t = peers.lock().expect("lock");
                     let before = t.len();
@@ -163,6 +179,7 @@ impl Discovery {
                     if changed.is_err() { break }
                     let b = beacon(&me.borrow(), false, false);
                     send_all(&b).await;
+                    send_known(&b).await;
                 }
                 r = socket.recv_from(&mut buf) => {
                     let Ok((n, from)) = r else { continue };
@@ -178,8 +195,14 @@ impl Discovery {
                         let reply = serde_json::to_vec(&beacon(&me.borrow(), false, false)).expect("beacon serializes");
                         let _ = socket.send_to(&reply, from).await;
                     }
+                    let new = !peers.lock().expect("lock").contains_key(&id) && !b.bye;
                     if update(&peers, id, &b, from) {
                         on_change();
+                    }
+                    if new {
+                        // Answer a newcomer right away, so it doesn't depend on our broadcasts.
+                        let reply = serde_json::to_vec(&beacon(&me.borrow(), false, false)).expect("beacon serializes");
+                        let _ = socket.send_to(&reply, from).await;
                     }
                 }
                 _ = shutdown.changed() => if *shutdown.borrow() { break },
@@ -188,6 +211,7 @@ impl Discovery {
         let bye = beacon(&me.borrow(), false, true);
         send_all(&bye).await;
         send_direct(&bye).await;
+        send_known(&bye).await;
         Ok(())
     }
 }
@@ -206,6 +230,7 @@ fn update(peers: &PeerTable, id: Fingerprint, b: &Beacon, from: SocketAddr) -> b
         sharing: b.sharing,
         version: b.version.clone(),
         last_seen: Instant::now(),
+        discovery: from,
     };
     let changed =
         t.get(&id).is_none_or(|old| (&old.name, old.address, old.sharing) != (&peer.name, peer.address, peer.sharing));
@@ -316,6 +341,24 @@ mod tests {
         assert!(snapshot(&a.peers).is_empty());
         a.stop.send(true).unwrap();
         a.task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn one_way_broadcast_is_enough_for_both() {
+        // Only A's beacons reach B (B's "broadcasts" go nowhere), like a Wi-Fi network that
+        // doesn't pass broadcasts on to the Mac. Both must still see each other, and keep doing so.
+        let (sa, sb) = (bind("127.0.0.1:0".parse().unwrap()).unwrap(), bind("127.0.0.1:0".parse().unwrap()).unwrap());
+        let pb = sb.local_addr().unwrap();
+        let a = start(sa, 1, "Windows PC", vec![pb]);
+        let b = start(sb, 2, "MacBook", vec![]);
+        eventually("B sees A", || snapshot(&b.peers).iter().any(|p| p.name == "Windows PC")).await;
+        eventually("A sees B", || snapshot(&a.peers).iter().any(|p| p.name == "MacBook")).await;
+        tokio::time::sleep(PEER_TTL + Duration::from_millis(500)).await;
+        assert_eq!(snapshot(&a.peers).len(), 1, "B keeps answering A directly");
+        for n in [a, b] {
+            n.stop.send(true).unwrap();
+            n.task.await.unwrap().unwrap();
+        }
     }
 
     #[tokio::test]
