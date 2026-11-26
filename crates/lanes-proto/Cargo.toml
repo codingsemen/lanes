@@ -1,0 +1,9 @@
+[package]
+name = "lanes-proto"
+description = "Lanes wire protocol: control messages, framing, video packetization with FEC."
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+postcard = { version = "1", default-features = false, features = ["use-std"] }

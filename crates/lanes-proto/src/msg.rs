@@ -1,0 +1,185 @@
+//! Control messages on the reliable stream. Each message is `u32 LE length` + postcard body.
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+pub const PROTOCOL_VERSION: u16 = 2;
+/// Upper bound for one control message; protects against garbage lengths.
+pub const MAX_MESSAGE: usize = 64 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClientMsg {
+    Hello(Hello),
+    Input(InputEvent),
+    /// The client lost data and needs an IDR frame to resume decoding.
+    RequestKeyframe {
+        desktop: u8,
+    },
+    Ping {
+        client_time_us: u64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hello {
+    pub protocol: u16,
+    pub client_name: String,
+    pub desktops: Vec<DesktopRequest>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesktopRequest {
+    /// 1-based desktop number chosen by the client.
+    pub desktop: u8,
+    /// Host display to stream (0 = left-most).
+    pub source_display: u32,
+    pub fps: u32,
+    pub bitrate_kbps: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HostMsg {
+    /// The client is new to this host; its user must allow it. Both sides show `code`.
+    PairingRequired {
+        code: u32,
+    },
+    Welcome(Welcome),
+    Rejected {
+        reason: String,
+    },
+    Pong {
+        client_time_us: u64,
+    },
+    /// A requested desktop could not be started (e.g. display does not exist).
+    DesktopError {
+        desktop: u8,
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Welcome {
+    pub host_name: String,
+    pub desktops: Vec<DesktopInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesktopInfo {
+    pub desktop: u8,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InputEvent {
+    /// Absolute position on a desktop, normalized to 0..=65535 per axis.
+    MouseMove {
+        desktop: u8,
+        x: u16,
+        y: u16,
+    },
+    MouseButton {
+        button: MouseButton,
+        down: bool,
+    },
+    /// Wheel delta in Windows units (120 = one notch).
+    Wheel {
+        delta: i16,
+        horizontal: bool,
+    },
+    /// Keyboard scan code (set 1) as reported by the client OS.
+    Key {
+        scancode: u16,
+        extended: bool,
+        down: bool,
+    },
+    /// Release every pressed key/button (client lost focus).
+    ReleaseAll,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+    X1,
+    X2,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum MsgError {
+    TooLarge(usize),
+    Decode(String),
+}
+
+impl std::fmt::Display for MsgError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooLarge(n) => write!(f, "control message of {n} bytes exceeds {MAX_MESSAGE}"),
+            Self::Decode(e) => write!(f, "invalid control message: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for MsgError {}
+
+/// Length-prefixed encoding of one message.
+pub fn encode<T: Serialize>(msg: &T) -> Vec<u8> {
+    let body = postcard::to_stdvec(msg).expect("protocol types always serialize");
+    let mut out = Vec::with_capacity(4 + body.len());
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&body);
+    out
+}
+
+/// Validates a length prefix before reading the body.
+pub fn body_len(prefix: [u8; 4]) -> Result<usize, MsgError> {
+    let n = u32::from_le_bytes(prefix) as usize;
+    if n > MAX_MESSAGE { Err(MsgError::TooLarge(n)) } else { Ok(n) }
+}
+
+pub fn decode<T: DeserializeOwned>(body: &[u8]) -> Result<T, MsgError> {
+    postcard::from_bytes(body).map_err(|e| MsgError::Decode(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn round_trip<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(m: T) {
+        let bytes = encode(&m);
+        let n = body_len(bytes[..4].try_into().unwrap()).unwrap();
+        assert_eq!(n, bytes.len() - 4);
+        assert_eq!(decode::<T>(&bytes[4..]).unwrap(), m);
+    }
+
+    #[test]
+    fn messages_round_trip() {
+        round_trip(ClientMsg::Hello(Hello {
+            protocol: PROTOCOL_VERSION,
+            client_name: "laptop".into(),
+            desktops: vec![DesktopRequest { desktop: 1, source_display: 0, fps: 60, bitrate_kbps: 20_000 }],
+        }));
+        round_trip(ClientMsg::Input(InputEvent::MouseMove { desktop: 2, x: 65535, y: 0 }));
+        round_trip(ClientMsg::Input(InputEvent::Key { scancode: 0x1D, extended: true, down: false }));
+        round_trip(HostMsg::Welcome(Welcome {
+            host_name: "pc".into(),
+            desktops: vec![DesktopInfo { desktop: 1, width: 2560, height: 1440, fps: 60 }],
+        }));
+        round_trip(HostMsg::Rejected { reason: "pairing was declined".into() });
+        round_trip(HostMsg::PairingRequired { code: 482_913 });
+    }
+
+    #[test]
+    fn input_events_are_tiny() {
+        let n = encode(&ClientMsg::Input(InputEvent::MouseMove { desktop: 1, x: 40000, y: 40000 })).len();
+        assert!(n <= 16, "{n} bytes");
+    }
+
+    #[test]
+    fn rejects_oversized_and_garbage() {
+        assert_eq!(body_len((MAX_MESSAGE as u32 + 1).to_le_bytes()), Err(MsgError::TooLarge(MAX_MESSAGE + 1)));
+        assert!(decode::<ClientMsg>(&[0xFF, 0xFF, 0xFF]).is_err());
+    }
+}
