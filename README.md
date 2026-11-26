@@ -12,29 +12,6 @@ open 1, 2 or 3 lanes, and switch any time. Every PC can share and connect, at th
 |---|---|
 | ![Pairing](docs/screenshots/pairing.png) | ![Settings](docs/screenshots/settings.png) |
 
-## Invite another PC
-
-Lanes not on the other PC yet? Every running Lanes hands itself out. Click **Invite a PC**, then on
-the new PC either open the address in a browser or paste the PowerShell line:
-
-```
-irm http://192.168.1.20:47800/install.ps1 | iex
-```
-
-That installs Lanes for the current user (no admin rights) into `%LOCALAPPDATA%\Programs\Lanes`,
-adds Start menu and desktop shortcuts and starts it. Fetched this way the exe carries no
-Mark-of-the-Web, so Windows doesn't show the SmartScreen warning for the unsigned build. The page
-also offers a normal download.
-
-| In the app | The page the new PC sees |
-|---|---|
-| ![Invite](docs/screenshots/invite.png) | ![Download page](docs/screenshots/invite-page.png) |
-
-The download is this exact build plus a small trailer naming the PC it came from (same mechanism
-as LANPARTY). On first start the new copy asks that PC directly, so the two find each other even on
-networks that drop broadcasts, and connecting to it is pinned to its certificate. Turn the page off
-in Settings → *Download page*. Mac and phone visitors are told there's no build for them yet.
-
 ## How it works
 
 ```
@@ -43,14 +20,15 @@ screen capture ─► H.264 ─► QUIC datagrams (+ error correction) ─► de
 input injection ◄──────────── encrypted control stream ◄──────────────── your mouse and keyboard
 ```
 
-- **Discovery:** every running Lanes announces itself on the local network (UDP 47801) and lists the others.
+- **Discovery:** every running Lanes announces itself on the local network (UDP 47801) and lists
+  the others. PCs it has heard from also get its announcements directly, so one direction of
+  broadcast getting through (Wi-Fi often drops them towards laptops) is enough for both.
 - **Pairing:** both PCs have their own certificate. The first connection asks the other PC's user to
   allow it; both show the same 6-digit code (derived from both certificates, so a man in the middle
   can't fake it). After that the two PCs trust each other; unpair any time in Settings.
-- **Local network only:** connections, beacons and the download page are refused unless they come
+- **Local network only:** connections and beacons are refused unless they come
   from this PC, a private range (10/8, 172.16/12, 192.168/16, fc00::/7), a link-local address, or a
   network this PC is attached to.
-- **Download page:** TCP 47800 (the next free port if taken), serves the running program itself.
 - **Transport:** QUIC/TLS 1.3 over UDP 47800. Video in unreliable datagrams with parity (one lost
   packet per 8 is repaired), input on a reliable stream.
 - **Codec:** H.264, software for now (~30 fps at 1440p, ~60 fps at 1080p depending on the CPU).
@@ -58,8 +36,7 @@ input injection ◄──────────── encrypted control stream
 
 ## Use
 
-1. Run `lanes.exe` on one PC and invite the others (above), or run it on each. Allow it through
-   the Windows firewall when asked (private networks).
+1. Run `lanes.exe` on each PC. Allow it through the Windows firewall when asked (private networks).
 2. Pick how many **lanes** you want (1–3), click **Pair & connect** on the PC you want to see.
 3. On that PC, check the code and press **Allow** (first time only).
 4. In a lane window, everything goes to the other PC. **Ctrl+Alt+Shift+Q** disconnects.
@@ -69,35 +46,39 @@ the tray*). Tray → *Quit* to stop it.
 
 ## Sharing a Mac
 
-Lanes runs on Apple Silicon Macs too, so a Windows PC can view and control a Mac. CI builds
-`Lanes.app` on every push (Actions → latest run → *Lanes-macOS-…*).
+Lanes runs on Apple Silicon Macs too, so a Windows PC can view and control a Mac. Every green
+push to `main` puts `lanes.exe` and `Lanes-macOS.zip` on the pre-release
+[Latest main build](https://github.com/codingsemen/lanes/releases/tag/latest).
 
-Easiest: put `Lanes-macOS.zip` next to `lanes.exe` on the Windows PC. Its download page then
-offers Macs the app and a Terminal line (`curl -fsSL http://<pc>:47800/install-mac.sh | sh`)
-that installs it into Applications without the Gatekeeper flag, and **Invite a PC** shows it too.
-By hand instead:
-
-1. Unzip it, move **Lanes.app** to *Applications*. It isn't signed by an Apple developer
-   account yet, so remove the download flag once in Terminal:
-   `xattr -dr com.apple.quarantine /Applications/Lanes.app`
+1. Unzip `Lanes-macOS.zip`, move **Lanes.app** to *Applications*. It isn't notarized by Apple, so
+   remove the download flag once in Terminal: `xattr -dr com.apple.quarantine /Applications/Lanes.app`
 2. Open Lanes. Allow **Local Network** when macOS asks.
-3. The window shows what's still missing: **Screen & System Audio Recording** (restart Lanes
-   after allowing it) and **Accessibility** (for mouse and keyboard).
+3. The window lists what's still missing, each with a button:
+   - **Screen & System Audio Recording**, to show the screens (restart Lanes after allowing it)
+   - **Accessibility**, for mouse and keyboard
+   - **Firewall**, if it's on: Lanes has to be allowed to accept connections, otherwise your PCs
+     see the Mac but can't connect (**Allow Lanes…** asks for an administrator password)
 4. On the Windows PC, the Mac appears under Nearby PCs. Set lanes to 1 for a single-screen Mac.
 
 Keys go by position (your Mac's layout decides the character). Shortcuts work the PC way:
-**Ctrl → ⌘**, **Alt → ⌥**, **Windows key → ⌃**. Each new build asks for the two permissions again
-(ad-hoc signature); closing the window minimizes Lanes to the Dock while the Mac is shared.
+**Ctrl → ⌘**, **Alt → ⌥**, **Windows key → ⌃**. Closing the window minimizes Lanes to the Dock
+while the Mac is shared. `lanes diagnose` (in `Lanes.app/Contents/MacOS`) checks permissions,
+firewall, network and screen capture.
+
+macOS remembers permissions per signing certificate. CI signs with one fixed certificate (repo
+secrets `MACOS_CERT_P12` / `MACOS_CERT_PASSWORD`, see docs/BUILD.md), so new builds keep them.
+If System Settings shows Lanes as allowed but Lanes still asks, that entry belongs to a build with
+another signature: **Reset and ask again** in Lanes removes it.
 
 ## Command line
 
 ```
-lanes host [--synthetic] [--accept-new]   share this PC from a console (test pattern on non-Windows);
-                                          also serves the download page and prints its address
+lanes host [--synthetic] [--accept-new]   share this PC from a console (test pattern without capture)
 lanes discover                            list PCs running Lanes on the network
 lanes connect NAME|ADDRESS                connect without windows and print stream stats
 lanes devices | forget NAME               paired devices
 lanes set-lanes <1-3> | settings-path | --version
+lanes diagnose [--input]                  check permissions, firewall, network, capture and encoder
 ```
 
 ## Files

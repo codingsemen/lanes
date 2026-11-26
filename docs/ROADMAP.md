@@ -15,13 +15,9 @@ New ideas go to **Backlog**.
 - [x] Every PC shares and connects at the same time; "who is viewing this PC" card
 - [x] App window: Devices, live lane switch (1–3), session card, pairing dialog, Settings, toasts
 - [x] Tray only as background helper (open/quit); closing the window keeps the PC reachable
-- [x] Invite: every PC serves a LAN download page (TCP 47800) with itself, a PowerShell one-liner
-      that installs without SmartScreen, and an origin trailer in the exe (LANPARTY's mechanism);
-      the new copy asks its origin directly, so it's found even without broadcast
 - [x] Local network only: connections, beacons and the page refuse non-LAN addresses
 - [ ] **Validate on real hardware** (PC + laptop, wired): discovery through the Windows firewall,
-      pairing, picture, input, 1→3→2 lanes live, monitor placement, numbers in the session card,
-      invite a third PC via the page and via PowerShell (firewall prompt covers TCP + UDP?)
+      pairing, picture, input, 1→3→2 lanes live, monitor placement, numbers in the session card
 - [ ] Fix whatever the first real run shows
 
 ## Milestone 1.6 — Share a Mac (current: Windows PC views the Mac)
@@ -33,6 +29,10 @@ New ideas go to **Backlog**.
 - [x] App Nap off; closing the window minimizes to the Dock while the Mac is shared
 - [x] `Lanes.app` built, ad-hoc signed and uploaded by CI on Apple Silicon; settings in
       `~/Library/Application Support/Lanes`
+- [x] Stable signature (self-signed certificate from CI secrets) so permissions survive updates;
+      "Reset and ask again" for entries from older builds
+- [x] Firewall check with "Allow Lanes…"; discovery answers PCs directly when broadcasts only
+      get through one way; `lanes diagnose` shows firewall and network
 - [ ] **Validate on the M2 Pro**: discovery both ways (Local Network prompt, firewall), pairing,
       picture, mouse, keyboard (German layout: ^ and < keys may be swapped on ISO Macs), 1 lane
 - [ ] Fix whatever that run shows
@@ -60,8 +60,6 @@ New ideas go to **Backlog**.
 - Mac as viewer (lane windows on the Mac's displays); Mac menu bar item instead of the Dock
 - Mac: stable code-signing identity so macOS keeps the permissions across updates (ad-hoc
   signatures change with every build); Developer ID + notarization if it gets shared wider
-- Mac: download page hands out the .app (zip) and a `curl … | sh` installer; a PC keeps the
-  other platform's build so Windows can hand out the Mac app and the other way round
 - Windows: CLI commands started from PowerShell return at once (windowed exe); bash/cmd wait
 - Choose the modifier mapping (Ctrl→⌘ or Ctrl→⌃) in Settings
 - Kick a single viewer (today: "Stop sharing" ends all)
@@ -72,5 +70,4 @@ New ideas go to **Backlog**.
 - Signed updates between PCs (ed25519 release proof like LANPARTY): a PC offers its newer build to the others
 - Code signing (removes the SmartScreen warning for the manual download)
 - Firewall rule on first start via an admin prompt (LANPARTY does this), if the Windows prompt proves unreliable
-- Paired PCs on other subnets: remember their address and ask them directly, like the invite origin
-- Public download page (GitHub Releases) for PCs outside the LAN
+- Paired PCs on other subnets: remember their address and ask them directly

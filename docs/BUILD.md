@@ -43,7 +43,14 @@ with `lanes.exe` and `Lanes-macOS.zip`.
 ## macOS
 
 On a Mac (Apple Silicon, Xcode command line tools, Rust): `scripts/build-macos-app.sh` builds
-`dist/Lanes.app` and `dist/Lanes-macOS.zip`, ad-hoc signed. CI does the same on `macos-latest`.
+`dist/Lanes.app` and `dist/Lanes-macOS.zip`. CI does the same on `macos-latest`.
+
+Signing: macOS keeps Screen Recording / Accessibility / firewall decisions per signature. CI signs
+with a self-signed code-signing certificate ("Lanes Code Signing") from two repository secrets,
+`MACOS_CERT_P12` (the .p12, base64) and `MACOS_CERT_PASSWORD`; its designated requirement
+(`identifier … and certificate leaf = …`) is the same for every build. The private key lives only in
+those secrets and in a local backup outside the repo, never in git. Without the secrets the build is
+ad-hoc signed and macOS asks again after every update. Locally: `MACOS_SIGN_IDENTITY=<name or SHA-1>`.
 
 Without a Mac, the Mac code can still be type-checked from Linux: `cargo check -Zbuild-std
 --target aarch64-apple-darwin` with the C/C++ compiler replaced by a stub (nothing gets linked).
@@ -59,9 +66,6 @@ echo '{"host":{"port":47810,"name":"Studio-PC"}}' > /tmp/b/settings.json
 LANES_HOME=/tmp/b cargo run --release -- host --synthetic --accept-new  # a second "PC"
 ```
 
-Each instance serves its download page too (TCP, the host port or the next free one); `host` prints
-the address. A copy downloaded from it (`curl -o lanes http://<ip>:47800/download/lanes`) starts
-knowing where it came from.
 
 Icons: `python3 tools/make_icons.py` regenerates `crates/lanes/assets/` (needs Pillow).
 
