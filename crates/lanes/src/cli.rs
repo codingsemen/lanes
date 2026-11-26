@@ -28,6 +28,7 @@ USAGE:
   lanes devices                       list paired devices
   lanes forget NAME                   unpair a device
   lanes set-lanes <1-3>               number of lanes (a running window applies it live)
+  lanes diagnose                      check screen capture, permissions and the encoder here
   lanes settings-path | --version | --help";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -40,6 +41,7 @@ pub enum Command {
     Forget(String),
     SetLanes(u8),
     SettingsPath,
+    Diagnose,
     Version,
     Help,
 }
@@ -77,6 +79,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             .map(Command::SetLanes)
             .ok_or_else(|| format!("lanes must be {MIN_DESKTOPS}..={MAX_DESKTOPS}")),
         Some("settings-path") => Ok(Command::SettingsPath),
+        Some("diagnose") => Ok(Command::Diagnose),
         Some("--version" | "-V" | "version") => Ok(Command::Version),
         Some("--help" | "-h" | "help") => Ok(Command::Help),
         Some(other) => Err(format!("unknown command '{other}'")),
@@ -147,6 +150,7 @@ fn execute(cmd: Command) -> Result<()> {
     match cmd {
         Command::Window { .. } => unreachable!("handled by main"),
         Command::Version => println!("{} {VERSION}", brand::NAME),
+        Command::Diagnose => diagnose()?,
         Command::Help => println!("{USAGE}"),
         Command::SettingsPath => println!("{}", SettingsStore::default_path().display()),
         Command::SetLanes(n) => {
@@ -207,6 +211,65 @@ fn execute(cmd: Command) -> Result<()> {
         Command::Host { synthetic, accept_new } => host(synthetic, accept_new)?,
         Command::Connect { target, seconds } => connect(&target, seconds)?,
     }
+    Ok(())
+}
+
+/// What sharing this PC needs, checked step by step: permissions (Mac), each display, one real
+/// frame, and the encoder. Fails if no display can be captured.
+fn diagnose() -> Result<()> {
+    println!("{} {VERSION} on {} {}", brand::NAME, std::env::consts::OS, std::env::consts::ARCH);
+    println!("settings: {}", SettingsStore::default_path().display());
+    #[cfg(target_os = "macos")]
+    {
+        let p = crate::mac::permissions::status();
+        let yes = |b: bool| if b { "allowed" } else { "NOT allowed" };
+        println!("screen recording: {}", yes(p.screen_recording));
+        println!("accessibility:    {}", yes(p.accessibility));
+        for (i, (id, r)) in crate::mac::capture::displays().iter().enumerate() {
+            println!(
+                "display {i}: id {id}, {}x{} points at ({}, {})",
+                r.size.width, r.size.height, r.origin.x, r.origin.y
+            );
+        }
+    }
+    let platform = native_platform();
+    let mut captured = 0;
+    for index in 0..lanes_core::settings::MAX_DESKTOPS as u32 {
+        let started = Instant::now();
+        let mut cap = match platform.open_display(index) {
+            Ok(c) => c,
+            Err(e) if index > 0 && e.to_string().contains("does not exist") => break,
+            Err(e) => {
+                println!("display {index}: can't capture: {e:#}");
+                continue;
+            }
+        };
+        let (w, h) = cap.size();
+        let opened = started.elapsed();
+        let mut frame = None;
+        let until = Instant::now() + Duration::from_secs(3);
+        while frame.is_none() && Instant::now() < until {
+            frame = cap.capture(Duration::from_millis(500))?;
+        }
+        let Some(frame) = frame else {
+            println!("display {index}: {w}x{h}, opened in {opened:?}, but no frame within 3 s");
+            continue;
+        };
+        let lit =
+            frame.data.chunks(4).filter(|p| p[..3].iter().any(|&c| c > 16)).count() * 100 / (frame.data.len() / 4);
+        let mut enc = lanes_engine::codec::H264Encoder::new(frame.width, frame.height, 30, 20_000)?;
+        let t = Instant::now();
+        let unit = enc.encode(&frame, true)?;
+        println!(
+            "display {index}: {}x{} captured (opened in {opened:?}, {lit}% non-black), H.264 keyframe {} KB in {:?}",
+            frame.width,
+            frame.height,
+            unit.map_or(0, |u| u.data.len() / 1024),
+            t.elapsed()
+        );
+        captured += 1;
+    }
+    anyhow::ensure!(captured > 0, "no display could be captured");
     Ok(())
 }
 
@@ -348,6 +411,7 @@ mod tests {
         assert!(p(&["set-lanes", "4"]).is_err());
         assert!(p(&["connect"]).is_err());
         assert!(p(&["host", "--fast"]).is_err());
+        assert_eq!(p(&["diagnose"]), Ok(Command::Diagnose));
         assert!(p(&["discover", "--seconds", "x"]).is_err());
         assert!(p(&["bogus"]).is_err());
     }
