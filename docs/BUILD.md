@@ -1,0 +1,62 @@
+# Building
+
+Rust workspace:
+
+- `crates/lanes-core`: brand, settings, persistence, logging, display geometry
+- `crates/lanes-proto`: wire protocol (control messages, video packetizer, FEC, reassembly)
+- `crates/lanes-engine`: QUIC sessions, discovery, pairing/trust, H.264 codec, host and client loops (+ end-to-end tests)
+- `crates/lanes`: `lanes.exe`: window (egui), controller, CLI; Windows capture, input, lane windows, tray
+
+openh264 is compiled from source by its crate (needs a C/C++ compiler: MSVC Build Tools or mingw).
+
+## On Windows (normal way)
+
+```
+winget install Rustlang.Rustup        # then: rustup default stable (MSVC needs VS Build Tools)
+cargo test --workspace
+cargo build --release                 # target\release\lanes.exe
+```
+
+No MSVC? `rustup default stable-x86_64-pc-windows-gnu` works too.
+
+## Checks (same as CI)
+
+```
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+## Versions
+
+Never set by hand (`Cargo.toml` stays `0.0.0`). `build.rs` reads `LD_VERSION`:
+
+- CI tag build `v1.2.0` → `1.2.0`; other CI builds → `<last tag>-ci.<run>+<hash>`
+- local builds → `<last tag>-local+<hash>.<UTC timestamp>`
+
+Release = push a tag `vX.Y.Z`; CI builds, tests and attaches the exe to a GitHub release.
+
+The workflow is `.github/workflows/ci.yml` (Windows build and release, macOS app).
+
+## Try it without Windows
+
+The window and the whole network stack run on Linux too (test pattern instead of screen capture).
+Give each instance its own folder and port:
+
+```
+LANES_HOME=/tmp/a cargo run --release                                   # window ("This PC")
+echo '{"host":{"port":47810,"name":"Studio-PC"}}' > /tmp/b/settings.json
+LANES_HOME=/tmp/b cargo run --release -- host --synthetic --accept-new  # a second "PC"
+```
+
+Each instance serves its download page too (TCP, the host port or the next free one); `host` prints
+the address. A copy downloaded from it (`curl -o lanes http://<ip>:47800/download/lanes`) starts
+knowing where it came from.
+
+Icons: `python3 tools/make_icons.py` regenerates `crates/lanes/assets/` (needs Pillow).
+
+## Cross-compiling from Linux (sandbox/CI without rustup targets)
+
+`scripts/build-windows-on-linux.sh` builds the Windows std from Ubuntu's `rust-1.97-src` and links with
+mingw-w64, libstdc++ statically (`apt install rustc-1.97 cargo-1.97 rust-1.97-src mingw-w64`).
+Output: `dist/lanes.exe` (single file with icon, only Windows system DLLs).
