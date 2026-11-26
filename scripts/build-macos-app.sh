@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Builds dist/Lanes.app and dist/Lanes-macOS.zip on a Mac (Apple Silicon; CI or by hand).
+# The app is ad-hoc signed (no Apple developer certificate): macOS asks for Screen Recording and
+# Accessibility again after each new build. See docs/BUILD.md.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+cargo build --release -p lanes
+version="$(./target/release/lanes --version | awk '{print $2}')"
+
+app=dist/Lanes.app
+rm -rf "$app" dist/Lanes-macOS.zip
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+cp target/release/lanes "$app/Contents/MacOS/lanes"
+sed "s/__VERSION__/${version%%+*}/" packaging/macos/Info.plist > "$app/Contents/Info.plist"
+
+# Icon from the 512 px logo.
+iconset="$(mktemp -d)/Lanes.iconset"
+mkdir -p "$iconset"
+for s in 16 32 128 256 512; do
+  sips -z $s $s crates/lanes/assets/logo-512.png --out "$iconset/icon_${s}x${s}.png" >/dev/null
+  d=$((s * 2)); [ $d -le 512 ] && sips -z $d $d crates/lanes/assets/logo-512.png --out "$iconset/icon_${s}x${s}@2x.png" >/dev/null
+done
+iconutil -c icns "$iconset" -o "$app/Contents/Resources/Lanes.icns"
+
+codesign --force --sign - --identifier io.github.codingsemen.lanes "$app"
+codesign --verify --verbose "$app"
+ditto -c -k --keepParent "$app" dist/Lanes-macOS.zip
+echo "dist/Lanes-macOS.zip ($version)"

@@ -10,7 +10,7 @@ permissions:
   contents: write
 
 jobs:
-  build:
+  windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -25,24 +25,16 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
 
-      # The only place a version is decided: tag builds get the tag, everything else a CI build id.
       - name: Version
         shell: bash
-        run: |
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            v="${GITHUB_REF_NAME#v}"
-          else
-            tag="$(git describe --tags --abbrev=0 2>/dev/null || echo v0.0.0)"
-            v="${tag#v}-ci.${GITHUB_RUN_NUMBER}+$(git rev-parse --short HEAD)"
-          fi
-          echo "LD_VERSION=$v" >> "$GITHUB_ENV"
+        run: ./scripts/ci-version.sh >> "$GITHUB_ENV"
 
       - run: cargo build --release -p lanes
       - run: ./target/release/lanes.exe --version
 
       - uses: actions/upload-artifact@v4
         with:
-          name: lanes-${{ env.LD_VERSION }}
+          name: Lanes-Windows-${{ env.LD_VERSION }}
           path: target/release/lanes.exe
 
       - name: Release
@@ -50,15 +42,43 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" target/release/lanes.exe --generate-notes
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --generate-notes
+          gh release upload "$GITHUB_REF_NAME" target/release/lanes.exe --clobber
 
-  # Lanes is Windows-only today, but everything above the platform layer must stay portable for the
-  # macOS milestone: compile and test it on a Mac too.
   macos:
-    runs-on: macos-latest
+    runs-on: macos-latest # Apple Silicon
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
+
+      - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
-      - run: cargo build -p lanes
+
+      - name: Version
+        run: ./scripts/ci-version.sh >> "$GITHUB_ENV"
+
+      - run: ./scripts/build-macos-app.sh
+      - name: Smoke test
+        run: |
+          ./dist/Lanes.app/Contents/MacOS/lanes --version
+          plutil -lint dist/Lanes.app/Contents/Info.plist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Lanes-macOS-${{ env.LD_VERSION }}
+          path: dist/Lanes-macOS.zip
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sleep 20 # let the Windows job create the release first
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --generate-notes
+          gh release upload "$GITHUB_REF_NAME" dist/Lanes-macOS.zip --clobber
