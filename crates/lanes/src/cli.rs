@@ -28,7 +28,8 @@ USAGE:
   lanes devices                       list paired devices
   lanes forget NAME                   unpair a device
   lanes set-lanes <1-3>               number of lanes (a running window applies it live)
-  lanes diagnose                      check screen capture, permissions and the encoder here
+  lanes diagnose [--input]            check screen capture, permissions and the encoder here
+                                      (--input: also move the pointer to check mouse control)
   lanes settings-path | --version | --help";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -41,7 +42,7 @@ pub enum Command {
     Forget(String),
     SetLanes(u8),
     SettingsPath,
-    Diagnose,
+    Diagnose { input: bool },
     Version,
     Help,
 }
@@ -79,7 +80,10 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             .map(Command::SetLanes)
             .ok_or_else(|| format!("lanes must be {MIN_DESKTOPS}..={MAX_DESKTOPS}")),
         Some("settings-path") => Ok(Command::SettingsPath),
-        Some("diagnose") => Ok(Command::Diagnose),
+        Some("diagnose") => {
+            known_flags(&a[1..], &["--input"])?;
+            Ok(Command::Diagnose { input: flag("--input") })
+        }
         Some("--version" | "-V" | "version") => Ok(Command::Version),
         Some("--help" | "-h" | "help") => Ok(Command::Help),
         Some(other) => Err(format!("unknown command '{other}'")),
@@ -150,7 +154,7 @@ fn execute(cmd: Command) -> Result<()> {
     match cmd {
         Command::Window { .. } => unreachable!("handled by main"),
         Command::Version => println!("{} {VERSION}", brand::NAME),
-        Command::Diagnose => diagnose()?,
+        Command::Diagnose { input } => diagnose(input)?,
         Command::Help => println!("{USAGE}"),
         Command::SettingsPath => println!("{}", SettingsStore::default_path().display()),
         Command::SetLanes(n) => {
@@ -216,7 +220,7 @@ fn execute(cmd: Command) -> Result<()> {
 
 /// What sharing this PC needs, checked step by step: permissions (Mac), each display, one real
 /// frame, and the encoder. Fails if no display can be captured.
-fn diagnose() -> Result<()> {
+fn diagnose(input: bool) -> Result<()> {
     println!("{} {VERSION} on {} {}", brand::NAME, std::env::consts::OS, std::env::consts::ARCH);
     println!("settings: {}", SettingsStore::default_path().display());
     #[cfg(target_os = "macos")]
@@ -268,6 +272,23 @@ fn diagnose() -> Result<()> {
             t.elapsed()
         );
         captured += 1;
+    }
+    if input {
+        // Centre of display 0, then read back where the pointer is.
+        let mut inj = platform.input();
+        inj.inject(&lanes_engine::InputEvent::MouseMove { desktop: 0, x: 32768, y: 32768 }, Some(0));
+        std::thread::sleep(Duration::from_millis(200));
+        #[cfg(target_os = "macos")]
+        {
+            use objc2_core_graphics::CGEvent;
+            let at = CGEvent::location(CGEvent::new(None).as_deref());
+            let want = crate::mac::capture::displays()
+                .first()
+                .map(|(_, r)| (r.origin.x + r.size.width / 2.0, r.origin.y + r.size.height / 2.0));
+            println!("pointer moved to ({:.0}, {:.0}), expected about {want:?}", at.x, at.y);
+        }
+        #[cfg(not(target_os = "macos"))]
+        println!("pointer move sent to display 0");
     }
     anyhow::ensure!(captured > 0, "no display could be captured");
     Ok(())
@@ -411,7 +432,8 @@ mod tests {
         assert!(p(&["set-lanes", "4"]).is_err());
         assert!(p(&["connect"]).is_err());
         assert!(p(&["host", "--fast"]).is_err());
-        assert_eq!(p(&["diagnose"]), Ok(Command::Diagnose));
+        assert_eq!(p(&["diagnose"]), Ok(Command::Diagnose { input: false }));
+        assert_eq!(p(&["diagnose", "--input"]), Ok(Command::Diagnose { input: true }));
         assert!(p(&["discover", "--seconds", "x"]).is_err());
         assert!(p(&["bogus"]).is_err());
     }
