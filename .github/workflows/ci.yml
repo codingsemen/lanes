@@ -31,10 +31,12 @@ jobs:
 
       - run: cargo build --release -p lanes
       - run: ./target/release/lanes.exe --version
+        shell: bash
       - name: Diagnose (screen capture on the runner; informational)
         continue-on-error: true
         timeout-minutes: 2
-        run: ./target/release/lanes.exe diagnose
+        shell: bash # PowerShell doesn't wait for (or show the output of) a windowed exe
+        run: ./target/release/lanes.exe diagnose --input
 
       - uses: actions/upload-artifact@v4
         with:
