@@ -1,0 +1,346 @@
+//! Finding other PCs running Lanes on the LAN.
+//!
+//! Every running app sends a small JSON beacon to UDP port 47801 on every local network
+//! (directed broadcast per interface, plus 255.255.255.255) every 1.5 s and whenever its state
+//! changes. A starting app asks everyone to answer right away (`query`), and a quitting app says
+//! goodbye (`bye`) so it disappears immediately. Peers not heard from for 5 s are dropped.
+//!
+//! Some networks drop broadcasts (guest Wi-Fi, mesh systems, other subnets). Addresses in
+//! `direct` (e.g. the PC this copy of Lanes was downloaded from) get every beacon unicast with
+//! `query` set, so they answer each time and both sides keep seeing each other.
+//!
+//! The beacon carries the PC's certificate fingerprint; connecting pins it, so a spoofed beacon
+//! can't impersonate a paired PC.
+
+use crate::trust::{Fingerprint, from_hex, hex};
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket as StdUdpSocket};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::net::UdpSocket;
+use tokio::sync::watch;
+
+const APP: &str = "lanes/1";
+pub const ANNOUNCE_EVERY: Duration = Duration::from_millis(1500);
+pub const PEER_TTL: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Beacon {
+    app: String,
+    id: String,
+    name: String,
+    port: u16,
+    sharing: bool,
+    version: String,
+    #[serde(default)]
+    query: bool,
+    #[serde(default)]
+    bye: bool,
+}
+
+/// What this PC tells the others.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Announcement {
+    pub name: String,
+    /// QUIC port for connections.
+    pub port: u16,
+    pub sharing: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Peer {
+    pub id: Fingerprint,
+    pub name: String,
+    /// Where to connect (sender IP + its QUIC port).
+    pub address: SocketAddr,
+    pub sharing: bool,
+    pub version: String,
+    pub last_seen: Instant,
+}
+
+pub type PeerTable = Arc<Mutex<BTreeMap<Fingerprint, Peer>>>;
+
+/// Peers sorted by name.
+pub fn snapshot(table: &PeerTable) -> Vec<Peer> {
+    let mut v: Vec<Peer> = table.lock().expect("lock").values().cloned().collect();
+    v.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.id.cmp(&b.id)));
+    v
+}
+
+/// Where beacons go.
+#[derive(Debug, Clone)]
+pub enum Targets {
+    /// All local IPv4 networks on this port (normal operation).
+    Broadcast { port: u16 },
+    /// Fixed addresses (tests, or a peer on another subnet).
+    Fixed(Vec<SocketAddr>),
+}
+
+/// UDP socket for discovery: shared port, broadcast allowed.
+pub fn bind(addr: SocketAddr) -> std::io::Result<StdUdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    s.set_reuse_address(true)?;
+    s.set_broadcast(true)?;
+    s.set_nonblocking(true)?;
+    s.bind(&addr.into())?;
+    Ok(s.into())
+}
+
+pub struct Discovery {
+    pub socket: StdUdpSocket,
+    pub targets: Targets,
+    pub my_id: Fingerprint,
+    pub version: String,
+    /// Always asked directly, in addition to `targets`.
+    pub direct: Vec<SocketAddr>,
+}
+
+impl Discovery {
+    /// Runs until `shutdown` turns true. `on_change` is called whenever the peer list changes.
+    pub async fn run(
+        self,
+        mut me: watch::Receiver<Announcement>,
+        peers: PeerTable,
+        on_change: Arc<dyn Fn() + Send + Sync>,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> Result<()> {
+        let socket = UdpSocket::from_std(self.socket)?;
+        let beacon = |a: &Announcement, query: bool, bye: bool| Beacon {
+            app: APP.into(),
+            id: hex(&self.my_id),
+            name: a.name.clone(),
+            port: a.port,
+            sharing: a.sharing,
+            version: self.version.clone(),
+            query,
+            bye,
+        };
+        let send_all = |b: &Beacon| {
+            let bytes = serde_json::to_vec(b).expect("beacon serializes");
+            let targets = targets(&self.targets);
+            let socket = &socket;
+            async move {
+                for t in targets {
+                    let _ = socket.send_to(&bytes, t).await; // unreachable networks are fine
+                }
+            }
+        };
+
+        let send_direct = |b: &Beacon| {
+            let bytes = serde_json::to_vec(&Beacon { query: !b.bye, ..b.clone() }).expect("beacon serializes");
+            let (direct, socket) = (self.direct.clone(), &socket);
+            async move {
+                for t in direct {
+                    let _ = socket.send_to(&bytes, t).await;
+                }
+            }
+        };
+
+        let hello = beacon(&me.borrow(), true, false);
+        send_all(&hello).await;
+        send_direct(&hello).await;
+        let mut tick = tokio::time::interval(ANNOUNCE_EVERY);
+        let mut buf = vec![0u8; 2048];
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    let b = beacon(&me.borrow(), false, false);
+                    send_all(&b).await;
+                    send_direct(&b).await;
+                    let now = Instant::now();
+                    let mut t = peers.lock().expect("lock");
+                    let before = t.len();
+                    t.retain(|_, p| now.duration_since(p.last_seen) < PEER_TTL);
+                    if t.len() != before {
+                        drop(t);
+                        on_change();
+                    }
+                }
+                changed = me.changed() => {
+                    if changed.is_err() { break }
+                    let b = beacon(&me.borrow(), false, false);
+                    send_all(&b).await;
+                }
+                r = socket.recv_from(&mut buf) => {
+                    let Ok((n, from)) = r else { continue };
+                    if !crate::lan::on_lan(from.ip()) {
+                        continue;
+                    }
+                    let Ok(b) = serde_json::from_slice::<Beacon>(&buf[..n]) else { continue };
+                    let Some(id) = from_hex(&b.id) else { continue };
+                    if b.app != APP || id == self.my_id {
+                        continue;
+                    }
+                    if b.query {
+                        let reply = serde_json::to_vec(&beacon(&me.borrow(), false, false)).expect("beacon serializes");
+                        let _ = socket.send_to(&reply, from).await;
+                    }
+                    if update(&peers, id, &b, from) {
+                        on_change();
+                    }
+                }
+                _ = shutdown.changed() => if *shutdown.borrow() { break },
+            }
+        }
+        let bye = beacon(&me.borrow(), false, true);
+        send_all(&bye).await;
+        send_direct(&bye).await;
+        Ok(())
+    }
+}
+
+/// Applies a beacon. Returns true if the visible peer list changed.
+fn update(peers: &PeerTable, id: Fingerprint, b: &Beacon, from: SocketAddr) -> bool {
+    let mut t = peers.lock().expect("lock");
+    if b.bye {
+        return t.remove(&id).is_some();
+    }
+    let address = SocketAddr::new(from.ip(), b.port);
+    let peer = Peer {
+        id,
+        name: b.name.clone(),
+        address,
+        sharing: b.sharing,
+        version: b.version.clone(),
+        last_seen: Instant::now(),
+    };
+    let changed =
+        t.get(&id).is_none_or(|old| (&old.name, old.address, old.sharing) != (&peer.name, peer.address, peer.sharing));
+    t.insert(id, peer);
+    changed
+}
+
+fn targets(t: &Targets) -> Vec<SocketAddr> {
+    match t {
+        Targets::Fixed(v) => v.clone(),
+        Targets::Broadcast { port } => {
+            let mut out = vec![SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::BROADCAST, *port))];
+            for iface in if_addrs::get_if_addrs().unwrap_or_default() {
+                if let if_addrs::IfAddr::V4(v4) = &iface.addr
+                    && !v4.ip.is_loopback()
+                    && let Some(b) = v4.broadcast
+                {
+                    let a = SocketAddr::V4(SocketAddrV4::new(b, *port));
+                    if !out.contains(&a) {
+                        out.push(a);
+                    }
+                }
+            }
+            out
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Node {
+        peers: PeerTable,
+        me: watch::Sender<Announcement>,
+        stop: watch::Sender<bool>,
+        task: tokio::task::JoinHandle<Result<()>>,
+        changes: Arc<AtomicUsize>,
+    }
+
+    fn start(socket: StdUdpSocket, id: u8, name: &str, others: Vec<SocketAddr>) -> Node {
+        start_with(socket, id, name, others, vec![])
+    }
+
+    fn start_with(socket: StdUdpSocket, id: u8, name: &str, others: Vec<SocketAddr>, direct: Vec<SocketAddr>) -> Node {
+        let peers: PeerTable = Arc::default();
+        let changes = Arc::new(AtomicUsize::new(0));
+        let c = changes.clone();
+        let (me, me_rx) = watch::channel(Announcement { name: name.into(), port: 47800 + id as u16, sharing: true });
+        let (stop, stop_rx) = watch::channel(false);
+        let d = Discovery { socket, targets: Targets::Fixed(others), my_id: [id; 32], version: "test".into(), direct };
+        let task = tokio::spawn(d.run(
+            me_rx,
+            peers.clone(),
+            Arc::new(move || {
+                c.fetch_add(1, Ordering::Relaxed);
+            }),
+            stop_rx,
+        ));
+        Node { peers, me, stop, task, changes }
+    }
+
+    async fn eventually(what: &str, mut f: impl FnMut() -> bool) {
+        for _ in 0..200 {
+            if f() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("timed out: {what}");
+    }
+
+    #[tokio::test]
+    async fn two_pcs_find_each_other_follow_changes_and_say_goodbye() {
+        let (sa, sb) = (bind("127.0.0.1:0".parse().unwrap()).unwrap(), bind("127.0.0.1:0".parse().unwrap()).unwrap());
+        let (pa, pb) = (sa.local_addr().unwrap(), sb.local_addr().unwrap());
+        let a = start(sa, 1, "Desk PC", vec![pb]);
+        let b = start(sb, 2, "Laptop", vec![pa]);
+
+        eventually("A sees B", || snapshot(&a.peers).iter().any(|p| p.name == "Laptop")).await;
+        eventually("B sees A", || snapshot(&b.peers).iter().any(|p| p.name == "Desk PC")).await;
+        let seen = snapshot(&a.peers)[0].clone();
+        assert_eq!(seen.id, [2; 32]);
+        assert_eq!(seen.address, "127.0.0.1:47802".parse().unwrap(), "connect address uses the announced QUIC port");
+        assert!(a.changes.load(Ordering::Relaxed) >= 1);
+
+        b.me.send_modify(|m| m.sharing = false);
+        eventually("A sees B stop sharing", || snapshot(&a.peers).first().is_some_and(|p| !p.sharing)).await;
+
+        b.stop.send(true).unwrap();
+        b.task.await.unwrap().unwrap();
+        eventually("B gone from A", || snapshot(&a.peers).is_empty()).await;
+
+        a.stop.send(true).unwrap();
+        a.task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn ignores_own_and_foreign_packets() {
+        let s = bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = s.local_addr().unwrap();
+        let a = start(s, 1, "Self", vec![addr]); // hears itself
+        let junk = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+        junk.send_to(b"not json", addr).unwrap();
+        junk.send_to(br#"{"app":"other","id":"00","name":"x","port":1,"sharing":true,"version":"1"}"#, addr).unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(snapshot(&a.peers).is_empty());
+        a.stop.send(true).unwrap();
+        a.task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn direct_target_is_found_without_broadcast_and_stays() {
+        // A (the inviting PC) beacons nowhere; B only knows A's address. Both must see each other
+        // for longer than PEER_TTL, which only works if every direct beacon gets an answer.
+        let (sa, sb) = (bind("127.0.0.1:0".parse().unwrap()).unwrap(), bind("127.0.0.1:0".parse().unwrap()).unwrap());
+        let pa = sa.local_addr().unwrap();
+        let a = start(sa, 1, "Desk PC", vec![]);
+        let b = start_with(sb, 2, "New laptop", vec![], vec![pa]);
+        eventually("B sees A", || snapshot(&b.peers).iter().any(|p| p.name == "Desk PC")).await;
+        eventually("A sees B", || snapshot(&a.peers).iter().any(|p| p.name == "New laptop")).await;
+        tokio::time::sleep(PEER_TTL + Duration::from_millis(500)).await;
+        assert_eq!(snapshot(&b.peers).len(), 1, "A still answers");
+        assert_eq!(snapshot(&a.peers).len(), 1, "B still asks");
+        b.stop.send(true).unwrap();
+        b.task.await.unwrap().unwrap();
+        eventually("goodbye reaches A directly", || snapshot(&a.peers).is_empty()).await;
+        a.stop.send(true).unwrap();
+        a.task.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn broadcast_targets_include_limited_broadcast() {
+        let t = targets(&Targets::Broadcast { port: 47801 });
+        assert_eq!(t[0], "255.255.255.255:47801".parse().unwrap());
+    }
+}

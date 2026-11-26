@@ -1,0 +1,124 @@
+//! Seams between the engine and the platform (screen capture, input injection, display).
+
+use crate::InputEvent;
+use anyhow::Result;
+use lanes_proto::msg::Welcome;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Tightly packed 32-bit BGRA pixels (stride = width * 4).
+#[derive(Clone, PartialEq, Eq)]
+pub struct BgraFrame {
+    pub width: u32,
+    pub height: u32,
+    pub data: Vec<u8>,
+}
+
+impl std::fmt::Debug for BgraFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "BgraFrame({}x{})", self.width, self.height)
+    }
+}
+
+/// One host display.
+pub trait Capturer: Send {
+    fn size(&self) -> (u32, u32);
+    /// Waits up to `timeout` for a new image. `None` = the screen did not change.
+    fn capture(&mut self, timeout: Duration) -> Result<Option<BgraFrame>>;
+}
+
+pub trait InputInjector: Send {
+    /// `display` is the host display of the event's desktop (for absolute mouse moves).
+    fn inject(&mut self, event: &InputEvent, display: Option<u32>);
+}
+
+/// What the host needs from the operating system.
+pub trait HostPlatform: Send + Sync + 'static {
+    fn open_display(&self, index: u32) -> Result<Box<dyn Capturer>>;
+    fn input(&self) -> Box<dyn InputInjector>;
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SessionStats {
+    pub fps: f32,
+    pub kbps: f32,
+    pub rtt_ms: f32,
+    pub frames_lost: u64,
+    pub chunks_recovered: u64,
+    pub decode_ms: f32,
+}
+
+/// Where the client puts what it receives. Called from network/decoder threads.
+pub trait FrameSink: Send + Sync + 'static {
+    fn on_welcome(&self, welcome: &Welcome);
+    fn on_frame(&self, desktop: u8, frame: BgraFrame);
+    fn on_notice(&self, _message: &str) {}
+    /// The host asks its user to allow this PC; show `code` so they can compare.
+    fn on_pairing(&self, _code: u32) {}
+    fn on_stats(&self, _stats: &SessionStats) {}
+}
+
+/// Animated test pattern: works on any OS (CLI `host --synthetic`, tests).
+pub struct SyntheticCapturer {
+    width: u32,
+    height: u32,
+    tick: u32,
+}
+
+impl SyntheticCapturer {
+    pub fn new(width: u32, height: u32) -> Self {
+        Self { width, height, tick: 0 }
+    }
+}
+
+impl Capturer for SyntheticCapturer {
+    fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    fn capture(&mut self, _timeout: Duration) -> Result<Option<BgraFrame>> {
+        let (w, h) = (self.width as usize, self.height as usize);
+        let bar = (self.tick as usize * 8) % w.max(1);
+        let mut data = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                let on_bar = x >= bar && x < bar + w / 20 + 1;
+                let (b, g, r) = if on_bar { (255, 255, 255) } else { (160, (y * 255 / h) as u8, (x * 255 / w) as u8) };
+                data[i..i + 4].copy_from_slice(&[b, g, r, 255]);
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        Ok(Some(BgraFrame { width: self.width, height: self.height, data }))
+    }
+}
+
+/// Host platform without a real screen: synthetic displays; input goes to an optional callback.
+pub struct SyntheticPlatform {
+    pub displays: Vec<(u32, u32)>,
+    pub on_input: Option<Arc<dyn Fn(InputEvent) + Send + Sync>>,
+}
+
+impl HostPlatform for SyntheticPlatform {
+    fn open_display(&self, index: u32) -> Result<Box<dyn Capturer>> {
+        let (w, h) = *self
+            .displays
+            .get(index as usize)
+            .ok_or_else(|| anyhow::anyhow!("display {index} does not exist ({} available)", self.displays.len()))?;
+        Ok(Box::new(SyntheticCapturer::new(w, h)))
+    }
+
+    fn input(&self) -> Box<dyn InputInjector> {
+        Box::new(CallbackInjector(self.on_input.clone()))
+    }
+}
+
+struct CallbackInjector(Option<Arc<dyn Fn(InputEvent) + Send + Sync>>);
+
+impl InputInjector for CallbackInjector {
+    fn inject(&mut self, event: &InputEvent, _display: Option<u32>) {
+        if let Some(f) = &self.0 {
+            f(*event);
+        }
+    }
+}

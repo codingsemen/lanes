@@ -1,0 +1,213 @@
+//! Client side: connect, authenticate, receive and decode desktops, send input.
+
+use crate::codec::H264Decoder;
+use crate::media::{FrameSink, SessionStats};
+use crate::net::{self, now_us, read_msg, write_msg};
+use crate::trust::{self, Fingerprint, Identity, TrustStore};
+use crate::{DesktopRequest, InputEvent};
+use anyhow::{Context, Result, bail};
+use lanes_proto::msg::{ClientMsg, Hello, HostMsg, PROTOCOL_VERSION};
+use lanes_proto::video::{EncodedFrame, Reassembler, peek_desktop};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc as std_mpsc};
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, watch};
+
+pub struct ClientConfig {
+    /// `host:port` (from discovery or typed by the user).
+    pub target: String,
+    /// The host's certificate if known (discovery beacon or earlier pairing).
+    pub expected_host: Option<Fingerprint>,
+    pub client_name: String,
+    pub desktops: Vec<DesktopRequest>,
+    pub identity: Identity,
+    pub trust: Arc<Mutex<TrustStore>>,
+}
+
+/// Why a session ended without an error.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Ended {
+    /// `shutdown` was triggered locally.
+    Local,
+    /// The host closed the session (stopped sharing, or another client took over).
+    Remote(String),
+}
+
+const KEYFRAME_REQUEST_MIN_GAP: Duration = Duration::from_millis(250);
+
+pub async fn run(
+    cfg: ClientConfig,
+    sink: Arc<dyn FrameSink>,
+    mut input: mpsc::UnboundedReceiver<InputEvent>,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<Ended> {
+    let addr = resolve(&cfg.target).await?;
+    if !crate::lan::on_lan(addr.ip()) {
+        bail!("{}: {}", cfg.target, crate::lan::NOT_LAN);
+    }
+    let pinned = cfg.expected_host.or_else(|| cfg.trust.lock().expect("lock").host_by_address(&cfg.target));
+    let bind: SocketAddr = if addr.is_ipv4() { "0.0.0.0:0".parse()? } else { "[::]:0".parse()? };
+    let mut endpoint = quinn::Endpoint::client(bind)?;
+    endpoint.set_default_client_config(net::client_config(&cfg.identity, pinned)?);
+
+    let conn = tokio::time::timeout(Duration::from_secs(5), endpoint.connect(addr, net::SERVER_NAME)?)
+        .await
+        .with_context(|| format!("no answer from {} ({addr}); is sharing on and the port open?", cfg.target))?
+        .with_context(|| format!("connecting to {}", cfg.target))?;
+    let host_fp = trust::peer_fingerprint(&conn)?;
+
+    let (mut send, mut recv) = conn.open_bi().await?;
+    write_msg(
+        &mut send,
+        &ClientMsg::Hello(Hello {
+            protocol: PROTOCOL_VERSION,
+            client_name: cfg.client_name.clone(),
+            desktops: cfg.desktops.clone(),
+        }),
+    )
+    .await?;
+
+    let welcome = loop {
+        match read_msg::<HostMsg>(&mut recv).await? {
+            Some(HostMsg::Welcome(w)) => break w,
+            Some(HostMsg::Rejected { reason }) => bail!("{reason}"),
+            Some(HostMsg::PairingRequired { code }) => sink.on_pairing(code),
+            Some(HostMsg::DesktopError { desktop, reason }) => sink.on_notice(&format!("desktop {desktop}: {reason}")),
+            Some(HostMsg::Pong { .. }) => {}
+            None => bail!("host closed the connection during setup"),
+        }
+    };
+    cfg.trust.lock().expect("lock").trust_host(&host_fp, &welcome.host_name, &cfg.target)?;
+    sink.on_welcome(&welcome);
+
+    // Decoder thread per desktop. Bounded queue: if decoding falls behind, drop and resync.
+    let resync: HashMap<u8, Arc<AtomicBool>> =
+        welcome.desktops.iter().map(|d| (d.desktop, Arc::new(AtomicBool::new(false)))).collect();
+    let decode_us = Arc::new(AtomicU64::new(0));
+    let mut decoders: HashMap<u8, std_mpsc::SyncSender<EncodedFrame>> = HashMap::new();
+    let mut threads = Vec::new();
+    for d in &welcome.desktops {
+        let (tx, rx) = std_mpsc::sync_channel::<EncodedFrame>(3);
+        decoders.insert(d.desktop, tx);
+        let (sink, flag, desktop, decode_us) = (sink.clone(), resync[&d.desktop].clone(), d.desktop, decode_us.clone());
+        threads.push(std::thread::Builder::new().name(format!("decode-{desktop}")).spawn(move || {
+            let mut dec = match H264Decoder::new() {
+                Ok(d) => d,
+                Err(e) => return sink.on_notice(&format!("desktop {desktop}: {e:#}")),
+            };
+            for unit in rx {
+                let t = Instant::now();
+                match dec.decode(&unit.data) {
+                    Ok(Some(frame)) => {
+                        decode_us.store(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+                        sink.on_frame(desktop, frame);
+                    }
+                    Ok(None) => {}
+                    Err(_) => flag.store(true, Ordering::Relaxed),
+                }
+            }
+        })?);
+    }
+    let mut reassemblers: HashMap<u8, Reassembler> =
+        welcome.desktops.iter().map(|d| (d.desktop, Reassembler::new())).collect();
+
+    // Control messages are read by their own task: `read_msg` is not cancel-safe, and the select
+    // loop below wakes for every video datagram.
+    let (host_tx, mut host_rx) = mpsc::unbounded_channel::<Result<Option<HostMsg>>>();
+    tokio::spawn(async move {
+        loop {
+            let m = read_msg::<HostMsg>(&mut recv).await;
+            let last = !matches!(m, Ok(Some(_)));
+            if host_tx.send(m).is_err() || last {
+                break;
+            }
+        }
+    });
+
+    let mut last_key_request: HashMap<u8, Instant> = HashMap::new();
+    let mut ping = tokio::time::interval(Duration::from_secs(1));
+    let (mut rx_bytes, mut rx_frames, mut window, mut rtt_ms) = (0usize, 0u32, Instant::now(), 0f32);
+
+    let ended = loop {
+        tokio::select! {
+            dg = conn.read_datagram() => {
+                let dg = match dg {
+                    Ok(dg) => dg,
+                    Err(quinn::ConnectionError::ApplicationClosed(c)) => {
+                        break Ended::Remote(String::from_utf8_lossy(&c.reason).into_owned());
+                    }
+                    Err(e) => break Ended::Remote(e.to_string()),
+                };
+                rx_bytes += dg.len();
+                let Some(desktop) = peek_desktop(&dg) else { continue };
+                let Some(r) = reassemblers.get_mut(&desktop) else { continue };
+                if resync.get(&desktop).is_some_and(|f| f.swap(false, Ordering::Relaxed)) {
+                    r.resync();
+                }
+                if let Ok(Some(frame)) = r.push(&dg) {
+                    rx_frames += 1;
+                    if decoders[&desktop].try_send(frame).is_err() {
+                        r.resync(); // decoder is behind: skip to the next keyframe
+                    }
+                }
+                if r.take_keyframe_request() {
+                    let due = last_key_request.get(&desktop).is_none_or(|t| t.elapsed() >= KEYFRAME_REQUEST_MIN_GAP);
+                    if due {
+                        last_key_request.insert(desktop, Instant::now());
+                        write_msg(&mut send, &ClientMsg::RequestKeyframe { desktop }).await?;
+                    } else {
+                        r.resync(); // keep the request pending until it may be sent
+                    }
+                }
+            }
+            ev = input.recv() => match ev {
+                Some(ev) => write_msg(&mut send, &ClientMsg::Input(ev)).await?,
+                None => break Ended::Local,
+            },
+            msg = host_rx.recv() => match msg {
+                Some(Ok(Some(HostMsg::Pong { client_time_us }))) => rtt_ms = now_us().saturating_sub(client_time_us) as f32 / 1000.0,
+                Some(Ok(Some(HostMsg::DesktopError { desktop, reason }))) => sink.on_notice(&format!("desktop {desktop}: {reason}")),
+                Some(Ok(Some(_))) => {}
+                _ => break Ended::Remote(conn.close_reason().map(|r| r.to_string()).unwrap_or_else(|| "host closed the session".into())),
+            },
+            _ = ping.tick() => {
+                write_msg(&mut send, &ClientMsg::Ping { client_time_us: now_us() }).await?;
+                let secs = window.elapsed().as_secs_f32().max(0.001);
+                let (lost, recovered) = reassemblers.values().fold((0, 0), |(l, c), r| {
+                    let s = r.stats();
+                    (l + s.frames_lost, c + s.chunks_recovered)
+                });
+                sink.on_stats(&SessionStats {
+                    fps: rx_frames as f32 / secs / reassemblers.len().max(1) as f32,
+                    kbps: rx_bytes as f32 * 8.0 / secs / 1000.0,
+                    rtt_ms,
+                    frames_lost: lost,
+                    chunks_recovered: recovered,
+                    decode_ms: decode_us.load(Ordering::Relaxed) as f32 / 1000.0,
+                });
+                (rx_bytes, rx_frames, window) = (0, 0, Instant::now());
+            }
+            _ = shutdown.changed() => if *shutdown.borrow() { break Ended::Local },
+        }
+    };
+
+    if ended == Ended::Local {
+        let _ = write_msg(&mut send, &ClientMsg::Input(InputEvent::ReleaseAll)).await;
+        let _ = send.finish();
+        conn.close(0u32.into(), b"client disconnected");
+    }
+    drop(decoders);
+    for t in threads {
+        let _ = tokio::task::spawn_blocking(move || t.join()).await;
+    }
+    endpoint.wait_idle().await;
+    Ok(ended)
+}
+
+async fn resolve(target: &str) -> Result<SocketAddr> {
+    let mut addrs = tokio::net::lookup_host(target).await.with_context(|| format!("cannot resolve {target}"))?;
+    let all: Vec<SocketAddr> = addrs.by_ref().collect();
+    all.iter().find(|a| a.is_ipv4()).or(all.first()).copied().with_context(|| format!("{target} has no address"))
+}

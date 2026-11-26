@@ -1,0 +1,126 @@
+//! Lanes talks to PCs on the local network only (same rule as LANPARTY). Local means: this PC, the
+//! private ranges (10/8, 172.16/12, 192.168/16, fc00::/7), link-local addresses, and any address
+//! inside a network this PC is directly attached to (some campus or hall networks hand out public
+//! addresses). Everything else is refused: incoming connections, discovery beacons, the download
+//! page, and typed addresses.
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+pub const NOT_LAN: &str = "that address is not on your local network (Lanes only connects within it)";
+
+pub fn on_lan(ip: IpAddr) -> bool {
+    let ip = match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+        v4 => v4,
+    };
+    let fixed = match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local(),
+    };
+    fixed || attached_networks().iter().any(|(net, prefix)| same_network(ip, *net, *prefix))
+}
+
+fn same_network(ip: IpAddr, net: IpAddr, prefix: u8) -> bool {
+    match (ip, net) {
+        (IpAddr::V4(a), IpAddr::V4(b)) => {
+            let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix as u32) };
+            u32::from(a) & mask == u32::from(b) & mask
+        }
+        (IpAddr::V6(a), IpAddr::V6(b)) => {
+            let mask = if prefix == 0 { 0 } else { u128::MAX << (128 - prefix as u32) };
+            u128::from(a) & mask == u128::from(b) & mask
+        }
+        _ => false,
+    }
+}
+
+/// (address, prefix length) of a network this PC is attached to.
+type Network = (IpAddr, u8);
+
+/// Networks of this PC's network cards, refreshed at most every 30 s. Masks wider than half the
+/// address space (e.g. a /8 on a public address) don't count as a LAN.
+fn attached_networks() -> Vec<Network> {
+    static CACHE: Mutex<Option<(Instant, Vec<Network>)>> = Mutex::new(None);
+    let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, nets)) = c.as_ref()
+        && at.elapsed() < Duration::from_secs(30)
+    {
+        return nets.clone();
+    }
+    let mut nets = Vec::new();
+    for iface in if_addrs::get_if_addrs().unwrap_or_default() {
+        let (ip, prefix, bits) = match &iface.addr {
+            if_addrs::IfAddr::V4(v4) => (IpAddr::V4(v4.ip), u32::from(v4.netmask).count_ones() as u8, 32),
+            if_addrs::IfAddr::V6(v6) => (IpAddr::V6(v6.ip), u128::from(v6.netmask).count_ones() as u8, 128),
+        };
+        if prefix >= bits / 2 {
+            nets.push((ip, prefix));
+        }
+    }
+    *c = Some((Instant::now(), nets.clone()));
+    nets
+}
+
+/// This PC's own addresses.
+pub fn local_addresses() -> Vec<IpAddr> {
+    if_addrs::get_if_addrs().unwrap_or_default().into_iter().map(|i| i.ip()).collect()
+}
+
+/// The address other PCs reach this one at (the interface of the default route), if any.
+pub fn preferred_lan_ip() -> Option<Ipv4Addr> {
+    // A UDP "connect" only picks a route; nothing is sent. 192.0.2.1 is a documentation address.
+    let s = UdpSocket::bind("0.0.0.0:0").ok()?;
+    s.connect("192.0.2.1:9").ok()?;
+    match s.local_addr().ok()? {
+        SocketAddr::V4(a) if !a.ip().is_loopback() && !a.ip().is_unspecified() => Some(*a.ip()),
+        _ => if_addrs::get_if_addrs().ok()?.into_iter().find_map(|i| match i.addr {
+            if_addrs::IfAddr::V4(v4) if !v4.ip.is_loopback() && !v4.ip.is_link_local() => Some(v4.ip),
+            _ => None,
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn private_and_local_ranges_are_lan() {
+        for a in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.9",
+            "172.31.255.1",
+            "192.168.178.20",
+            "169.254.3.4",
+            "::1",
+            "fd12::5",
+            "fe80::1",
+        ] {
+            assert!(on_lan(ip(a)), "{a}");
+        }
+        assert!(on_lan(ip("::ffff:192.168.1.5")), "v4-mapped");
+    }
+
+    #[test]
+    fn public_addresses_are_not() {
+        for a in ["8.8.8.8", "1.1.1.1", "172.32.0.1", "2001:4860:4860::8888"] {
+            // (unless this test machine happens to sit in that network)
+            assert!(!on_lan(ip(a)), "{a}");
+        }
+    }
+
+    #[test]
+    fn subnet_math() {
+        assert!(same_network(ip("203.0.113.77"), ip("203.0.113.1"), 24));
+        assert!(!same_network(ip("203.0.114.77"), ip("203.0.113.1"), 24));
+        assert!(same_network(ip("2001:db8::9"), ip("2001:db8::1"), 64));
+        assert!(!same_network(ip("10.0.0.1"), ip("2001:db8::1"), 64));
+    }
+}

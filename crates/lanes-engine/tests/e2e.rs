@@ -1,0 +1,241 @@
+//! Real host and client over UDP on localhost: QUIC, pairing, pinning, H.264, FEC, input.
+
+use lanes_engine::client::{self, ClientConfig, Ended};
+use lanes_engine::host::{self, HostConfig, PairingRequest};
+use lanes_engine::media::{BgraFrame, FrameSink, SyntheticPlatform};
+use lanes_engine::trust::{Identity, TrustStore};
+use lanes_engine::{DesktopRequest, InputEvent, Welcome};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, oneshot, watch};
+
+#[derive(Default)]
+struct Collect {
+    welcome: Mutex<Option<Welcome>>,
+    frames: Mutex<HashMap<u8, Vec<(u32, u32)>>>,
+    notices: Mutex<Vec<String>>,
+    pairing_codes: Mutex<Vec<u32>>,
+}
+
+impl FrameSink for Collect {
+    fn on_welcome(&self, w: &Welcome) {
+        *self.welcome.lock().unwrap() = Some(w.clone());
+    }
+    fn on_frame(&self, desktop: u8, f: BgraFrame) {
+        self.frames.lock().unwrap().entry(desktop).or_default().push((f.width, f.height));
+    }
+    fn on_notice(&self, m: &str) {
+        self.notices.lock().unwrap().push(m.to_string());
+    }
+    fn on_pairing(&self, code: u32) {
+        self.pairing_codes.lock().unwrap().push(code);
+    }
+}
+
+struct Host {
+    addr: SocketAddr,
+    stop: watch::Sender<bool>,
+    task: tokio::task::JoinHandle<anyhow::Result<()>>,
+    inputs: Arc<Mutex<Vec<InputEvent>>>,
+    dir: PathBuf,
+    fingerprint: [u8; 32],
+    /// Pairing requests seen, with the code the host showed.
+    requests: Arc<Mutex<Vec<u32>>>,
+}
+
+#[derive(Clone, Copy)]
+enum Answer {
+    Allow,
+    Deny,
+}
+
+fn temp(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("ld-e2e-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+async fn start_host(tag: &str, displays: Vec<(u32, u32)>) -> Host {
+    start_host_answering(tag, displays, Answer::Allow).await
+}
+
+async fn start_host_answering(tag: &str, displays: Vec<(u32, u32)>, answer: Answer) -> Host {
+    let dir = temp(tag);
+    let inputs: Arc<Mutex<Vec<InputEvent>>> = Arc::default();
+    let sink = inputs.clone();
+    let platform = SyntheticPlatform { displays, on_input: Some(Arc::new(move |e| sink.lock().unwrap().push(e))) };
+    let identity = Identity::load_or_create(&dir.join("host")).unwrap();
+    let fingerprint = identity.fingerprint;
+    let (pair_tx, mut pair_rx) = mpsc::unbounded_channel::<PairingRequest>();
+    let requests: Arc<Mutex<Vec<u32>>> = Arc::default();
+    let seen = requests.clone();
+    tokio::spawn(async move {
+        while let Some(r) = pair_rx.recv().await {
+            seen.lock().unwrap().push(r.code);
+            let _ = r.respond.send(matches!(answer, Answer::Allow));
+        }
+    });
+    let cfg = HostConfig {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        host_name: "test-host".into(),
+        identity,
+        trust: TrustStore::shared(dir.join("host/trusted.json")).unwrap(),
+        pairing: Some(pair_tx),
+        events: None,
+    };
+    let (stop, stop_rx) = watch::channel(false);
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let task = tokio::spawn(host::serve(cfg, Arc::new(platform), stop_rx, Some(ready_tx)));
+    Host { addr: ready_rx.await.unwrap(), stop, task, inputs, dir, fingerprint, requests }
+}
+
+fn client_cfg(host: &Host, name: &str, desktops: &[(u8, u32)]) -> ClientConfig {
+    let dir = host.dir.join(name);
+    ClientConfig {
+        target: format!("127.0.0.1:{}", host.addr.port()),
+        expected_host: None,
+        client_name: name.into(),
+        desktops: desktops
+            .iter()
+            .map(|&(desktop, source_display)| DesktopRequest { desktop, source_display, fps: 30, bitrate_kbps: 4000 })
+            .collect(),
+        identity: Identity::load_or_create(&dir).unwrap(),
+        trust: TrustStore::shared(dir.join("trusted.json")).unwrap(),
+    }
+}
+
+async fn wait_for(what: &str, timeout: Duration, mut cond: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !cond() {
+        assert!(start.elapsed() < timeout, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn streams_two_desktops_and_forwards_input() {
+    let host = start_host("main", vec![(320, 180), (256, 144)]).await;
+    let sink = Arc::new(Collect::default());
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (stop, stop_rx) = watch::channel(false);
+    let cfg = client_cfg(&host, "laptop", &[(1, 0), (2, 1)]);
+    let client_trust = cfg.trust.clone();
+    let client = tokio::spawn(client::run(cfg, sink.clone(), input_rx, stop_rx));
+
+    wait_for("frames on both desktops", Duration::from_secs(30), || {
+        let f = sink.frames.lock().unwrap();
+        f.get(&1).is_some_and(|v| v.len() >= 3) && f.get(&2).is_some_and(|v| v.len() >= 3)
+    })
+    .await;
+    let welcome = sink.welcome.lock().unwrap().clone().unwrap();
+    assert_eq!(welcome.host_name, "test-host");
+    assert_eq!(welcome.desktops.len(), 2);
+    assert!(sink.frames.lock().unwrap()[&1].iter().all(|&s| s == (320, 180)));
+    assert!(sink.frames.lock().unwrap()[&2].iter().all(|&s| s == (256, 144)));
+
+    input_tx.send(InputEvent::MouseMove { desktop: 2, x: 100, y: 200 }).unwrap();
+    input_tx.send(InputEvent::Key { scancode: 0x1E, extended: false, down: true }).unwrap();
+    wait_for("input on host", Duration::from_secs(5), || host.inputs.lock().unwrap().len() >= 2).await;
+    assert_eq!(host.inputs.lock().unwrap()[0], InputEvent::MouseMove { desktop: 2, x: 100, y: 200 });
+
+    stop.send(true).unwrap();
+    assert_eq!(client.await.unwrap().unwrap(), Ended::Local);
+    wait_for("host releases keys", Duration::from_secs(5), || {
+        host.inputs.lock().unwrap().contains(&InputEvent::ReleaseAll)
+    })
+    .await;
+    // First connection needed pairing; both sides saw the same code; both now trust each other.
+    let host_codes = host.requests.lock().unwrap().clone();
+    assert_eq!(host_codes.len(), 1);
+    assert_eq!(*sink.pairing_codes.lock().unwrap(), host_codes);
+    assert!(client_trust.lock().unwrap().host(&host.fingerprint).is_some(), "host remembered");
+
+    // Second connection: no pairing prompt.
+    let sink2 = Arc::new(Collect::default());
+    let (_tx, rx) = mpsc::unbounded_channel();
+    let (stop2, stop_rx2) = watch::channel(false);
+    let again = tokio::spawn(client::run(client_cfg(&host, "laptop", &[(1, 0)]), sink2.clone(), rx, stop_rx2));
+    wait_for("frames after reconnect", Duration::from_secs(30), || !sink2.frames.lock().unwrap().is_empty()).await;
+    assert_eq!(host.requests.lock().unwrap().len(), 1, "paired devices are not asked again");
+    assert!(sink2.pairing_codes.lock().unwrap().is_empty());
+    stop2.send(true).unwrap();
+    again.await.unwrap().unwrap();
+
+    host.stop.send(true).unwrap();
+    host.task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn declined_pairing_is_refused_and_not_remembered() {
+    let host = start_host_answering("declined", vec![(320, 180)], Answer::Deny).await;
+    let (_tx, rx) = mpsc::unbounded_channel();
+    let (_stop, stop_rx) = watch::channel(false);
+    let cfg = client_cfg(&host, "stranger", &[(1, 0)]);
+    let trust = cfg.trust.clone();
+    let err = client::run(cfg, Arc::new(Collect::default()), rx, stop_rx).await.unwrap_err();
+    assert!(format!("{err:#}").contains("declined"), "{err:#}");
+    assert!(trust.lock().unwrap().host(&host.fingerprint).is_none());
+    host.stop.send(true).unwrap();
+    host.task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn changed_host_certificate_is_refused() {
+    let host = start_host("pin", vec![(320, 180)]).await;
+    let mut cfg = client_cfg(&host, "laptop", &[(1, 0)]);
+    cfg.expected_host = Some([7; 32]); // e.g. a spoofed discovery beacon
+    let (_tx, rx) = mpsc::unbounded_channel();
+    let (_stop, stop_rx) = watch::channel(false);
+    let err = client::run(cfg, Arc::new(Collect::default()), rx, stop_rx).await.unwrap_err();
+    assert!(format!("{err:#}").contains("certificate changed"), "{err:#}");
+    host.stop.send(true).unwrap();
+    host.task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn missing_display_is_reported_and_others_still_stream() {
+    let host = start_host("missing", vec![(320, 180)]).await;
+    let sink = Arc::new(Collect::default());
+    let (_tx, rx) = mpsc::unbounded_channel();
+    let (stop, stop_rx) = watch::channel(false);
+    let client = tokio::spawn(client::run(client_cfg(&host, "laptop", &[(1, 0), (2, 5)]), sink.clone(), rx, stop_rx));
+    wait_for("desktop 1 frames", Duration::from_secs(30), || {
+        sink.frames.lock().unwrap().get(&1).is_some_and(|v| !v.is_empty())
+    })
+    .await;
+    assert!(sink.notices.lock().unwrap().iter().any(|n| n.contains("desktop 2") && n.contains("does not exist")));
+    assert_eq!(sink.welcome.lock().unwrap().as_ref().unwrap().desktops.len(), 1);
+    stop.send(true).unwrap();
+    client.await.unwrap().unwrap();
+    host.stop.send(true).unwrap();
+    host.task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn second_client_replaces_the_first() {
+    let host = start_host("replace", vec![(320, 180)]).await;
+    let (_tx1, rx1) = mpsc::unbounded_channel();
+    let (_s1, stop1) = watch::channel(false);
+    let sink1 = Arc::new(Collect::default());
+    let first = tokio::spawn(client::run(client_cfg(&host, "laptop", &[(1, 0)]), sink1.clone(), rx1, stop1));
+    wait_for("first client frames", Duration::from_secs(30), || !sink1.frames.lock().unwrap().is_empty()).await;
+
+    let (_tx2, rx2) = mpsc::unbounded_channel();
+    let (s2, stop2) = watch::channel(false);
+    let sink2 = Arc::new(Collect::default());
+    let second = tokio::spawn(client::run(client_cfg(&host, "tablet", &[(1, 0)]), sink2.clone(), rx2, stop2));
+    match tokio::time::timeout(Duration::from_secs(10), first).await.unwrap().unwrap().unwrap() {
+        Ended::Remote(reason) => assert!(reason.contains("replaced"), "{reason}"),
+        other => panic!("{other:?}"),
+    }
+    wait_for("second client frames", Duration::from_secs(30), || !sink2.frames.lock().unwrap().is_empty()).await;
+    s2.send(true).unwrap();
+    second.await.unwrap().unwrap();
+    host.stop.send(true).unwrap();
+    host.task.await.unwrap().unwrap();
+}
