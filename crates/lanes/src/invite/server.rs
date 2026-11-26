@@ -339,7 +339,8 @@ mod tests {
         assert_eq!(get(addr, "POST", "/", "").0, "HTTP/1.1 405 Method Not Allowed");
         if page::HOST_OS == Os::Windows {
             let ps = String::from_utf8(get(addr, "GET", "/install.ps1", "Host: 192.168.1.20:47800\r\n").2).unwrap();
-            assert!(ps.contains("http://192.168.1.20:47800/download/Lanes.exe"));
+            // Asked from this PC too, so it names this PC's LAN address, not the Host header.
+            assert!(ps.contains(&format!("http://{me}:{}/download/Lanes.exe", addr.port())), "{ps}");
         } else {
             assert_eq!(get(addr, "GET", "/install.ps1", "").0, "HTTP/1.1 404 Not Found");
         }
