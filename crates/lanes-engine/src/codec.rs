@@ -99,7 +99,7 @@ impl H264Decoder {
         let (w, h) = yuv.dimensions();
         let mut data = vec![0u8; w * h * 4];
         yuv.write_rgba8(&mut data);
-        for px in data.chunks_exact_mut(4) {
+        for px in data.as_chunks_mut::<4>().0 {
             px.swap(0, 2); // RGBA -> BGRA
         }
         Ok(Some(BgraFrame { width: w as u32, height: h as u32, data }))
