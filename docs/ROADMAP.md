@@ -62,6 +62,7 @@ New ideas go to **Backlog**.
   signatures change with every build); Developer ID + notarization if it gets shared wider
 - Mac: download page hands out the .app (zip) and a `curl … | sh` installer; a PC keeps the
   other platform's build so Windows can hand out the Mac app and the other way round
+- Windows: CLI commands started from PowerShell return at once (windowed exe); bash/cmd wait
 - Choose the modifier mapping (Ctrl→⌘ or Ctrl→⌃) in Settings
 - Kick a single viewer (today: "Stop sharing" ends all)
 - Light theme / follow system theme
