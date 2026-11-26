@@ -91,6 +91,7 @@ jobs:
           kill %1 || true
           cat "$RUNNER_TEMP/host.log"
           grep -q "fps" "$RUNNER_TEMP/client.log"
+          ! grep -q "from This PC" "$RUNNER_TEMP/host.log" # the Mac's own name is used
 
       - uses: actions/upload-artifact@v4
         with:
