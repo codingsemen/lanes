@@ -1,0 +1,304 @@
+//! Persisted user settings.
+//!
+//! The number of desktops is configurable at any time (1..=3, default 2). Three profiles are
+//! always stored so lowering and raising the count never loses a profile's configuration.
+
+use serde::{Deserialize, Serialize};
+
+pub const MIN_DESKTOPS: u8 = 1;
+pub const MAX_DESKTOPS: u8 = 3;
+pub const DEFAULT_DESKTOPS: u8 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
+pub const DISCOVERY_PORT: u16 = 47801;
+pub const DEFAULT_PORT: u16 = 47800;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub schema: u32,
+    /// How many desktops this PC opens when it connects (1..=3).
+    pub desktop_count: u8,
+    /// Always exactly `MAX_DESKTOPS` entries; only the first `desktop_count` are used.
+    pub desktops: Vec<DesktopProfile>,
+    pub host: HostSettings,
+    pub client: ClientSettings,
+    pub invite: InviteSettings,
+    pub ui: UiSettings,
+}
+
+/// The download page other PCs open in a browser to get Lanes from this PC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InviteSettings {
+    /// Serve the page (TCP, same number as the host port; the next free one if taken). LAN only.
+    pub enabled: bool,
+}
+
+impl Default for InviteSettings {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiSettings {
+    /// Closing the window keeps Lanes running in the tray (so this PC stays reachable).
+    pub close_to_tray: bool,
+}
+
+impl Default for UiSettings {
+    fn default() -> Self {
+        Self { close_to_tray: true }
+    }
+}
+
+/// One lane = one remote desktop (a host display shown in a window on a local monitor).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DesktopProfile {
+    pub name: String,
+    /// Host display streamed for this desktop (0 = left-most). `None` = same index as the desktop.
+    pub source_display: Option<u32>,
+    /// Local monitor the viewer window goes to (0 = left-most). `None` = same index as the desktop.
+    pub monitor: Option<u32>,
+    pub fps: u32,
+    pub bitrate_kbps: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HostSettings {
+    /// Share this PC: visible on the network and accepting (paired) connections.
+    pub enabled: bool,
+    /// UDP port (QUIC).
+    pub port: u16,
+    /// Shown to other PCs. Empty = computer name.
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClientSettings {
+    /// Last address typed into "Connect by address" (name or IP, optionally `:port`).
+    pub last_address: String,
+    /// `true`: borderless fullscreen on the lane's monitor. `false`: normal window.
+    pub fullscreen: bool,
+}
+
+impl DesktopProfile {
+    pub fn default_for(index: usize) -> Self {
+        Self {
+            name: format!("Desktop {}", index + 1),
+            source_display: None,
+            monitor: None,
+            fps: 30,
+            bitrate_kbps: 20_000,
+        }
+    }
+
+    pub fn source_display_for(&self, index: usize) -> u32 {
+        self.source_display.unwrap_or(index as u32)
+    }
+}
+
+impl Default for DesktopProfile {
+    fn default() -> Self {
+        Self::default_for(0)
+    }
+}
+
+impl Default for HostSettings {
+    fn default() -> Self {
+        Self { enabled: true, port: DEFAULT_PORT, name: String::new() }
+    }
+}
+
+impl Default for ClientSettings {
+    fn default() -> Self {
+        Self { last_address: String::new(), fullscreen: true }
+    }
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            schema: SCHEMA_VERSION,
+            desktop_count: DEFAULT_DESKTOPS,
+            desktops: (0..MAX_DESKTOPS as usize).map(DesktopProfile::default_for).collect(),
+            host: HostSettings::default(),
+            client: ClientSettings::default(),
+            invite: InviteSettings::default(),
+            ui: UiSettings::default(),
+        }
+    }
+}
+
+impl Settings {
+    /// The profiles of the active desktops, in order.
+    pub fn active_desktops(&self) -> &[DesktopProfile] {
+        let n = (self.desktop_count as usize).min(self.desktops.len());
+        &self.desktops[..n]
+    }
+
+    /// Sets the desktop count, clamped to the supported range. Returns the applied value.
+    pub fn set_desktop_count(&mut self, count: u8) -> u8 {
+        self.desktop_count = count.clamp(MIN_DESKTOPS, MAX_DESKTOPS);
+        self.desktop_count
+    }
+
+    /// `host:port` for a typed address, adding the default port if none was given.
+    pub fn with_default_port(address: &str) -> Option<String> {
+        let a = address.trim();
+        if a.is_empty() {
+            return None;
+        }
+        let has_port =
+            a.rsplit_once(':').is_some_and(|(h, p)| !h.is_empty() && !h.ends_with(':') && p.parse::<u16>().is_ok());
+        Some(if has_port { a.to_string() } else { format!("{a}:{DEFAULT_PORT}") })
+    }
+
+    /// Display name of this PC.
+    pub fn display_name(&self, machine: &str) -> String {
+        if self.host.name.trim().is_empty() { machine.to_string() } else { self.host.name.trim().to_string() }
+    }
+
+    /// Repairs out-of-range values. Returns human-readable warnings for everything it changed.
+    pub fn normalize(&mut self) -> Vec<String> {
+        let mut warnings = Vec::new();
+
+        if self.schema != SCHEMA_VERSION {
+            warnings.push(format!("settings schema {} migrated to {}", self.schema, SCHEMA_VERSION));
+            if self.schema < 3 {
+                // Lanes finds PCs on the network; sharing is on by default (connections need pairing).
+                self.host.enabled = true;
+            }
+            self.schema = SCHEMA_VERSION;
+        }
+
+        let clamped = self.desktop_count.clamp(MIN_DESKTOPS, MAX_DESKTOPS);
+        if clamped != self.desktop_count {
+            warnings.push(format!(
+                "desktop_count {} out of range {MIN_DESKTOPS}..={MAX_DESKTOPS}, using {clamped}",
+                self.desktop_count
+            ));
+            self.desktop_count = clamped;
+        }
+
+        let max = MAX_DESKTOPS as usize;
+        if self.desktops.len() != max {
+            warnings.push(format!("expected {max} desktop profiles, found {}; padded/truncated", self.desktops.len()));
+            self.desktops.truncate(max);
+            while self.desktops.len() < max {
+                self.desktops.push(DesktopProfile::default_for(self.desktops.len()));
+            }
+        }
+
+        for (i, d) in self.desktops.iter_mut().enumerate() {
+            let label = format!("desktop {}", i + 1);
+            clamp_field(&mut d.fps, 5, 240, &label, "fps", &mut warnings);
+            clamp_field(&mut d.bitrate_kbps, 1_000, 500_000, &label, "bitrate_kbps", &mut warnings);
+            if d.name.trim().is_empty() {
+                d.name = format!("Desktop {}", i + 1);
+            }
+        }
+
+        if self.host.port < 1024 {
+            warnings.push(format!("host port {} reserved, using {DEFAULT_PORT}", self.host.port));
+            self.host.port = DEFAULT_PORT;
+        }
+
+        warnings
+    }
+}
+
+fn clamp_field(v: &mut u32, min: u32, max: u32, label: &str, field: &str, warnings: &mut Vec<String>) {
+    let c = (*v).clamp(min, max);
+    if c != *v {
+        warnings.push(format!("{label} {field} {v} out of range {min}..={max}, using {c}"));
+        *v = c;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_have_two_of_three_desktops() {
+        let s = Settings::default();
+        assert_eq!(s.desktop_count, 2);
+        assert_eq!(s.desktops.len(), 3);
+        assert_eq!(s.active_desktops().len(), 2);
+        assert_eq!(s.desktops[2].source_display_for(2), 2);
+    }
+
+    #[test]
+    fn desktop_count_is_clamped() {
+        let mut s = Settings::default();
+        assert_eq!(s.set_desktop_count(0), 1);
+        assert_eq!(s.set_desktop_count(3), 3);
+        assert_eq!(s.set_desktop_count(9), 3);
+        assert_eq!(s.active_desktops().len(), 3);
+    }
+
+    #[test]
+    fn lowering_count_keeps_profiles() {
+        let mut s = Settings::default();
+        s.desktops[2].name = "Gaming".into();
+        s.set_desktop_count(1);
+        s.set_desktop_count(3);
+        assert_eq!(s.desktops[2].name, "Gaming");
+    }
+
+    #[test]
+    fn typed_addresses_get_default_port() {
+        assert_eq!(Settings::with_default_port("  "), None);
+        assert_eq!(Settings::with_default_port("gaming-pc").as_deref(), Some("gaming-pc:47800"));
+        assert_eq!(Settings::with_default_port("192.168.1.5:9000").as_deref(), Some("192.168.1.5:9000"));
+        assert_eq!(Settings::with_default_port("[fe80::1]:9000").as_deref(), Some("[fe80::1]:9000"));
+    }
+
+    #[test]
+    fn sharing_is_on_by_default_and_display_name_falls_back() {
+        let mut s = Settings::default();
+        assert!(s.host.enabled);
+        assert!(s.invite.enabled, "the download page is on by default");
+        assert_eq!(s.display_name("PC-1"), "PC-1");
+        s.host.name = " Studio ".into();
+        assert_eq!(s.display_name("PC-1"), "Studio");
+    }
+
+    #[test]
+    fn normalize_repairs_bad_values() {
+        let mut s = Settings { desktop_count: 7, ..Default::default() };
+        s.desktops.truncate(1);
+        s.desktops[0].fps = 5000;
+        s.host.port = 80;
+        let w = s.normalize();
+        assert_eq!(s.desktop_count, 3);
+        assert_eq!(s.desktops.len(), 3);
+        assert_eq!(s.desktops[0].fps, 240);
+        assert_eq!(s.host.port, DEFAULT_PORT);
+        assert!(w.len() >= 4, "{w:?}");
+    }
+
+    #[test]
+    fn normalize_is_silent_for_defaults() {
+        let mut s = Settings::default();
+        assert!(s.normalize().is_empty());
+        assert_eq!(s, Settings::default());
+    }
+
+    #[test]
+    fn old_schema_migrates_and_unknown_keys_are_ignored() {
+        let mut s: Settings =
+            serde_json::from_str(r#"{"schema": 2, "desktop_count": 3, "host": {"enabled": false, "access_key": "X"}}"#)
+                .unwrap();
+        let w = s.normalize();
+        assert_eq!(s.schema, SCHEMA_VERSION);
+        assert_eq!(s.desktop_count, 3);
+        assert!(s.host.enabled, "sharing switched on by the v3 migration");
+        assert_eq!(w.len(), 1);
+    }
+}

@@ -1,0 +1,9 @@
+[package]
+name = "lanes-core"
+description = "Platform-independent basics of Lanes: settings, persistence, logging, display geometry."
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
