@@ -37,6 +37,8 @@ Never set by hand (`Cargo.toml` stays `0.0.0`). `build.rs` reads `LD_VERSION`:
 Release = push a tag `vX.Y.Z`; CI builds, tests and attaches the exe to a GitHub release.
 
 The workflow is `.github/workflows/ci.yml` (Windows build and release, macOS app).
+Every green push to `main` also refreshes the pre-release **Latest main build** (tag `latest`)
+with `lanes.exe` and `Lanes-macOS.zip`.
 
 ## macOS
 
