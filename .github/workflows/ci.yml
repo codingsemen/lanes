@@ -75,7 +75,22 @@ jobs:
       - name: Diagnose (screen capture on the runner; informational)
         continue-on-error: true
         timeout-minutes: 2
-        run: ./dist/Lanes.app/Contents/MacOS/lanes diagnose
+        run: ./dist/Lanes.app/Contents/MacOS/lanes diagnose --input
+      - name: End to end on the Mac (real capture → QUIC → client; informational)
+        continue-on-error: true
+        timeout-minutes: 3
+        run: |
+          lanes=./dist/Lanes.app/Contents/MacOS/lanes
+          export LANES_HOME="$RUNNER_TEMP/host"
+          mkdir -p "$LANES_HOME" && echo '{"host":{"port":47900,"name":"CI Mac"}}' > "$LANES_HOME/settings.json"
+          $lanes host --accept-new > "$RUNNER_TEMP/host.log" 2>&1 &
+          sleep 4
+          export LANES_HOME="$RUNNER_TEMP/client"
+          $lanes set-lanes 1
+          $lanes connect 127.0.0.1:47900 --seconds 8 | tee "$RUNNER_TEMP/client.log"
+          kill %1 || true
+          cat "$RUNNER_TEMP/host.log"
+          grep -q "fps" "$RUNNER_TEMP/client.log"
 
       - uses: actions/upload-artifact@v4
         with:
