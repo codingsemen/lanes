@@ -72,6 +72,11 @@ the tray*). Tray → *Quit* to stop it.
 Lanes runs on Apple Silicon Macs too, so a Windows PC can view and control a Mac. CI builds
 `Lanes.app` on every push (Actions → latest run → *Lanes-macOS-…*).
 
+Easiest: put `Lanes-macOS.zip` next to `lanes.exe` on the Windows PC. Its download page then
+offers Macs the app and a Terminal line (`curl -fsSL http://<pc>:47800/install-mac.sh | sh`)
+that installs it into Applications without the Gatekeeper flag, and **Invite a PC** shows it too.
+By hand instead:
+
 1. Unzip it, move **Lanes.app** to *Applications*. It isn't signed by an Apple developer
    account yet, so remove the download flag once in Terminal:
    `xattr -dr com.apple.quarantine /Applications/Lanes.app`
