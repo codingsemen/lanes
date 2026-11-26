@@ -54,7 +54,13 @@ pub async fn run(
 
     let conn = tokio::time::timeout(Duration::from_secs(5), endpoint.connect(addr, net::SERVER_NAME)?)
         .await
-        .with_context(|| format!("no answer from {} ({addr}); is sharing on and the port open?", cfg.target))?
+        .with_context(|| {
+            format!(
+                "{} ({addr}) doesn't answer. Is Lanes open there with sharing on? A Mac's firewall can block \
+                 Lanes: the Lanes window on the Mac shows how to allow it.",
+                cfg.target
+            )
+        })?
         .with_context(|| format!("connecting to {}", cfg.target))?;
     let host_fp = trust::peer_fingerprint(&conn)?;
 

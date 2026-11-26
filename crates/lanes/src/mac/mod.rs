@@ -1,8 +1,12 @@
 //! macOS pieces: ScreenCaptureKit capture, CGEvent input, privacy permissions.
 
 pub mod capture;
+pub mod firewall;
 pub mod input;
 pub mod permissions;
+
+/// Must match `CFBundleIdentifier` in packaging/macos/Info.plist and the signing identifier.
+pub const BUNDLE_ID: &str = "io.github.codingsemen.lanes";
 
 use objc2_foundation::{NSActivityOptions, NSProcessInfo, NSString};
 

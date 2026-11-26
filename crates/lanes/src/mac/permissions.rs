@@ -46,6 +46,17 @@ pub fn request_accessibility() -> bool {
     unsafe { AXIsProcessTrustedWithOptions(objc2::rc::Retained::as_ptr(&options).cast()) }
 }
 
+/// Removes Lanes' entries from both lists, so macOS asks again. Needed when System Settings shows
+/// "Lanes" as allowed but that entry belongs to a differently signed (older) build.
+pub fn reset() -> bool {
+    ["ScreenCapture", "Accessibility"].iter().all(|service| {
+        std::process::Command::new("/usr/bin/tccutil")
+            .args(["reset", service, super::BUNDLE_ID])
+            .status()
+            .is_ok_and(|s| s.success())
+    })
+}
+
 /// Opens a System Settings pane (one of the `*_PANE` URLs).
 pub fn open_settings(pane: &str) {
     let _ = std::process::Command::new("/usr/bin/open").arg(pane).spawn();
