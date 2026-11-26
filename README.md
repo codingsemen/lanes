@@ -67,6 +67,23 @@ input injection ◄──────────── encrypted control stream
 Closing the window keeps Lanes in the tray so your PC stays reachable (Settings → *Keep running in
 the tray*). Tray → *Quit* to stop it.
 
+## Sharing a Mac
+
+Lanes runs on Apple Silicon Macs too, so a Windows PC can view and control a Mac. CI builds
+`Lanes.app` on every push (Actions → latest run → *Lanes-macOS-…*).
+
+1. Unzip it, move **Lanes.app** to *Applications*. It isn't signed by an Apple developer
+   account yet, so remove the download flag once in Terminal:
+   `xattr -dr com.apple.quarantine /Applications/Lanes.app`
+2. Open Lanes. Allow **Local Network** when macOS asks.
+3. The window shows what's still missing: **Screen & System Audio Recording** (restart Lanes
+   after allowing it) and **Accessibility** (for mouse and keyboard).
+4. On the Windows PC, the Mac appears under Nearby PCs. Set lanes to 1 for a single-screen Mac.
+
+Keys go by position (your Mac's layout decides the character). Shortcuts work the PC way:
+**Ctrl → ⌘**, **Alt → ⌥**, **Windows key → ⌃**. Each new build asks for the two permissions again
+(ad-hoc signature); closing the window minimizes Lanes to the Dock while the Mac is shared.
+
 ## Command line
 
 ```
@@ -87,8 +104,7 @@ certificate), `logs\`. Settings from the earlier `local-desktop` folder are move
 
 - Built and tested end-to-end on Linux (real QUIC/UDP, discovery, pairing, the UI itself); the
   Windows capture, input and lane-window code is compiled and linted but **not yet run on Windows**.
-- Windows only for now. macOS is planned (see the roadmap); the network, pairing, invite and UI
-  code is already portable and CI builds and tests it on macOS.
+- A Mac can be shared (viewed from a PC) but can't view other PCs yet; software H.264 on the Mac.
 - Software H.264; Win key / Alt+Tab stay local; no audio, clipboard, mic, camera or USB yet;
   the other PC streams its existing monitors (virtual displays come later). See the roadmap.
 

@@ -38,6 +38,14 @@ Release = push a tag `vX.Y.Z`; CI builds, tests and attaches the exe to a GitHub
 
 The workflow is `.github/workflows/ci.yml` (Windows build and release, macOS app).
 
+## macOS
+
+On a Mac (Apple Silicon, Xcode command line tools, Rust): `scripts/build-macos-app.sh` builds
+`dist/Lanes.app` and `dist/Lanes-macOS.zip`, ad-hoc signed. CI does the same on `macos-latest`.
+
+Without a Mac, the Mac code can still be type-checked from Linux: `cargo check -Zbuild-std
+--target aarch64-apple-darwin` with the C/C++ compiler replaced by a stub (nothing gets linked).
+
 ## Try it without Windows
 
 The window and the whole network stack run on Linux too (test pattern instead of screen capture).

@@ -24,6 +24,19 @@ New ideas go to **Backlog**.
       invite a third PC via the page and via PowerShell (firewall prompt covers TCP + UDP?)
 - [ ] Fix whatever the first real run shows
 
+## Milestone 1.6 — Share a Mac (current: Windows PC views the Mac)
+- [x] Screen capture with ScreenCaptureKit (macOS 12.3+), Retina screens up to 2560×1600
+- [x] Mouse and keyboard with CGEvent: PC keys by position, Ctrl→⌘, Alt→⌥, Windows key→⌃,
+      double-clicks, scrolling, modifier flags on every event
+- [x] Screen Recording / Accessibility: checked, macOS prompts, permission card with
+      "Open System Settings" and "Restart Lanes"
+- [x] App Nap off; closing the window minimizes to the Dock while the Mac is shared
+- [x] `Lanes.app` built, ad-hoc signed and uploaded by CI on Apple Silicon; settings in
+      `~/Library/Application Support/Lanes`
+- [ ] **Validate on the M2 Pro**: discovery both ways (Local Network prompt, firewall), pairing,
+      picture, mouse, keyboard (German layout: ^ and < keys may be swapped on ISO Macs), 1 lane
+- [ ] Fix whatever that run shows
+
 ## Milestone 2 — Parsec-level latency
 - [ ] GPU H.264/HEVC encode via Media Foundation (NVENC/AMF/QSV), zero-copy from the capture texture
 - [ ] GPU decode (D3D11VA) + D3D11 presenter in lane windows (replaces GDI)
@@ -31,20 +44,7 @@ New ideas go to **Backlog**.
 - [ ] Keyboard hook in focused lane (Win key, Alt+Tab go to the other PC)
 - [ ] Adaptive bitrate from loss/RTT; stats overlay in lane windows
 - [ ] Audio (WASAPI loopback → Opus)
-
-## Milestone 2.5 — macOS
-Everything above the platform layer already builds on macOS (engine, discovery, pairing, invite
-page, window); CI compiles and tests it on `macos-latest`. What's missing is the platform layer and
-packaging:
-- [ ] Capture: ScreenCaptureKit (macOS 12.3+) incl. the Screen Recording permission flow
-- [ ] Input: CGEvent injection incl. the Accessibility permission flow; Cmd↔Ctrl mapping to/from Windows
-- [ ] Lane windows: one NSWindow per monitor with a Metal (or wgpu) presenter
-- [ ] VideoToolbox H.264 encode/decode
-- [ ] Packaging: `Lanes.app` (universal binary), ad-hoc signed; built by a macOS CI job
-- [ ] Invite for Mac visitors: `curl … | sh` one-liner (no quarantine flag, like PowerShell on Windows),
-      Gatekeeper note for the manual download
-- [ ] Cross-platform invite: a PC keeps the other platform's build it got (from a peer or a release),
-      so a Windows PC can hand out the Mac app and the other way round
+- [ ] Mac: VideoToolbox H.264 encode (software openh264 today)
 
 ## Milestone 3 — Lanes from the app
 - [ ] Virtual displays on the shared PC per lane (IddCx driver), sized to your monitor
@@ -57,6 +57,12 @@ packaging:
 - [ ] Generic USB via USB/IP automation
 
 ## Backlog
+- Mac as viewer (lane windows on the Mac's displays); Mac menu bar item instead of the Dock
+- Mac: stable code-signing identity so macOS keeps the permissions across updates (ad-hoc
+  signatures change with every build); Developer ID + notarization if it gets shared wider
+- Mac: download page hands out the .app (zip) and a `curl … | sh` installer; a PC keeps the
+  other platform's build so Windows can hand out the Mac app and the other way round
+- Choose the modifier mapping (Ctrl→⌘ or Ctrl→⌃) in Settings
 - Kick a single viewer (today: "Stop sharing" ends all)
 - Light theme / follow system theme
 - Show the other PC's real screen count in lane settings (instead of Screen 1–3)
