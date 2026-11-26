@@ -1,0 +1,198 @@
+//! Injects the client's mouse and keyboard on this Mac with CGEvent.
+//!
+//! Needs the Accessibility permission (macOS drops the events silently without it; the first
+//! session shows macOS's prompt). Keys arrive as PC scan codes and go through `keymap`
+//! (Ctrl → ⌘, Alt → ⌥, Windows key → ⌃). Modifier flags are set on every event ourselves, since
+//! synthesized key events don't pick up earlier synthesized modifier presses everywhere.
+
+use super::permissions;
+use crate::keymap::{self, MacModifier};
+use lanes_engine::media::InputInjector;
+use lanes_engine::{InputEvent, MouseButton};
+use objc2_core_foundation::{CFRetained, CGPoint, CGRect};
+use objc2_core_graphics::{
+    CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventTapLocation, CGEventType,
+    CGMouseButton, CGScrollEventUnit,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
+
+const DOUBLE_CLICK: Duration = Duration::from_millis(500);
+const DOUBLE_CLICK_DISTANCE: f64 = 4.0;
+
+pub struct MacInjector {
+    source: Option<CFRetained<CGEventSource>>,
+    /// Display bounds in points, numbered like the capturer's displays.
+    displays: Vec<CGRect>,
+    pos: CGPoint,
+    buttons: BTreeSet<u8>,
+    keys: BTreeSet<(u16, bool)>,
+    /// Held modifier keys by Mac key code.
+    modifiers: BTreeMap<u16, MacModifier>,
+    last_click: Option<(MouseButton, Instant, CGPoint, i64)>,
+    click_count: i64,
+}
+
+// SAFETY: CGEventSource is an immutable CF object; CGEvent calls are thread-safe.
+unsafe impl Send for MacInjector {}
+
+impl MacInjector {
+    pub fn new(displays: Vec<CGRect>) -> Self {
+        if !permissions::request_accessibility() {
+            lanes_core::logging::warn(
+                "Accessibility permission missing: remote mouse and keyboard are ignored until Lanes is allowed in \
+                 System Settings → Privacy & Security → Accessibility",
+            );
+        }
+        let pos = displays.first().map_or(CGPoint { x: 0.0, y: 0.0 }, |r| r.origin);
+        Self {
+            source: CGEventSource::new(CGEventSourceStateID::HIDSystemState),
+            displays,
+            pos,
+            buttons: BTreeSet::new(),
+            keys: BTreeSet::new(),
+            modifiers: BTreeMap::new(),
+            last_click: None,
+            click_count: 1,
+        }
+    }
+
+    fn flags(&self) -> CGEventFlags {
+        let mut f = CGEventFlags::empty();
+        for m in self.modifiers.values() {
+            f |= match m {
+                MacModifier::Command => CGEventFlags::MaskCommand,
+                MacModifier::Option => CGEventFlags::MaskAlternate,
+                MacModifier::Control => CGEventFlags::MaskControl,
+                MacModifier::Shift => CGEventFlags::MaskShift,
+            };
+        }
+        f
+    }
+
+    fn post(&self, event: Option<CFRetained<CGEvent>>) {
+        let Some(e) = event else { return };
+        CGEvent::set_flags(Some(&e), self.flags());
+        CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&e));
+    }
+
+    fn mouse_event(&self, kind: CGEventType, button: CGMouseButton) -> Option<CFRetained<CGEvent>> {
+        CGEvent::new_mouse_event(self.source.as_deref(), kind, self.pos, button)
+    }
+
+    fn move_to(&mut self, p: CGPoint) {
+        self.pos = p;
+        let (kind, button) = if self.buttons.contains(&0) {
+            (CGEventType::LeftMouseDragged, CGMouseButton::Left)
+        } else if self.buttons.contains(&1) {
+            (CGEventType::RightMouseDragged, CGMouseButton::Right)
+        } else if let Some(&b) = self.buttons.iter().next() {
+            (CGEventType::OtherMouseDragged, other_button(b))
+        } else {
+            (CGEventType::MouseMoved, CGMouseButton::Left)
+        };
+        self.post(self.mouse_event(kind, button));
+    }
+
+    fn button(&mut self, button: MouseButton, down: bool) {
+        let id = button as u8;
+        if down {
+            // macOS apps read the click count from the event: count clicks at the same spot.
+            let now = Instant::now();
+            self.click_count = match self.last_click {
+                Some((b, t, p, n))
+                    if b == button
+                        && now.duration_since(t) < DOUBLE_CLICK
+                        && (p.x - self.pos.x).abs() < DOUBLE_CLICK_DISTANCE
+                        && (p.y - self.pos.y).abs() < DOUBLE_CLICK_DISTANCE =>
+                {
+                    n % 3 + 1
+                }
+                _ => 1,
+            };
+            self.last_click = Some((button, now, self.pos, self.click_count));
+            self.buttons.insert(id);
+        } else {
+            self.buttons.remove(&id);
+        }
+        let (kind, cg) = match (button, down) {
+            (MouseButton::Left, true) => (CGEventType::LeftMouseDown, CGMouseButton::Left),
+            (MouseButton::Left, false) => (CGEventType::LeftMouseUp, CGMouseButton::Left),
+            (MouseButton::Right, true) => (CGEventType::RightMouseDown, CGMouseButton::Right),
+            (MouseButton::Right, false) => (CGEventType::RightMouseUp, CGMouseButton::Right),
+            (_, true) => (CGEventType::OtherMouseDown, other_button(id)),
+            (_, false) => (CGEventType::OtherMouseUp, other_button(id)),
+        };
+        let event = self.mouse_event(kind, cg);
+        if let Some(e) = &event {
+            CGEvent::set_integer_value_field(Some(e), CGEventField::MouseEventClickState, self.click_count);
+            CGEvent::set_integer_value_field(Some(e), CGEventField::MouseEventButtonNumber, cg.0 as i64);
+        }
+        self.post(event);
+    }
+
+    fn wheel(&self, delta: i16, horizontal: bool) {
+        // Windows: 120 per notch, positive = up / right. macOS: positive = up / left.
+        let (units, amount) = if delta % 120 == 0 {
+            (CGScrollEventUnit::Line, delta as i32 / 120)
+        } else {
+            (CGScrollEventUnit::Pixel, delta as i32 / 3) // touchpads send small steps
+        };
+        let (y, x) = if horizontal { (0, -amount) } else { (amount, 0) };
+        self.post(CGEvent::new_scroll_wheel_event2(self.source.as_deref(), units, 2, y, x, 0));
+    }
+
+    fn key(&mut self, scancode: u16, extended: bool, down: bool) {
+        let Some(k) = keymap::pc_to_mac(scancode, extended) else { return };
+        if let Some(m) = k.modifier {
+            if down {
+                self.modifiers.insert(k.code, m);
+            } else {
+                self.modifiers.remove(&k.code);
+            }
+        }
+        self.post(CGEvent::new_keyboard_event(self.source.as_deref(), k.code, down));
+    }
+}
+
+/// CGMouseButton numbers: 0 left, 1 right, 2 middle, 3 back, 4 forward.
+fn other_button(id: u8) -> CGMouseButton {
+    CGMouseButton(id as u32)
+}
+
+impl InputInjector for MacInjector {
+    fn inject(&mut self, event: &InputEvent, display: Option<u32>) {
+        match *event {
+            InputEvent::MouseMove { x, y, .. } => {
+                let Some(r) = display.and_then(|d| self.displays.get(d as usize)) else { return };
+                let p = CGPoint {
+                    x: r.origin.x + x as f64 / 65535.0 * (r.size.width - 1.0).max(0.0),
+                    y: r.origin.y + y as f64 / 65535.0 * (r.size.height - 1.0).max(0.0),
+                };
+                self.move_to(p);
+            }
+            InputEvent::MouseButton { button, down } => self.button(button, down),
+            InputEvent::Wheel { delta, horizontal } => self.wheel(delta, horizontal),
+            InputEvent::Key { scancode, extended, down } => {
+                if down {
+                    self.keys.insert((scancode, extended));
+                } else {
+                    self.keys.remove(&(scancode, extended));
+                }
+                self.key(scancode, extended, down);
+            }
+            InputEvent::ReleaseAll => {
+                for (scancode, extended) in std::mem::take(&mut self.keys) {
+                    self.key(scancode, extended, false);
+                }
+                self.modifiers.clear();
+                for id in std::mem::take(&mut self.buttons) {
+                    let b =
+                        [MouseButton::Left, MouseButton::Right, MouseButton::Middle, MouseButton::X1, MouseButton::X2]
+                            [id as usize];
+                    self.button(b, false);
+                }
+            }
+        }
+    }
+}

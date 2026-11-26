@@ -119,7 +119,12 @@ pub fn native_platform() -> Arc<dyn lanes_engine::media::HostPlatform> {
     Arc::new(crate::win::capture::WinPlatform)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn native_platform() -> Arc<dyn lanes_engine::media::HostPlatform> {
+    Arc::new(crate::mac::capture::MacPlatform)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn native_platform() -> Arc<dyn lanes_engine::media::HostPlatform> {
     controller::test_pattern_platform()
 }

@@ -1,0 +1,300 @@
+//! Screen capture with ScreenCaptureKit (macOS 12.3+). Displays are numbered left to right.
+//!
+//! ScreenCaptureKit pushes frames from its own queue; the newest one waits in `Shared` until the
+//! encoder pulls it (`capture`). Frames only arrive when the screen changes, which is exactly what
+//! the host loop wants (`None` = nothing changed).
+
+use super::input::MacInjector;
+use super::permissions;
+use anyhow::{Result, anyhow, bail};
+use block2::RcBlock;
+use dispatch2::{DispatchQueue, DispatchRetained};
+use lanes_engine::media::{BgraFrame, Capturer, HostPlatform, InputInjector};
+use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
+use objc2::{AllocAnyThread, DefinedClass, define_class, msg_send};
+use objc2_core_foundation::CGRect;
+use objc2_core_graphics::{
+    CGDirectDisplayID, CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayMode, CGGetActiveDisplayList,
+};
+use objc2_core_media::{CMSampleBuffer, CMTime};
+use objc2_core_video::{
+    CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow, CVPixelBufferGetHeight, CVPixelBufferGetPixelFormatType,
+    CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress,
+    kCVPixelFormatType_32BGRA, kCVReturnSuccess,
+};
+use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol};
+use objc2_screen_capture_kit::{
+    SCContentFilter, SCShareableContent, SCStream, SCStreamConfiguration, SCStreamDelegate, SCStreamOutput,
+    SCStreamOutputType,
+};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+/// Retina screens are captured at full detail up to this size (software H.264 has to keep up).
+const MAX_SIZE: (u32, u32) = (2560, 1600);
+
+pub struct MacPlatform;
+
+impl HostPlatform for MacPlatform {
+    fn open_display(&self, index: u32) -> Result<Box<dyn Capturer>> {
+        Ok(Box::new(SckCapturer::open(index)?))
+    }
+
+    fn input(&self) -> Box<dyn InputInjector> {
+        Box::new(MacInjector::new(displays().into_iter().map(|(_, r)| r).collect()))
+    }
+}
+
+/// Active displays, left to right: id and bounds in points (global coordinates, y down).
+pub fn displays() -> Vec<(CGDirectDisplayID, CGRect)> {
+    let mut ids = [0 as CGDirectDisplayID; 16];
+    let mut n = 0u32;
+    // SAFETY: a buffer of 16 ids and a valid count pointer.
+    let err = unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut n) };
+    if err.0 != 0 {
+        return Vec::new();
+    }
+    let mut v: Vec<_> = ids[..n as usize].iter().map(|&id| (id, CGDisplayBounds(id))).collect();
+    v.sort_by(|a, b| (a.1.origin.x, a.1.origin.y).partial_cmp(&(b.1.origin.x, b.1.origin.y)).expect("finite"));
+    v
+}
+
+/// Pixel size of a display, shrunk to fit `MAX_SIZE` (even numbers, aspect kept).
+fn capture_size(id: CGDirectDisplayID, bounds: CGRect) -> (u32, u32) {
+    let mode = CGDisplayCopyDisplayMode(id);
+    let (mut w, mut h) = (CGDisplayMode::pixel_width(mode.as_deref()), CGDisplayMode::pixel_height(mode.as_deref()));
+    if w == 0 || h == 0 {
+        (w, h) = (bounds.size.width as usize, bounds.size.height as usize);
+    }
+    let scale = (MAX_SIZE.0 as f64 / w as f64).min(MAX_SIZE.1 as f64 / h as f64).min(1.0);
+    let even = |v: f64| ((v.round() as u32) & !1).max(2);
+    (even(w as f64 * scale), even(h as f64 * scale))
+}
+
+#[derive(Default)]
+struct Shared {
+    state: Mutex<State>,
+    ready: Condvar,
+}
+
+#[derive(Default)]
+struct State {
+    frame: Option<BgraFrame>,
+    stopped: Option<String>,
+}
+
+define_class!(
+    // SAFETY: NSObject has no subclassing requirements and `FrameOutput` doesn't implement Drop.
+    #[unsafe(super(NSObject))]
+    #[name = "LanesFrameOutput"]
+    #[ivars = Arc<Shared>]
+    struct FrameOutput;
+
+    unsafe impl NSObjectProtocol for FrameOutput {}
+
+    unsafe impl SCStreamOutput for FrameOutput {
+        #[unsafe(method(stream:didOutputSampleBuffer:ofType:))]
+        fn did_output(&self, _stream: &SCStream, sample: &CMSampleBuffer, kind: SCStreamOutputType) {
+            if kind != SCStreamOutputType::Screen {
+                return;
+            }
+            if let Some(frame) = copy_frame(sample) {
+                let shared = self.ivars();
+                shared.state.lock().unwrap_or_else(|e| e.into_inner()).frame = Some(frame);
+                shared.ready.notify_one();
+            }
+        }
+    }
+
+    unsafe impl SCStreamDelegate for FrameOutput {
+        #[unsafe(method(stream:didStopWithError:))]
+        fn did_stop(&self, _stream: &SCStream, error: &NSError) {
+            let shared = self.ivars();
+            shared.state.lock().unwrap_or_else(|e| e.into_inner()).stopped = Some(describe(error));
+            shared.ready.notify_one();
+        }
+    }
+);
+
+impl FrameOutput {
+    fn new(shared: Arc<Shared>) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(shared);
+        // SAFETY: NSObject's designated initializer.
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+/// Copies a BGRA sample buffer into a tightly packed frame. `None` for idle frames (no image).
+fn copy_frame(sample: &CMSampleBuffer) -> Option<BgraFrame> {
+    // SAFETY: the sample buffer is valid during the callback; the pixel buffer is locked (read
+    // only) while its memory is read, and rows are read within `bytes_per_row * height`.
+    unsafe {
+        let image = sample.image_buffer()?;
+        let pb = &*image;
+        if CVPixelBufferGetPixelFormatType(pb) != kCVPixelFormatType_32BGRA {
+            return None;
+        }
+        if CVPixelBufferLockBaseAddress(pb, CVPixelBufferLockFlags::ReadOnly) != kCVReturnSuccess {
+            return None;
+        }
+        let (w, h, stride) = (CVPixelBufferGetWidth(pb), CVPixelBufferGetHeight(pb), CVPixelBufferGetBytesPerRow(pb));
+        let base = CVPixelBufferGetBaseAddress(pb) as *const u8;
+        let mut data = Vec::with_capacity(w * h * 4);
+        if !base.is_null() && stride >= w * 4 {
+            for y in 0..h {
+                data.extend_from_slice(std::slice::from_raw_parts(base.add(y * stride), w * 4));
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(pb, CVPixelBufferLockFlags::ReadOnly);
+        (data.len() == w * h * 4 && w > 0).then_some(BgraFrame { width: w as u32, height: h as u32, data })
+    }
+}
+
+fn describe(e: &NSError) -> String {
+    format!("{} (code {})", e.localizedDescription(), e.code())
+}
+
+/// Objective-C objects handed between threads. ScreenCaptureKit's objects may be used from any
+/// thread (Apple's sample code does exactly this).
+struct Sendable<T>(T);
+// SAFETY: see above; only ScreenCaptureKit objects are wrapped.
+unsafe impl<T> Send for Sendable<T> {}
+
+/// Runs an API that reports through a completion block and waits for it.
+fn wait<T: 'static>(what: &str, start: impl FnOnce(std::sync::mpsc::SyncSender<Result<T, String>>)) -> Result<T> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    start(tx);
+    match rx.recv_timeout(Duration::from_secs(8)) {
+        Ok(r) => r.map_err(|e| anyhow!("{what}: {e}")),
+        Err(_) => bail!("{what}: macOS didn't answer"),
+    }
+}
+
+fn shareable_content() -> Result<Retained<SCShareableContent>> {
+    let content = wait("listing screens", |tx| {
+        let block = RcBlock::new(move |content: *mut SCShareableContent, error: *mut NSError| {
+            // SAFETY: both pointers are valid or null for the duration of the callback.
+            let r = unsafe {
+                match (Retained::retain(content), error.as_ref()) {
+                    (Some(c), _) => Ok(Sendable(c)),
+                    (None, Some(e)) => Err(describe(e)),
+                    (None, None) => Err("no answer".into()),
+                }
+            };
+            let _ = tx.try_send(r);
+        });
+        // SAFETY: the block lives until called (RcBlock is copied by the callee).
+        unsafe { SCShareableContent::getShareableContentWithCompletionHandler(&block) };
+    })?;
+    Ok(content.0)
+}
+
+pub struct SckCapturer {
+    stream: Retained<SCStream>,
+    _output: Retained<FrameOutput>,
+    _queue: DispatchRetained<DispatchQueue>,
+    shared: Arc<Shared>,
+    size: (u32, u32),
+}
+
+// SAFETY: SCStream and our output object may be used from any thread; `shared` is Sync.
+unsafe impl Send for SckCapturer {}
+
+impl SckCapturer {
+    pub fn open(index: u32) -> Result<Self> {
+        let all = displays();
+        let &(id, bounds) = all
+            .get(index as usize)
+            .ok_or_else(|| anyhow!("display {index} does not exist ({} available)", all.len()))?;
+        if !permissions::status().screen_recording {
+            permissions::request_screen_recording();
+            bail!(permissions::SCREEN_RECORDING_MISSING);
+        }
+        let content = shareable_content()?;
+        // SAFETY: plain property reads on a valid object.
+        let display = unsafe { content.displays() }
+            .iter()
+            .find(|d| unsafe { d.displayID() } == id)
+            .ok_or_else(|| anyhow!("ScreenCaptureKit doesn't list display {index}"))?;
+        let size = capture_size(id, bounds);
+
+        let shared = Arc::new(Shared::default());
+        let output = FrameOutput::new(shared.clone());
+        let queue = DispatchQueue::new("lanes.capture", None);
+        // SAFETY: valid objects; setters take plain values; the output and queue outlive the
+        // stream (they're owned by the capturer, which stops the stream on drop).
+        let stream = unsafe {
+            let filter =
+                SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &display, &NSArray::new());
+            let config = SCStreamConfiguration::new();
+            config.setWidth(size.0 as usize);
+            config.setHeight(size.1 as usize);
+            config.setPixelFormat(kCVPixelFormatType_32BGRA);
+            config.setShowsCursor(true);
+            config.setMinimumFrameInterval(CMTime::new(1, 60));
+            config.setQueueDepth(5);
+            let stream = SCStream::initWithFilter_configuration_delegate(
+                SCStream::alloc(),
+                &filter,
+                &config,
+                Some(ProtocolObject::from_ref(&*output)),
+            );
+            stream
+                .addStreamOutput_type_sampleHandlerQueue_error(
+                    ProtocolObject::from_ref(&*output),
+                    SCStreamOutputType::Screen,
+                    Some(&queue),
+                )
+                .map_err(|e| anyhow!("ScreenCaptureKit: {}", describe(&e)))?;
+            stream
+        };
+        let s = Sendable(stream.clone());
+        wait("starting screen capture", move |tx| {
+            let block = RcBlock::new(move |error: *mut NSError| {
+                // SAFETY: valid or null for the duration of the callback.
+                let r = match unsafe { error.as_ref() } {
+                    None => Ok(()),
+                    Some(e) if e.code() == -3801 => Err(permissions::SCREEN_RECORDING_MISSING.to_string()),
+                    Some(e) => Err(describe(e)),
+                };
+                let _ = tx.try_send(r);
+            });
+            // SAFETY: the block lives until called.
+            unsafe { s.0.startCaptureWithCompletionHandler(Some(&block)) };
+        })?;
+        lanes_core::logging::info(format!("capturing display {index} ({id}) at {}x{}", size.0, size.1));
+        Ok(Self { stream, _output: output, _queue: queue, shared, size })
+    }
+}
+
+impl Capturer for SckCapturer {
+    fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
+    fn capture(&mut self, timeout: Duration) -> Result<Option<BgraFrame>> {
+        let deadline = Instant::now() + timeout;
+        let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(e) = &st.stopped {
+                bail!("screen capture stopped: {e}");
+            }
+            if let Some(f) = st.frame.take() {
+                return Ok(Some(f));
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(None);
+            }
+            st = self.shared.ready.wait_timeout(st, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+}
+
+impl Drop for SckCapturer {
+    fn drop(&mut self) {
+        // SAFETY: stopping a started stream; no completion handler needed.
+        unsafe { self.stream.stopCaptureWithCompletionHandler(None) };
+    }
+}

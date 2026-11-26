@@ -5,6 +5,10 @@
 mod cli;
 mod controller;
 mod invite;
+#[cfg(any(test, target_os = "macos"))]
+mod keymap;
+#[cfg(target_os = "macos")]
+mod mac;
 mod ui;
 #[cfg(windows)]
 mod win;
@@ -20,6 +24,9 @@ fn main() {
             win::attach_parent_console();
         }
     }
+
+    #[cfg(target_os = "macos")]
+    mac::stay_responsive();
 
     let log = if matches!(cmd, Ok(cli::Command::Window { .. })) { "lanes.log" } else { "lanes-cli.log" };
     let _ = lanes_core::logging::init(&lanes_core::store::data_dir().join("logs").join(log));
