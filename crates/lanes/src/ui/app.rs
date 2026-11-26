@@ -23,6 +23,8 @@ pub struct LanesApp {
     hidden: bool,
     quitting: bool,
     invite_open: bool,
+    #[cfg(target_os = "macos")]
+    mac_status: Option<(std::time::Instant, crate::mac::permissions::Status)>,
     #[cfg(windows)]
     tray: Option<crate::win::tray::Tray>,
 }
@@ -42,6 +44,8 @@ impl LanesApp {
             hidden: false,
             quitting: false,
             invite_open: false,
+            #[cfg(target_os = "macos")]
+            mac_status: None,
         }
     }
 
@@ -84,11 +88,15 @@ impl eframe::App for LanesApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
-            let keep = cfg!(windows) && self.ctl.settings().ui.close_to_tray && self.ctl.settings().host.enabled;
-            if keep {
+            let keep = self.ctl.settings().ui.close_to_tray && self.ctl.settings().host.enabled;
+            if keep && cfg!(windows) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                 self.hidden = true;
+            } else if keep && cfg!(target_os = "macos") {
+                // No tray on the Mac (yet): stay in the Dock so the Mac stays reachable.
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             }
         }
 
@@ -167,6 +175,8 @@ impl LanesApp {
     // ----- Devices --------------------------------------------------------------------------
 
     fn devices_page(&mut self, ui: &mut Ui) {
+        #[cfg(target_os = "macos")]
+        self.mac_permissions_card(ui);
         self.session_card(ui);
         self.guests_card(ui);
 
@@ -493,8 +503,13 @@ impl LanesApp {
                     self.ctl.set_sharing(on);
                 }
             });
-            if cfg!(windows) {
-                setting_row(ui, "Keep running in the tray", "Closing the window keeps this PC reachable", |ui| {
+            if cfg!(any(windows, target_os = "macos")) {
+                let (title, help) = if cfg!(windows) {
+                    ("Keep running in the tray", "Closing the window keeps this PC reachable")
+                } else {
+                    ("Keep running when closed", "Closing the window minimizes it; quit with ⌘Q")
+                };
+                setting_row(ui, title, help, |ui| {
                     let mut on = self.ctl.settings().ui.close_to_tray;
                     if toggle(ui, &mut on).changed() {
                         self.ctl.update_settings(|s| s.ui.close_to_tray = on);
@@ -535,6 +550,67 @@ impl LanesApp {
                 ui.label(RichText::new(e.clone()).size(12.5).color(DANGER));
             }
         });
+    }
+
+    /// What macOS has to allow before this Mac can be shared. Shown while something is missing.
+    #[cfg(target_os = "macos")]
+    fn mac_permissions_card(&mut self, ui: &mut Ui) {
+        use crate::mac::permissions::{self, ACCESSIBILITY_PANE, SCREEN_RECORDING_PANE};
+        if !self.ctl.settings().host.enabled {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if self.mac_status.is_none_or(|(at, _)| now.duration_since(at) > Duration::from_secs(1)) {
+            self.mac_status = Some((now, permissions::status()));
+        }
+        let status = self.mac_status.expect("just set").1;
+        if status.screen_recording && status.accessibility {
+            return;
+        }
+        notice_card(
+            ui,
+            WARNING,
+            "Allow Lanes to share this Mac",
+            "macOS asks once per permission. Without them your other PCs see nothing or can't control the Mac.",
+        );
+        ui.add_space(6.0);
+        card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let row = |ui: &mut Ui, ok: bool, title: &str, help: &str| -> bool {
+                let mut clicked = false;
+                setting_row(ui, title, help, |ui| {
+                    if ok {
+                        chip(ui, "Allowed", SUCCESS);
+                    } else {
+                        clicked = secondary_button(ui, "Open System Settings").clicked();
+                    }
+                });
+                clicked
+            };
+            if row(
+                ui,
+                status.screen_recording,
+                "Screen & System Audio Recording",
+                "So your other PCs can see this Mac's screens. Restart Lanes after allowing it.",
+            ) {
+                permissions::request_screen_recording();
+                permissions::open_settings(SCREEN_RECORDING_PANE);
+            }
+            if row(
+                ui,
+                status.accessibility,
+                "Accessibility",
+                "So your other PCs can use this Mac's mouse and keyboard.",
+            ) {
+                permissions::request_accessibility();
+                permissions::open_settings(ACCESSIBILITY_PANE);
+            }
+            if !status.screen_recording && secondary_button(ui, "Restart Lanes").clicked() && crate::mac::relaunch() {
+                self.quitting = true;
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        });
+        ui.add_space(14.0);
     }
 
     fn lanes_card(&mut self, ui: &mut Ui) {
