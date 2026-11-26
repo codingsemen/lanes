@@ -1,0 +1,947 @@
+//! Pages and overlays of the Lanes window.
+
+use super::theme::*;
+use super::widgets::*;
+use crate::controller::{ClientState, Controller, HostState, Level, PeerView};
+use eframe::egui::{self, Align, Align2, Color32, CornerRadius, Id, Layout, Margin, RichText, Stroke, Ui, vec2};
+use lanes_core::brand;
+use lanes_core::settings::MAX_DESKTOPS;
+use lanes_engine::trust::short_fingerprint;
+use std::time::Duration;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Devices,
+    Settings,
+}
+
+pub struct LanesApp {
+    ctl: Controller,
+    page: Page,
+    address: String,
+    name_edit: String,
+    hidden: bool,
+    quitting: bool,
+    invite_open: bool,
+    #[cfg(windows)]
+    tray: Option<crate::win::tray::Tray>,
+}
+
+impl LanesApp {
+    pub fn new(ctl: Controller, ctx: &egui::Context) -> Self {
+        let address = ctl.settings().client.last_address.clone();
+        let name_edit = ctl.settings().host.name.clone();
+        let _ = ctx;
+        Self {
+            #[cfg(windows)]
+            tray: crate::win::tray::Tray::new(ctx).ok(),
+            ctl,
+            page: Page::Devices,
+            address,
+            name_edit,
+            hidden: false,
+            quitting: false,
+            invite_open: false,
+        }
+    }
+
+    fn show_window(&mut self, ctx: &egui::Context) {
+        if self.hidden {
+            self.hidden = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+}
+
+impl eframe::App for LanesApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.ctl.tick();
+        #[cfg(windows)]
+        {
+            let action = self.tray.as_mut().and_then(|t| t.poll());
+            match action {
+                Some(crate::win::tray::TrayAction::Open) => self.show_window(ctx),
+                Some(crate::win::tray::TrayAction::Quit) => {
+                    self.quitting = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                None => {}
+            }
+            let (name, sharing) = (self.ctl.name(), matches!(self.ctl.host_state(), HostState::Sharing));
+            if let Some(tray) = self.tray.as_mut() {
+                tray.set_status(&name, sharing);
+            }
+        }
+        // Someone wants to connect while we're in the tray: come forward.
+        if self.hidden && !self.ctl.incoming().is_empty() {
+            self.show_window(ctx);
+        }
+        ctx.request_repaint_after(Duration::from_millis(500));
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
+            let keep = cfg!(windows) && self.ctl.settings().ui.close_to_tray && self.ctl.settings().host.enabled;
+            if keep {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                self.hidden = true;
+            }
+        }
+
+        egui::Panel::top("top")
+            .exact_size(64.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(SURFACE)
+                    .inner_margin(Margin::symmetric(22, 0))
+                    .stroke(Stroke::new(1.0, BORDER)),
+            )
+            .show(ui, |ui| self.top_bar(ui));
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(BG).inner_margin(Margin { left: 28, right: 28, top: 24, bottom: 16 }))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match self.page {
+                    Page::Devices => self.devices_page(ui),
+                    Page::Settings => self.settings_page(ui),
+                });
+            });
+
+        self.invite_modal(&ctx);
+        self.pairing_modal(&ctx);
+        self.toasts(&ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.ctl.shutdown();
+    }
+}
+
+impl LanesApp {
+    fn top_bar(&mut self, ui: &mut Ui) {
+        ui.horizontal_centered(|ui| {
+            brand(ui);
+            ui.add_space(28.0);
+            for (page, label) in [(Page::Devices, "Devices"), (Page::Settings, "Settings")] {
+                let selected = self.page == page;
+                let text = RichText::new(label).font(semibold(14.5)).color(if selected { TEXT } else { MUTED });
+                let r = ui.add(egui::Label::new(text).sense(egui::Sense::click()));
+                if selected {
+                    let y = ui.max_rect().bottom() - 1.5;
+                    ui.painter().line_segment(
+                        [egui::pos2(r.rect.left(), y), egui::pos2(r.rect.right(), y)],
+                        Stroke::new(3.0, ACCENT),
+                    );
+                }
+                if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    self.page = page;
+                }
+                ui.add_space(18.0);
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let mut sharing = self.ctl.settings().host.enabled;
+                if toggle(ui, &mut sharing).changed() {
+                    self.ctl.set_sharing(sharing);
+                }
+                ui.add_space(6.0);
+                let (status, color) = match self.ctl.host_state() {
+                    HostState::Sharing => ("Visible to your PCs", SUCCESS),
+                    HostState::Starting => ("Starting…", WARNING),
+                    HostState::Failed(_) => ("Sharing failed", DANGER),
+                    HostState::Off => ("Hidden", FAINT),
+                };
+                ui.label(RichText::new(status).size(12.5).color(color));
+                dot(ui, color);
+                ui.add_space(6.0);
+                ui.label(strong(self.ctl.name(), 14.0));
+                ui.label(RichText::new("This PC").size(12.5).color(FAINT));
+            });
+        });
+    }
+
+    // ----- Devices --------------------------------------------------------------------------
+
+    fn devices_page(&mut self, ui: &mut Ui) {
+        self.session_card(ui);
+        self.guests_card(ui);
+
+        let row = vec2(ui.available_width(), 46.0);
+        ui.allocate_ui_with_layout(row, Layout::left_to_right(Align::Center), |ui| {
+            ui.vertical(|ui| section_title(ui, "Nearby PCs", "Found automatically on your network"));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if let Some(n) = segmented(ui, self.ctl.settings().desktop_count, MAX_DESKTOPS) {
+                    self.ctl.set_lanes(n);
+                }
+                ui.add_space(4.0);
+                ui.with_layout(Layout::top_down(Align::Max), |ui| {
+                    ui.add_space(4.0);
+                    ui.label(strong("Lanes", 14.0));
+                    ui.label(RichText::new("screens per connection").size(12.0).color(MUTED));
+                });
+            });
+        });
+        ui.add_space(14.0);
+
+        if let Some(e) = self.ctl.discovery_error().map(str::to_string) {
+            notice_card(ui, WARNING, "Can't search the network", &e);
+            ui.add_space(12.0);
+        }
+
+        if self.ctl.origin_waiting() && matches!(self.ctl.client_state(), ClientState::Idle) {
+            let o = self.ctl.origin().cloned().expect("waiting implies origin");
+            accent_card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(strong(format!("You got {} from {}", brand::NAME, o.name), 15.0));
+                        ui.label(muted(format!(
+                            "Asking {} ({}) directly. Is {} open there?",
+                            o.name,
+                            o.address,
+                            brand::NAME
+                        )));
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if secondary_button(ui, "Connect now").clicked() {
+                            self.ctl.connect_origin();
+                        }
+                    });
+                });
+            });
+            ui.add_space(12.0);
+        }
+
+        let peers = self.ctl.peers();
+        if peers.is_empty() {
+            card(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.vertical_centered(|ui| {
+                    ui.add_space(10.0);
+                    radar(ui, 120.0);
+                    ui.add_space(8.0);
+                    ui.label(strong("Looking for other PCs…", 16.0));
+                    ui.label(muted(format!(
+                        "Open {} on another PC in the same network. It shows up here on its own.",
+                        brand::NAME
+                    )));
+                    ui.add_space(12.0);
+                    if primary_button(ui, "  Invite a PC  ").clicked() {
+                        self.invite_open = true;
+                    }
+                    ui.label(
+                        RichText::new(format!("{} not installed there yet? Send it over.", brand::NAME))
+                            .size(12.0)
+                            .color(FAINT),
+                    );
+                    ui.add_space(8.0);
+                });
+            });
+        } else {
+            let connected_to = match self.ctl.client_state() {
+                ClientState::Idle => None,
+                ClientState::Connecting { to } | ClientState::AwaitingApproval { to, .. } => Some(to.clone()),
+                ClientState::Connected { host, .. } => Some(host.clone()),
+            };
+            let width = 300.0;
+            let cols = ((ui.available_width() + 14.0) / (width + 14.0)).floor().max(1.0) as usize;
+            for row in peers.chunks(cols) {
+                ui.horizontal(|ui| {
+                    for p in row {
+                        ui.allocate_ui_with_layout(vec2(width, 180.0), Layout::top_down(Align::Min), |ui| {
+                            ui.set_width(width);
+                            if self.peer_card(ui, p, connected_to.as_deref() == Some(p.name.as_str())) {
+                                self.ctl.connect_peer(p);
+                            }
+                        });
+                        ui.add_space(4.0);
+                    }
+                });
+                ui.add_space(10.0);
+            }
+        }
+
+        ui.add_space(18.0);
+        ui.horizontal(|ui| {
+            ui.label(muted("Not listed?"));
+            let edit = ui.add(
+                egui::TextEdit::singleline(&mut self.address)
+                    .hint_text("PC name or IP address")
+                    .desired_width(240.0)
+                    .margin(Margin::symmetric(10, 8)),
+            );
+            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if secondary_button(ui, "Connect").clicked() || enter {
+                let a = self.address.clone();
+                self.ctl.connect_address(&a);
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if secondary_button(ui, "Invite a PC").clicked() {
+                    self.invite_open = true;
+                }
+                ui.label(muted(format!("{} not on it yet?", brand::NAME)));
+            });
+        });
+    }
+
+    /// Returns true if Connect was clicked.
+    fn peer_card(&self, ui: &mut Ui, p: &PeerView, active: bool) -> bool {
+        let mut clicked = false;
+        let stroke = if active { ACCENT } else { BORDER };
+        egui::Frame::new()
+            .fill(SURFACE)
+            .stroke(Stroke::new(1.0, stroke))
+            .corner_radius(CornerRadius::same(RADIUS))
+            .inner_margin(Margin::same(16))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let (tile, _) = ui.allocate_exact_size(vec2(44.0, 44.0), egui::Sense::hover());
+                    ui.painter().rect_filled(tile, CornerRadius::same(10), SURFACE_2);
+                    paint_monitor(ui.painter(), tile.shrink(8.0), if p.sharing { ACCENT_2 } else { FAINT });
+                    ui.vertical(|ui| {
+                        ui.add_space(2.0);
+                        ui.label(strong(&p.name, 15.5));
+                        ui.label(RichText::new(p.address.ip().to_string()).size(12.5).color(MUTED));
+                    });
+                });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if p.sharing {
+                        chip(ui, "Sharing", SUCCESS);
+                    } else {
+                        chip(ui, "Not sharing", FAINT);
+                    }
+                    if p.paired {
+                        chip(ui, "Paired", ACCENT_2);
+                    } else {
+                        chip(ui, "New", WARNING);
+                    }
+                    if p.invited_by {
+                        chip(ui, "Invited you", ACCENT);
+                    }
+                });
+                ui.add_space(10.0);
+                ui.scope(|ui| {
+                    ui.spacing_mut().interact_size.x = ui.available_width();
+                    let label = if active {
+                        "Connected"
+                    } else if p.paired {
+                        "Connect"
+                    } else {
+                        "Pair & connect"
+                    };
+                    let r = ui.add_sized(
+                        vec2(ui.available_width(), 36.0),
+                        egui::Button::new(RichText::new(label).font(semibold(14.0)).color(if p.sharing && !active {
+                            Color32::WHITE
+                        } else {
+                            FAINT
+                        }))
+                        .fill(if p.sharing && !active { ACCENT } else { SURFACE_2 })
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(RADIUS_SM)),
+                    );
+                    if p.sharing && !active {
+                        clicked = r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+                    }
+                });
+            });
+        clicked
+    }
+
+    fn session_card(&mut self, ui: &mut Ui) {
+        let state = self.ctl.client_state().clone();
+        if state == ClientState::Idle {
+            return;
+        }
+        let mut disconnect = false;
+        accent_card(ui, |ui| {
+            ui.horizontal(|ui| {
+                match &state {
+                    ClientState::Connecting { to } => {
+                        spinner(ui);
+                        ui.vertical(|ui| {
+                            ui.label(strong(format!("Connecting to {to}…"), 16.0));
+                            ui.label(muted("Setting up an encrypted connection"));
+                        });
+                    }
+                    ClientState::AwaitingApproval { to, code } => {
+                        spinner(ui);
+                        ui.vertical(|ui| {
+                            ui.label(strong(format!("Waiting for {to} to allow this PC"), 16.0));
+                            ui.label(muted(format!(
+                                "First time only: check that {to} shows this code, then press Allow there."
+                            )));
+                            ui.add_space(6.0);
+                            super::widgets::code(ui, *code);
+                        });
+                    }
+                    ClientState::Connected { host, lanes, stats } => {
+                        let (tile, _) = ui.allocate_exact_size(vec2(44.0, 44.0), egui::Sense::hover());
+                        ui.painter().rect_filled(tile, CornerRadius::same(10), ACCENT.gamma_multiply(0.18));
+                        paint_monitor(ui.painter(), tile.shrink(8.0), ACCENT_2);
+                        ui.vertical(|ui| {
+                            ui.label(strong(format!("Connected to {host}"), 16.0));
+                            let s = if stats.fps > 0.0 {
+                                format!(
+                                    "{lanes} lane{} · {:.0} fps · {:.0} ms · {:.1} Mbit/s",
+                                    if *lanes == 1 { "" } else { "s" },
+                                    stats.fps,
+                                    stats.rtt_ms,
+                                    stats.kbps / 1000.0
+                                )
+                            } else {
+                                format!("{lanes} lane{} open", if *lanes == 1 { "" } else { "s" })
+                            };
+                            ui.label(muted(s));
+                            ui.label(
+                                RichText::new("Ctrl+Alt+Shift+Q in a lane window disconnects").size(12.0).color(FAINT),
+                            );
+                        });
+                    }
+                    ClientState::Idle => {}
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let label = if matches!(state, ClientState::Connected { .. }) { "Disconnect" } else { "Cancel" };
+                    disconnect = danger_button(ui, label).clicked();
+                });
+            });
+        });
+        if disconnect {
+            self.ctl.disconnect();
+        }
+        ui.add_space(18.0);
+    }
+
+    fn guests_card(&mut self, ui: &mut Ui) {
+        let guests = self.ctl.guests().to_vec();
+        if guests.is_empty() {
+            return;
+        }
+        let mut stop = false;
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                dot(ui, SUCCESS);
+                let names: Vec<String> = guests
+                    .iter()
+                    .map(|g| format!("{} ({} lane{})", g.name, g.lanes, if g.lanes == 1 { "" } else { "s" }))
+                    .collect();
+                ui.label(strong(format!("{} is viewing this PC", names.join(", ")), 15.0));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    stop = secondary_button(ui, "Stop sharing").clicked();
+                });
+            });
+        });
+        if stop {
+            self.ctl.set_sharing(false);
+        }
+        ui.add_space(18.0);
+    }
+
+    // ----- Settings -------------------------------------------------------------------------
+
+    fn settings_page(&mut self, ui: &mut Ui) {
+        let full = ui.available_width() - 4.0;
+        let two_cols = full >= 760.0;
+        let col = if two_cols { ((full - 30.0) / 2.0).floor() } else { full };
+        let full = if two_cols { col * 2.0 + 20.0 } else { full };
+        let row = if two_cols { Layout::left_to_right(Align::Min) } else { Layout::top_down(Align::Min) };
+        ui.with_layout(row, |ui| {
+            ui.vertical(|ui| {
+                ui.set_width(col);
+                self.this_pc_card(ui);
+            });
+            ui.add_space(20.0);
+            ui.vertical(|ui| {
+                ui.set_width(col);
+                self.devices_card(ui);
+            });
+        });
+        ui.add_space(20.0);
+        ui.vertical(|ui| {
+            ui.set_width(full);
+            self.lanes_card(ui);
+            ui.add_space(20.0);
+            self.about_card(ui);
+        });
+    }
+
+    fn this_pc_card(&mut self, ui: &mut Ui) {
+        card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            section_title(ui, "This PC", "How other PCs see this one");
+            ui.add_space(12.0);
+            ui.label(strong("Name", 13.0));
+            let r = ui.add(
+                egui::TextEdit::singleline(&mut self.name_edit)
+                    .hint_text(self.ctl.machine_name().to_string())
+                    .desired_width(f32::INFINITY)
+                    .margin(Margin::symmetric(10, 8)),
+            );
+            if r.lost_focus() {
+                let n = self.name_edit.trim().to_string();
+                self.ctl.update_settings(|s| s.host.name = n);
+            }
+            ui.add_space(12.0);
+            setting_row(ui, "Share this PC", "Other PCs can see it and connect after you allow them once", |ui| {
+                let mut on = self.ctl.settings().host.enabled;
+                if toggle(ui, &mut on).changed() {
+                    self.ctl.set_sharing(on);
+                }
+            });
+            if cfg!(windows) {
+                setting_row(ui, "Keep running in the tray", "Closing the window keeps this PC reachable", |ui| {
+                    let mut on = self.ctl.settings().ui.close_to_tray;
+                    if toggle(ui, &mut on).changed() {
+                        self.ctl.update_settings(|s| s.ui.close_to_tray = on);
+                    }
+                });
+            }
+            setting_row(ui, "Download page", "Other PCs get Lanes from this one in a browser", |ui| {
+                let mut on = self.ctl.settings().invite.enabled;
+                if toggle(ui, &mut on).changed() {
+                    self.ctl.update_settings(|s| s.invite.enabled = on);
+                }
+                if on && self.ctl.invite_url().is_some() && secondary_button(ui, "Invite…").clicked() {
+                    self.invite_open = true;
+                }
+            });
+            if let Some(e) = self.ctl.invite_error() {
+                ui.label(RichText::new(e).size(12.5).color(DANGER));
+                ui.add_space(6.0);
+            }
+            setting_row(ui, "Port", "Connections (UDP) and download page (TCP)", |ui| {
+                let mut port = self.ctl.settings().host.port;
+                if ui.add(egui::DragValue::new(&mut port).range(1024..=65535)).changed() {
+                    self.ctl.update_settings(|s| s.host.port = port);
+                }
+            });
+            #[cfg(windows)]
+            if !crate::win::is_elevated() {
+                setting_row(ui, "Administrator mode", "Needed to control apps running as administrator here", |ui| {
+                    if secondary_button(ui, "Restart as admin").clicked() && crate::win::relaunch_elevated("--elevated")
+                    {
+                        self.quitting = true;
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                });
+            }
+            if let HostState::Failed(e) = self.ctl.host_state() {
+                ui.add_space(6.0);
+                ui.label(RichText::new(e.clone()).size(12.5).color(DANGER));
+            }
+        });
+    }
+
+    fn lanes_card(&mut self, ui: &mut Ui) {
+        card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            section_title(ui, "Lanes", "Each lane shows one screen of the other PC on one of your monitors");
+            ui.add_space(12.0);
+            let active = self.ctl.settings().desktop_count as usize;
+            let mut changed = None;
+            let w = ((ui.available_width() - 80.0) / 4.0 - 12.0).clamp(90.0, 190.0);
+            egui::Grid::new("lanes").num_columns(5).spacing([10.0, 10.0]).show(ui, |ui| {
+                for h in ["", "Their screen", "Your monitor", "Smoothness", "Quality"] {
+                    ui.label(RichText::new(h).size(12.0).color(MUTED));
+                }
+                ui.end_row();
+                let lanes = self.ctl.settings().desktops.clone();
+                for (i, lane) in lanes.iter().enumerate() {
+                    let on = i < active;
+                    ui.label(RichText::new(format!("Lane {}", i + 1)).font(semibold(13.5)).color(if on {
+                        TEXT
+                    } else {
+                        FAINT
+                    }));
+                    let mut d = lane.clone();
+                    let screen = d.source_display_for(i);
+                    combo(ui, ("src", i), w, &format!("Screen {}", screen + 1), |ui| {
+                        for k in 0..3u32 {
+                            if ui.selectable_label(screen == k, format!("Screen {}", k + 1)).clicked() {
+                                d.source_display = Some(k);
+                            }
+                        }
+                    });
+                    let mon = d.monitor.unwrap_or(i as u32);
+                    combo(ui, ("mon", i), w, &format!("Monitor {}", mon + 1), |ui| {
+                        for k in 0..3u32 {
+                            if ui.selectable_label(mon == k, format!("Monitor {}", k + 1)).clicked() {
+                                d.monitor = Some(k);
+                            }
+                        }
+                    });
+                    combo(ui, ("fps", i), w, &format!("{} fps", d.fps), |ui| {
+                        for f in [30u32, 60, 90, 120] {
+                            if ui.selectable_label(d.fps == f, format!("{f} fps")).clicked() {
+                                d.fps = f;
+                            }
+                        }
+                    });
+                    let quality = |kbps: u32| match kbps {
+                        ..=12_000 => "Light",
+                        12_001..=30_000 => "Balanced",
+                        30_001..=60_000 => "High",
+                        _ => "Max",
+                    };
+                    combo(ui, ("q", i), w, quality(d.bitrate_kbps), |ui| {
+                        for (label, kbps) in
+                            [("Light", 10_000u32), ("Balanced", 20_000), ("High", 40_000), ("Max", 80_000)]
+                        {
+                            if ui.selectable_label(quality(d.bitrate_kbps) == label, label).clicked() {
+                                d.bitrate_kbps = kbps;
+                            }
+                        }
+                    });
+                    ui.end_row();
+                    if d != *lane {
+                        changed = Some((i, d));
+                    }
+                }
+            });
+            if let Some((i, d)) = changed {
+                self.ctl.update_settings(|s| s.desktops[i] = d);
+            }
+            ui.add_space(10.0);
+            setting_row(ui, "Fullscreen lanes", "Borderless on the chosen monitor (off: normal windows)", |ui| {
+                let mut on = self.ctl.settings().client.fullscreen;
+                if toggle(ui, &mut on).changed() {
+                    self.ctl.update_settings(|s| s.client.fullscreen = on);
+                }
+            });
+        });
+    }
+
+    fn devices_card(&mut self, ui: &mut Ui) {
+        card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            section_title(ui, "Paired devices", "PCs that connect without asking");
+            ui.add_space(10.0);
+            let devices = self.ctl.trusted_devices();
+            if devices.is_empty() {
+                ui.label(muted("None yet. Pairing happens the first time two PCs connect."));
+            }
+            let mut forget = None;
+            for d in devices {
+                ui.horizontal(|ui| {
+                    let (tile, _) = ui.allocate_exact_size(vec2(32.0, 32.0), egui::Sense::hover());
+                    ui.painter().rect_filled(tile, CornerRadius::same(8), SURFACE_2);
+                    paint_monitor(ui.painter(), tile.shrink(6.0), ACCENT_2);
+                    ui.vertical(|ui| {
+                        ui.label(strong(&d.name, 14.0));
+                        let dir = match (d.can_connect_to, d.can_connect_here) {
+                            (true, true) => "Both ways",
+                            (true, false) => "You can connect to it",
+                            _ => "It can connect to you",
+                        };
+                        ui.label(
+                            RichText::new(format!("{dir} · {}", short_fingerprint(&d.fingerprint)))
+                                .size(12.0)
+                                .color(MUTED),
+                        );
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.add(egui::Button::new(RichText::new("Remove").color(DANGER)).frame(false)).clicked() {
+                            forget = Some(d.fingerprint);
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+            }
+            if let Some(fp) = forget {
+                self.ctl.forget(&fp);
+            }
+        });
+    }
+
+    fn about_card(&mut self, ui: &mut Ui) {
+        card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(vec2(40.0, 40.0), egui::Sense::hover());
+                paint_logo(ui.painter(), r);
+                ui.add_space(4.0);
+                ui.vertical(|ui| {
+                    ui.label(strong(format!("{} — {}", brand::NAME, brand::TAGLINE), 15.0));
+                    ui.label(
+                        RichText::new(format!(
+                            "Version {} · This PC's ID {}",
+                            crate::cli::VERSION,
+                            short_fingerprint(&self.ctl.fingerprint())
+                        ))
+                        .size(12.0)
+                        .color(MUTED),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if secondary_button(ui, "Open log").clicked() {
+                        open_path(&lanes_core::store::data_dir().join("logs").join("lanes.log"));
+                    }
+                    if secondary_button(ui, "Open data folder").clicked() {
+                        open_path(&lanes_core::store::data_dir());
+                    }
+                });
+            });
+        });
+    }
+
+    // ----- Overlays -------------------------------------------------------------------------
+
+    fn invite_modal(&mut self, ctx: &egui::Context) {
+        if !self.invite_open {
+            return;
+        }
+        let (url, command, error) = (self.ctl.invite_url(), self.ctl.invite_command(), self.ctl.invite_error());
+        let error = error.map(str::to_string);
+        let name = self.ctl.name();
+        let mut close = false;
+        let modal = egui::Modal::new(Id::unique("invite"))
+            .backdrop_color(Color32::from_black_alpha(170))
+            .frame(
+                egui::Frame::new()
+                    .fill(SURFACE)
+                    .stroke(Stroke::new(1.0, BORDER))
+                    .corner_radius(CornerRadius::same(18))
+                    .inner_margin(Margin::same(28)),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(480.0);
+                ui.horizontal(|ui| {
+                    let (tile, _) = ui.allocate_exact_size(vec2(48.0, 48.0), egui::Sense::hover());
+                    ui.painter().rect_filled(tile, CornerRadius::same(12), ACCENT.gamma_multiply(0.16));
+                    paint_logo(ui.painter(), tile.shrink(10.0));
+                    ui.vertical(|ui| {
+                        ui.add_space(4.0);
+                        chip(ui, "Invite", ACCENT_2);
+                        ui.label(strong("Add another PC", 19.0));
+                    });
+                });
+                ui.add_space(14.0);
+                match (&url, &command) {
+                    (Some(url), Some(command)) => {
+                        ui.label(RichText::new("On the other PC, open this in a browser:").color(TEXT));
+                        ui.add_space(6.0);
+                        copy_field(ui, url, 16.0);
+                        ui.add_space(14.0);
+                        if crate::invite::page::HOST_OS == crate::invite::page::Os::Windows {
+                            ui.label(RichText::new("Or paste this into PowerShell there:").color(TEXT));
+                            ui.label(
+                                RichText::new("Installs without the Windows “unknown app” warning.")
+                                    .size(12.0)
+                                    .color(MUTED),
+                            );
+                            ui.add_space(6.0);
+                            copy_field(ui, command, 13.0);
+                            ui.add_space(14.0);
+                        }
+                        ui.label(
+                            RichText::new(format!(
+                                "The new PC gets this exact version of {} and finds {name} by itself. \
+                                 Only PCs on your local network can open the page.",
+                                brand::NAME
+                            ))
+                            .size(12.5)
+                            .color(MUTED),
+                        );
+                    }
+                    _ => {
+                        let why = error.unwrap_or_else(|| "The download page is turned off.".into());
+                        notice_card(ui, WARNING, "Download page is off", &why);
+                        ui.add_space(8.0);
+                        if !self.ctl.settings().invite.enabled && primary_button(ui, "Turn it on").clicked() {
+                            self.ctl.update_settings(|s| s.invite.enabled = true);
+                        }
+                    }
+                }
+                ui.add_space(18.0);
+                ui.horizontal(|ui| {
+                    if let Some(url) = &url
+                        && secondary_button(ui, "Preview page").clicked()
+                    {
+                        open_path(std::path::Path::new(url));
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if primary_button(ui, "   Done   ").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            });
+        if close || modal.should_close() {
+            self.invite_open = false;
+        }
+    }
+
+    fn pairing_modal(&mut self, ctx: &egui::Context) {
+        let Some(req) = self.ctl.incoming().first() else { return };
+        let (id, name, code, left) = (
+            req.id,
+            req.name.clone(),
+            req.code,
+            lanes_engine::host::PAIRING_TIMEOUT.saturating_sub(req.since.elapsed()).as_secs(),
+        );
+        let mut answer = None;
+        egui::Modal::new(Id::unique(("pairing", id)))
+            .backdrop_color(Color32::from_black_alpha(170))
+            .frame(
+                egui::Frame::new()
+                    .fill(SURFACE)
+                    .stroke(Stroke::new(1.0, BORDER))
+                    .corner_radius(CornerRadius::same(18))
+                    .inner_margin(Margin::same(28)),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(400.0);
+                ui.horizontal(|ui| {
+                    let (tile, _) = ui.allocate_exact_size(vec2(48.0, 48.0), egui::Sense::hover());
+                    ui.painter().rect_filled(tile, CornerRadius::same(12), ACCENT.gamma_multiply(0.18));
+                    paint_monitor(ui.painter(), tile.shrink(9.0), ACCENT_2);
+                    ui.vertical(|ui| {
+                        ui.add_space(4.0);
+                        chip(ui, "New device", WARNING);
+                        ui.label(strong(format!("{name} wants to connect"), 19.0));
+                    });
+                });
+                ui.add_space(14.0);
+                ui.label(muted(format!("Allow it only if {name} shows the same code:")));
+                ui.add_space(6.0);
+                ui.vertical_centered(|ui| super::widgets::code(ui, code));
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!("{name} will be able to see and control this PC. Expires in {left} s."))
+                        .size(12.0)
+                        .color(FAINT),
+                );
+                ui.add_space(18.0);
+                ui.horizontal(|ui| {
+                    let w = (ui.available_width() - 10.0) / 2.0;
+                    ui.scope(|ui| {
+                        if ui
+                            .add_sized(
+                                vec2(w, 40.0),
+                                egui::Button::new(RichText::new("Deny").font(semibold(14.5)).color(TEXT))
+                                    .fill(SURFACE_2)
+                                    .stroke(Stroke::new(1.0, BORDER))
+                                    .corner_radius(CornerRadius::same(RADIUS_SM)),
+                            )
+                            .clicked()
+                        {
+                            answer = Some(false);
+                        }
+                    });
+                    if ui
+                        .add_sized(
+                            vec2(w, 40.0),
+                            egui::Button::new(RichText::new("Allow").font(semibold(14.5)).color(Color32::WHITE))
+                                .fill(ACCENT)
+                                .stroke(Stroke::NONE)
+                                .corner_radius(CornerRadius::same(RADIUS_SM)),
+                        )
+                        .clicked()
+                    {
+                        answer = Some(true);
+                    }
+                });
+            });
+        if let Some(a) = answer {
+            self.ctl.answer(id, a);
+        }
+    }
+
+    fn toasts(&mut self, ctx: &egui::Context) {
+        let toasts = self.ctl.toasts().to_vec();
+        if toasts.is_empty() {
+            return;
+        }
+        let mut dismiss = None;
+        egui::Area::new(Id::unique("toasts")).anchor(Align2::RIGHT_BOTTOM, vec2(-22.0, -22.0)).show(ctx, |ui| {
+            ui.set_max_width(380.0);
+            for (i, t) in toasts.iter().enumerate().rev() {
+                let color = match t.level {
+                    Level::Info => ACCENT_2,
+                    Level::Success => SUCCESS,
+                    Level::Error => DANGER,
+                };
+                let r = egui::Frame::new()
+                    .fill(SURFACE_2)
+                    .stroke(Stroke::new(1.0, BORDER))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin { left: 14, right: 16, top: 10, bottom: 10 })
+                    .shadow(egui::Shadow { offset: [0, 6], blur: 20, spread: 0, color: Color32::from_black_alpha(110) })
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            dot(ui, color);
+                            ui.add(egui::Label::new(RichText::new(&t.text).color(TEXT)).wrap());
+                        });
+                    })
+                    .response
+                    .interact(egui::Sense::click());
+                if r.clicked() {
+                    dismiss = Some(i);
+                }
+                ui.add_space(8.0);
+            }
+        });
+        if let Some(i) = dismiss {
+            self.ctl.dismiss_toast(i);
+        }
+    }
+}
+
+fn accent_card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    let r = egui::Frame::new()
+        .fill(mix(SURFACE, ACCENT, 0.07))
+        .stroke(Stroke::new(1.0, mix(BORDER, ACCENT, 0.45)))
+        .corner_radius(CornerRadius::same(RADIUS))
+        .inner_margin(Margin { left: 22, right: 18, top: 16, bottom: 16 })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui)
+        });
+    let rect = r.response.rect;
+    let bar = egui::Rect::from_min_max(rect.min + vec2(0.0, 12.0), egui::pos2(rect.left() + 3.0, rect.bottom() - 12.0));
+    ui.painter().rect_filled(bar, CornerRadius::same(2), ACCENT_2);
+}
+
+fn notice_card(ui: &mut Ui, color: Color32, title: &str, text: &str) {
+    egui::Frame::new()
+        .fill(color.gamma_multiply(0.08))
+        .stroke(Stroke::new(1.0, color.gamma_multiply(0.4)))
+        .corner_radius(CornerRadius::same(RADIUS))
+        .inner_margin(Margin::same(14))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(strong(title, 14.0));
+            ui.label(muted(text));
+        });
+}
+
+fn setting_row(ui: &mut Ui, title: &str, help: &str, control: impl FnOnce(&mut Ui)) {
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.label(strong(title, 14.0));
+            ui.label(RichText::new(help).size(12.0).color(MUTED));
+        });
+        ui.with_layout(Layout::right_to_left(Align::Center), control);
+    });
+    ui.add_space(8.0);
+}
+
+fn combo(
+    ui: &mut Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    width: f32,
+    selected: &str,
+    add: impl FnOnce(&mut Ui),
+) {
+    egui::ComboBox::from_id_salt(id).selected_text(selected).width(width).show_ui(ui, add);
+}
+
+fn open_path(path: &std::path::Path) {
+    let program = if cfg!(windows) { "explorer.exe" } else { "xdg-open" };
+    let _ = std::process::Command::new(program).arg(path).spawn();
+}
