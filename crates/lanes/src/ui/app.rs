@@ -772,6 +772,7 @@ impl LanesApp {
             return;
         }
         let (url, command, error) = (self.ctl.invite_url(), self.ctl.invite_command(), self.ctl.invite_error());
+        let mac_command = self.ctl.invite_mac_command();
         let error = error.map(str::to_string);
         let name = self.ctl.name();
         let mut close = false;
@@ -812,6 +813,12 @@ impl LanesApp {
                             );
                             ui.add_space(6.0);
                             copy_field(ui, command, 13.0);
+                            ui.add_space(14.0);
+                        }
+                        if let Some(mac) = &mac_command {
+                            ui.label(RichText::new("On a Mac, paste this into Terminal:").color(TEXT));
+                            ui.add_space(6.0);
+                            copy_field(ui, mac, 13.0);
                             ui.add_space(14.0);
                         }
                         ui.label(

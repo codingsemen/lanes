@@ -136,6 +136,7 @@ async fn handle(mut stream: TcpStream, peer: SocketAddr, local_port: u16, info: 
         "" => send(r, h, "405 Method Not Allowed", "text/plain", &[], b"GET only\n").await,
         "/" | "/index.html" => {
             let size = std::fs::metadata(&exe).ok().map(|m| m.len());
+            let mac_zip = std::fs::metadata(mac_zip_path(&exe)).ok().map(|m| m.len());
             let body = page::landing(&Landing {
                 name: &info.name,
                 authority: &authority,
@@ -143,8 +144,19 @@ async fn handle(mut stream: TcpStream, peer: SocketAddr, local_port: u16, info: 
                 size,
                 from_this_pc,
                 visitor: Os::from_user_agent(&req.user_agent),
+                mac_zip,
             });
             send(r, h, "200 OK", html, &[("Content-Security-Policy", page::csp())], body.as_bytes()).await
+        }
+        "/install-mac.sh" if mac_zip_path(&exe).is_file() => {
+            let body = page::mac_install_script(&info.name, &authority);
+            send(r, h, "200 OK", "text/plain; charset=utf-8", &[], body.as_bytes()).await
+        }
+        p if p == format!("/download/{}", page::MAC_ZIP_NAME) && mac_zip_path(&exe).is_file() => {
+            let body = tokio::fs::read(mac_zip_path(&exe)).await?;
+            logging::info(format!("download page: {peer} downloads Lanes for Mac ({} bytes)", body.len()));
+            let extra = [("Content-Disposition", format!("attachment; filename=\"{}\"", page::MAC_ZIP_NAME))];
+            send(r, h, "200 OK", "application/zip", &extra, &body).await
         }
         "/install.ps1" if page::HOST_OS == Os::Windows => {
             let body = page::install_script(&info.name, &authority);
@@ -171,6 +183,11 @@ async fn handle(mut stream: TcpStream, peer: SocketAddr, local_port: u16, info: 
         "/fonts/inter-semibold.otf" => send(r, h, "200 OK", "font/otf", &[], page::FONT_SEMIBOLD).await,
         _ => send(r, h, "404 Not Found", "text/plain", &[], b"Not found\n").await,
     }
+}
+
+/// `Lanes-macOS.zip` next to the program (Windows PCs can hand out the Mac app this way).
+pub fn mac_zip_path(exe: &std::path::Path) -> PathBuf {
+    exe.with_file_name(page::MAC_ZIP_NAME)
 }
 
 async fn send(
@@ -336,6 +353,19 @@ mod tests {
         assert_eq!(get(addr, "GET", "/logo.svg", "").2, page::LOGO_SVG.as_bytes());
         assert_eq!(get(addr, "GET", "/fonts/inter.otf", "").2.len(), page::FONT_REGULAR.len());
         assert_eq!(get(addr, "GET", "/../../etc/passwd", "").0, "HTTP/1.1 404 Not Found");
+        // The Mac app is only offered while Lanes-macOS.zip sits next to the program.
+        assert_eq!(get(addr, "GET", "/install-mac.sh", "").0, "HTTP/1.1 404 Not Found");
+        std::fs::write(mac_zip_path(&exe), b"PK fake zip").unwrap();
+        let (status, headers, body) = get(addr, "GET", "/download/Lanes-macOS.zip", "");
+        assert_eq!((status.as_str(), &body[..]), ("HTTP/1.1 200 OK", &b"PK fake zip"[..]));
+        assert!(headers.contains("application/zip"));
+        let sh = String::from_utf8(get(addr, "GET", "/install-mac.sh", "").2).unwrap();
+        assert!(sh.contains("/download/Lanes-macOS.zip") && sh.starts_with("#!/bin/sh"));
+        let mac = String::from_utf8(get(addr, "GET", "/", "User-Agent: Macintosh; Mac OS X\r\n").2).unwrap();
+        if page::HOST_OS != Os::Mac {
+            assert!(mac.contains("install-mac.sh | sh"));
+        }
+        let _ = std::fs::remove_file(mac_zip_path(&exe));
         assert_eq!(get(addr, "POST", "/", "").0, "HTTP/1.1 405 Method Not Allowed");
         if page::HOST_OS == Os::Windows {
             let ps = String::from_utf8(get(addr, "GET", "/install.ps1", "Host: 192.168.1.20:47800\r\n").2).unwrap();

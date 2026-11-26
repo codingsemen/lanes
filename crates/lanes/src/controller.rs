@@ -424,6 +424,17 @@ impl Controller {
         Some(invite::page::one_liner(url.trim_start_matches("http://")))
     }
 
+    /// The Terminal line that installs the Mac app from this PC, if `Lanes-macOS.zip` is next to
+    /// the program.
+    pub fn invite_mac_command(&self) -> Option<String> {
+        let program = self.page_program.as_ref()?;
+        if cfg!(target_os = "macos") || !invite::server::mac_zip_path(program).is_file() {
+            return None;
+        }
+        let url = self.invite_url()?;
+        Some(invite::page::mac_one_liner(url.trim_start_matches("http://")))
+    }
+
     pub fn invite_error(&self) -> Option<&str> {
         self.page_error.as_deref()
     }

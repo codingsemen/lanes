@@ -8,6 +8,9 @@ use lanes_core::brand;
 /// File name the program is offered as.
 pub const DOWNLOAD_NAME: &str = if cfg!(windows) { "Lanes.exe" } else { "lanes" };
 
+/// The Mac app a Windows PC can hand out too: put this file next to `lanes.exe`.
+pub const MAC_ZIP_NAME: &str = "Lanes-macOS.zip";
+
 /// What this build runs on (the page can only hand out itself).
 pub const HOST_OS: Os = if cfg!(windows) {
     Os::Windows
@@ -64,10 +67,17 @@ pub struct Landing<'a> {
     /// The visitor is this PC (shows the "send them this address" bar).
     pub from_this_pc: bool,
     pub visitor: Os,
+    /// Size of `Lanes-macOS.zip` next to this program, if it's there (then Macs get it too).
+    pub mac_zip: Option<u64>,
 }
 
 pub fn one_liner(authority: &str) -> String {
     format!("irm http://{authority}/install.ps1 | iex")
+}
+
+/// The Terminal line that installs the Mac app from this PC.
+pub fn mac_one_liner(authority: &str) -> String {
+    format!("curl -fsSL http://{authority}/install-mac.sh | sh")
 }
 
 pub fn landing(p: &Landing) -> String {
@@ -81,7 +91,11 @@ pub fn landing(p: &Landing) -> String {
     } else {
         String::new()
     };
+    // A Mac visitor gets the Mac app when this PC has it next to itself.
+    let mac_offer = p.visitor == Os::Mac && HOST_OS != Os::Mac && p.mac_zip.is_some();
+    let target = if mac_offer { Os::Mac } else { HOST_OS };
     let notice = match (p.visitor, HOST_OS) {
+        _ if mac_offer => String::new(),
         (v, h) if v == h || v == Os::Unknown => String::new(),
         (Os::Phone, _) => notice("Lanes runs on PCs", "Open this page on the PC you want to add."),
         (Os::Mac, _) => notice(
@@ -93,7 +107,8 @@ pub fn landing(p: &Landing) -> String {
             &format!("There's no {} build yet. Open this page on a {} PC.", v.label(), h.label()),
         ),
     };
-    let size = p.size.map(|b| format!(" · {:.1} MB", b as f64 / 1_048_576.0)).unwrap_or_default();
+    let size = if mac_offer { p.mac_zip } else { p.size };
+    let size = size.map(|b| format!(" · {:.1} MB", b as f64 / 1_048_576.0)).unwrap_or_default();
     // The PowerShell route only helps a visitor who can run what this PC hands out.
     let can_run = p.visitor == HOST_OS || p.visitor == Os::Unknown;
     let install = if HOST_OS == Os::Windows && can_run {
@@ -110,11 +125,23 @@ pub fn landing(p: &Landing) -> String {
             cmd_block(&line),
             cmd_block(&cmd)
         )
+    } else if mac_offer {
+        format!(
+            r#"<div class="recommend">
+<div class="rtag">Recommended · no macOS warning</div>
+<p class="rlead">Open <b>Terminal</b> on the Mac, paste this, press Return:</p>
+{}
+<ol class="mini"><li>Press <b>⌘ Space</b>, type <b>Terminal</b>, press Return</li><li>Paste the line and press <b>Return</b></li><li>Lanes goes into <b>Applications</b> and opens. Allow <b>Local Network</b>, then follow its window for <b>Screen Recording</b> and <b>Accessibility</b></li></ol>
+</div>"#,
+            cmd_block(&mac_one_liner(p.authority))
+        )
     } else {
         String::new()
     };
-    let download_label = format!("Download {} for {}", brand::NAME, HOST_OS.label());
-    let smartscreen = if HOST_OS == Os::Windows {
+    let download_label = format!("Download {} for {}", brand::NAME, target.label());
+    let smartscreen = if mac_offer {
+        r#"<p class="small">Downloaded in a browser, macOS says Lanes <b>“can't be opened”</b> because it isn't signed by an Apple developer account yet. Unzip it into Applications and run <code>xattr -dr com.apple.quarantine /Applications/Lanes.app</code> once, or use the Terminal line above.</p>"#
+    } else if HOST_OS == Os::Windows {
         r#"<p class="small">Windows says <b>“Windows protected your PC”</b>? Click <b>More info</b>, then <b>Run anyway</b>. Lanes isn't code-signed yet; the PowerShell line above avoids the warning.</p>"#
     } else {
         r#"<p class="small">Make it executable (<code>chmod +x lanes</code>) and start it.</p>"#
@@ -126,10 +153,15 @@ pub fn landing(p: &Landing) -> String {
             ("NAME", name.clone()),
             ("NOTICE", notice),
             ("INSTALL", install),
-            ("OS", HOST_OS.label().into()),
+            ("OS", target.label().into()),
             ("SIZE", size),
             ("VERSION", esc(p.version)),
-            ("DOWNLOAD", format!("/download/{DOWNLOAD_NAME}")),
+            ("DOWNLOAD", format!("/download/{}", if mac_offer { MAC_ZIP_NAME } else { DOWNLOAD_NAME })),
+            ("STEP1", if target == Os::Mac {
+                "Allow <b>Local Network</b>, then <b>Screen Recording</b> and <b>Accessibility</b> as its window shows."
+            } else {
+                "If Windows asks about network access, allow it on <b>private networks</b>."
+            }.into()),
             ("DOWNLOAD_LABEL", esc(&download_label)),
             ("SMARTSCREEN", smartscreen.into()),
             ("HERO", HERO.into()),
@@ -170,6 +202,36 @@ Write-Host ('Lanes is starting. ' + {name} + ' shows up under Nearby PCs.')
         from = q(&from),
         url = q(&url),
         tagline = q(brand::TAGLINE),
+        name = q(&clean(name)),
+    )
+}
+
+/// `curl …/install-mac.sh | sh`: puts Lanes.app into Applications (no quarantine flag, since curl
+/// doesn't set one) and opens it.
+pub fn mac_install_script(name: &str, authority: &str) -> String {
+    let q = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
+    let url = format!("http://{authority}/download/{MAC_ZIP_NAME}");
+    let from = format!("{} ({})", clean(name), authority);
+    format!(
+        r#"#!/bin/sh
+# Lanes installer for macOS, served by {from_comment}.
+set -e
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+printf 'Downloading Lanes from %s\n' {from}
+curl -fL --progress-bar -o "$tmp/Lanes.zip" {url}
+ditto -x -k "$tmp/Lanes.zip" "$tmp"
+if [ -w /Applications ]; then dest=/Applications; else dest="$HOME/Applications"; mkdir -p "$dest"; fi
+pkill -x lanes 2>/dev/null && sleep 1 || true
+rm -rf "$dest/Lanes.app"
+mv "$tmp/Lanes.app" "$dest/"
+xattr -dr com.apple.quarantine "$dest/Lanes.app" 2>/dev/null || true
+open "$dest/Lanes.app"
+printf 'Lanes is starting from %s. %s shows up under Nearby PCs.\n' "$dest" {name}
+"#,
+        from_comment = from.replace('\n', " "),
+        from = q(&from),
+        url = q(&url),
         name = q(&clean(name)),
     )
 }
@@ -342,7 +404,7 @@ footer{margin-top:28px;color:var(--faint);font-size:12.5px;display:flex;gap:8px;
 </section>
 <div class="hero" aria-hidden="true">%HERO%</div></main>
 <div class="steps">
-<div class="step"><i>1</i><h2>Start Lanes</h2><p>If Windows asks about network access, allow it on <b>private networks</b>.</p></div>
+<div class="step"><i>1</i><h2>Start Lanes</h2><p>%STEP1%</p></div>
 <div class="step"><i>2</i><h2>Connect</h2><p><b>%NAME%</b> appears under <b>Nearby PCs</b>. Click <b>Connect</b>.</p></div>
 <div class="step"><i>3</i><h2>Compare the code</h2><p>Both screens show the same six digits. Allow it on %NAME%. Once per PC, then it just connects.</p></div>
 </div>
@@ -364,6 +426,7 @@ mod tests {
             size: Some(12 * 1_048_576),
             from_this_pc,
             visitor,
+            mac_zip: None,
         })
     }
 
@@ -418,6 +481,31 @@ mod tests {
         assert_eq!(Os::from_user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131"), Os::Windows);
         assert_eq!(Os::from_user_agent("Mozilla/5.0 (Linux; Android 14; Pixel 8) Chrome/131"), Os::Phone);
         assert_eq!(Os::from_user_agent("Mozilla/5.0 (X11; Linux x86_64) Firefox/133"), Os::Linux);
+    }
+
+    #[test]
+    fn macs_get_the_mac_app_when_this_pc_has_it() {
+        if HOST_OS == Os::Mac {
+            return;
+        }
+        let html = landing(&Landing {
+            name: "Desk PC",
+            authority: "192.168.1.20:47800",
+            version: "1",
+            size: Some(1),
+            from_this_pc: false,
+            visitor: Os::Mac,
+            mac_zip: Some(5 * 1_048_576),
+        });
+        assert!(html.contains("curl -fsSL http://192.168.1.20:47800/install-mac.sh | sh"));
+        assert!(html.contains("/download/Lanes-macOS.zip") && html.contains("Download Lanes for macOS"));
+        assert!(html.contains("5.0 MB") && !html.contains("isn&#39;t ready yet") && !html.contains("install.ps1"));
+        let sh = mac_install_script("Bob's PC'; rm -rf ~ #", "192.168.1.20:47800");
+        assert!(sh.contains(
+            "curl -fL --progress-bar -o \"$tmp/Lanes.zip\" 'http://192.168.1.20:47800/download/Lanes-macOS.zip'"
+        ));
+        assert!(sh.contains(r"'Bob'\''s PC'\''; rm -rf ~ #'"), "{sh}");
+        assert!(sh.contains("xattr -dr com.apple.quarantine"));
     }
 
     #[test]
