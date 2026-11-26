@@ -97,6 +97,19 @@ fn origin_discovery(origin: &Origin, port: u16) -> Option<SocketAddr> {
 }
 
 pub fn machine_name() -> String {
+    // Macs don't export a host name variable; their name is what System Settings → General →
+    // About → Name shows (e.g. "Alex's MacBook Pro").
+    #[cfg(target_os = "macos")]
+    if let Some(name) = std::process::Command::new("/usr/sbin/scutil")
+        .args(["--get", "ComputerName"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|n| !n.is_empty())
+    {
+        return name;
+    }
     std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
         .ok()
