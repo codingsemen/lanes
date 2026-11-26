@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds dist/Lanes.app and dist/Lanes-macOS.zip on a Mac (Apple Silicon; CI or by hand).
-# The app is ad-hoc signed (no Apple developer certificate): macOS asks for Screen Recording and
-# Accessibility again after each new build. See docs/BUILD.md.
+# Signed with MACOS_SIGN_IDENTITY when set (keeps macOS permissions across builds), else ad-hoc.
+# Not notarized: a browser download needs `xattr -dr com.apple.quarantine`. See docs/BUILD.md.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 cargo build --release -p lanes
@@ -22,7 +22,16 @@ for s in 16 32 128 256 512; do
 done
 iconutil -c icns "$iconset" -o "$app/Contents/Resources/Lanes.icns"
 
-codesign --force --sign - --identifier io.github.codingsemen.lanes "$app"
+# MACOS_SIGN_IDENTITY: a code-signing certificate (CI imports it from repo secrets). Its
+# designated requirement stays the same across builds, so macOS keeps Lanes' permissions.
+# Without it the signature is ad-hoc and new with every build.
+if [ -n "${MACOS_SIGN_IDENTITY:-}" ]; then
+  codesign --force --sign "$MACOS_SIGN_IDENTITY" ${MACOS_SIGN_KEYCHAIN:+--keychain "$MACOS_SIGN_KEYCHAIN"} \
+    --identifier io.github.codingsemen.lanes "$app"
+else
+  codesign --force --sign - --identifier io.github.codingsemen.lanes "$app"
+fi
 codesign --verify --verbose "$app"
+codesign --display --requirements - "$app"
 ditto -c -k --keepParent "$app" dist/Lanes-macOS.zip
 echo "dist/Lanes-macOS.zip ($version)"
