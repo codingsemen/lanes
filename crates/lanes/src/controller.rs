@@ -4,7 +4,6 @@
 //! the client session. The UI calls verbs (`connect_peer`, `set_lanes`, …) and renders `view()`;
 //! everything long-running happens on a tokio runtime and wakes the UI through `repaint`.
 
-use crate::invite::{self, Origin, PageInfo};
 use anyhow::{Context, Result};
 use lanes_core::logging;
 use lanes_core::settings::{DISCOVERY_PORT, Settings};
@@ -13,9 +12,9 @@ use lanes_engine::client::{self, ClientConfig, Ended};
 use lanes_engine::discovery::{self, Announcement, Discovery, PeerTable, Targets};
 use lanes_engine::host::{self, HostConfig, HostEvent, PairingRequest};
 use lanes_engine::media::{BgraFrame, FrameSink, HostPlatform, SessionStats};
-use lanes_engine::trust::{Fingerprint, Identity, TrustStore, TrustedDevice, from_hex};
+use lanes_engine::trust::{Fingerprint, Identity, TrustStore, TrustedDevice};
 use lanes_engine::{DesktopRequest, Welcome};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -63,14 +62,6 @@ pub struct Options {
     pub platform: Arc<dyn HostPlatform>,
     pub viewer: Box<dyn Viewer>,
     pub machine_name: String,
-    /// The program the download page hands out (`None` = no page, e.g. short CLI commands).
-    pub page_program: Option<PathBuf>,
-    /// Where the download page listens (all interfaces normally).
-    pub page_ip: IpAddr,
-    /// The PC this copy was downloaded from (read from the exe's trailer).
-    pub origin: Option<Origin>,
-    /// Discovery port of the origin PC (always 47801 outside tests).
-    pub origin_discovery_port: u16,
 }
 
 impl Options {
@@ -82,18 +73,8 @@ impl Options {
             platform,
             viewer,
             machine_name: machine_name(),
-            page_program: std::env::current_exe().ok(),
-            page_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-            origin: invite::own_origin(),
-            origin_discovery_port: DISCOVERY_PORT,
         }
     }
-}
-
-/// The origin's discovery address, so beacons reach it even without broadcast.
-fn origin_discovery(origin: &Origin, port: u16) -> Option<SocketAddr> {
-    let ip = origin.address.to_socket_addrs().ok()?.find(|a| a.is_ipv4())?.ip();
-    lanes_engine::lan::on_lan(ip).then_some(SocketAddr::new(ip, port))
 }
 
 pub fn machine_name() -> String {
@@ -167,8 +148,6 @@ pub struct PeerView {
     pub sharing: bool,
     pub paired: bool,
     pub version: String,
-    /// This copy of Lanes was downloaded from that PC.
-    pub invited_by: bool,
 }
 
 /// Someone wants to connect to this PC.
@@ -186,14 +165,6 @@ pub struct Guest {
     pub id: Fingerprint,
     pub name: String,
     pub lanes: usize,
-}
-
-struct PageRunner {
-    stop: watch::Sender<bool>,
-    task: tokio::task::JoinHandle<Result<()>>,
-    /// The port asked for (the host port); `port` is what it got.
-    wanted: u16,
-    port: u16,
 }
 
 struct HostRunner {
@@ -235,13 +206,6 @@ pub struct Controller {
     client_target: Option<(String, Option<Fingerprint>, String)>,
 
     toasts: Vec<Toast>,
-
-    origin: Option<Origin>,
-    page: Option<PageRunner>,
-    page_info: watch::Sender<PageInfo>,
-    page_program: Option<PathBuf>,
-    page_ip: IpAddr,
-    page_error: Option<String>,
 }
 
 const TOAST_TTL: Duration = Duration::from_secs(6);
@@ -267,24 +231,12 @@ impl Controller {
         let peers: PeerTable = Arc::default();
         let discovery_error = match discovery::bind(opts.discovery_bind) {
             Ok(socket) => {
-                let direct = opts
-                    .origin
-                    .as_ref()
-                    .and_then(|o| origin_discovery(o, opts.origin_discovery_port))
-                    .into_iter()
-                    .collect::<Vec<_>>();
-                if let Some(o) = &opts.origin {
-                    logging::info(format!(
-                        "this copy came from {} ({}); asking it directly: {direct:?}",
-                        o.name, o.page
-                    ));
-                }
                 let d = Discovery {
                     socket,
                     targets: opts.discovery_targets.clone(),
                     my_id: identity.fingerprint,
                     version: crate::cli::VERSION.to_string(),
-                    direct,
+                    direct: Vec::new(),
                 };
                 let (peers, wake) = (peers.clone(), wake.clone());
                 rt.spawn(async move {
@@ -300,20 +252,7 @@ impl Controller {
             }
         };
 
-        let page_info = watch::channel(PageInfo {
-            name: settings.display_name(&opts.machine_name),
-            id: identity.fingerprint,
-            version: crate::cli::VERSION.to_string(),
-            quic_port: settings.host.port,
-        })
-        .0;
         let mut me = Self {
-            origin: opts.origin,
-            page: None,
-            page_info,
-            page_program: opts.page_program,
-            page_ip: opts.page_ip,
-            page_error: None,
             rt,
             opts_viewer: opts.viewer,
             platform: opts.platform,
@@ -342,7 +281,6 @@ impl Controller {
             toasts: Vec::new(),
         };
         me.apply_host();
-        me.apply_page();
         Ok(me)
     }
 
@@ -381,11 +319,9 @@ impl Controller {
 
     pub fn peers(&self) -> Vec<PeerView> {
         let trust = self.trust.lock().expect("lock");
-        let origin = self.origin_id();
         discovery::snapshot(&self.peers)
             .into_iter()
             .map(|p| PeerView {
-                invited_by: origin == Some(p.id),
                 paired: trust.host(&p.id).is_some(),
                 id: p.id,
                 name: p.name,
@@ -394,49 +330,6 @@ impl Controller {
                 version: p.version,
             })
             .collect()
-    }
-
-    /// The PC this copy of Lanes came from, if any.
-    pub fn origin(&self) -> Option<&Origin> {
-        self.origin.as_ref()
-    }
-
-    /// This copy came from a PC that isn't on the list yet and was never paired: worth a hint.
-    pub fn origin_waiting(&self) -> bool {
-        let Some(id) = self.origin_id() else { return false };
-        let seen = discovery::snapshot(&self.peers).iter().any(|p| p.id == id);
-        !seen && self.trust.lock().expect("lock").host(&id).is_none()
-    }
-
-    fn origin_id(&self) -> Option<Fingerprint> {
-        self.origin.as_ref().and_then(|o| from_hex(&o.id))
-    }
-
-    /// Address of this PC's download page for other PCs (`None` while it's off).
-    pub fn invite_url(&self) -> Option<String> {
-        let port = self.page.as_ref()?.port;
-        invite::server::url(port).or_else(|| Some(format!("http://{}:{port}", self.page_ip)))
-    }
-
-    /// The PowerShell line that installs Lanes from this PC.
-    pub fn invite_command(&self) -> Option<String> {
-        let url = self.invite_url()?;
-        Some(invite::page::one_liner(url.trim_start_matches("http://")))
-    }
-
-    /// The Terminal line that installs the Mac app from this PC, if `Lanes-macOS.zip` is next to
-    /// the program.
-    pub fn invite_mac_command(&self) -> Option<String> {
-        let program = self.page_program.as_ref()?;
-        if cfg!(target_os = "macos") || !invite::server::mac_zip_path(program).is_file() {
-            return None;
-        }
-        let url = self.invite_url()?;
-        Some(invite::page::mac_one_liner(url.trim_start_matches("http://")))
-    }
-
-    pub fn invite_error(&self) -> Option<&str> {
-        self.page_error.as_deref()
     }
 
     pub fn trusted_devices(&self) -> Vec<TrustedDevice> {
@@ -474,7 +367,6 @@ impl Controller {
 
     fn applied(&mut self, old: &Settings) {
         self.apply_host();
-        self.apply_page();
         self.announce.send_if_modified(|a| {
             let next = Announcement {
                 name: self.settings.display_name(&self.machine),
@@ -494,12 +386,6 @@ impl Controller {
 
     pub fn connect_peer(&mut self, peer: &PeerView) {
         self.connect(peer.address.to_string(), Some(peer.id), peer.name.clone());
-    }
-
-    /// Connect to the PC this copy came from (pinned to its certificate) before it was discovered.
-    pub fn connect_origin(&mut self) {
-        let Some(o) = self.origin.clone() else { return };
-        self.connect(o.address.clone(), from_hex(&o.id), o.name.clone());
     }
 
     pub fn connect_address(&mut self, address: &str) {
@@ -712,49 +598,7 @@ impl Controller {
         }
     }
 
-    fn apply_page(&mut self) {
-        let wanted = self.settings.invite.enabled && self.page_program.is_some();
-        let port = self.settings.host.port;
-        self.page_info.send_if_modified(|i| {
-            let (name, quic_port) = (self.settings.display_name(&self.machine), port);
-            let changed = (&i.name, i.quic_port) != (&name, quic_port);
-            (i.name, i.quic_port) = (name, quic_port);
-            changed
-        });
-        if self.page.as_ref().is_some_and(|p| !wanted || p.wanted != port || p.task.is_finished()) {
-            let p = self.page.take().expect("checked");
-            let _ = p.stop.send(true);
-            let _ = self.rt.block_on(async { tokio::time::timeout(Duration::from_secs(2), p.task).await });
-        }
-        if !wanted {
-            self.page_error = None;
-            return;
-        }
-        if self.page.is_some() {
-            return;
-        }
-        let Some(program) = self.page_program.clone() else { return };
-        // Binding a std listener into tokio needs the runtime context.
-        let _guard = self.rt.enter();
-        match invite::server::bind(self.page_ip, port) {
-            Ok(listener) => {
-                let got = listener.local_addr().map(|a| a.port()).unwrap_or(port);
-                let (stop, stop_rx) = watch::channel(false);
-                let task = self.rt.spawn(invite::server::serve(listener, self.page_info.subscribe(), program, stop_rx));
-                self.page = Some(PageRunner { stop, task, wanted: port, port: got });
-                self.page_error = None;
-            }
-            Err(e) => {
-                logging::error(format!("download page unavailable: {e}"));
-                self.page_error = Some(format!("Can't open the download page (TCP {port}): {e}"));
-            }
-        }
-    }
-
     pub fn shutdown(&mut self) {
-        if let Some(p) = self.page.take() {
-            let _ = p.stop.send(true);
-        }
         self.stop_client();
         let _ = self.discovery_stop.send(true);
         if let Some(h) = self.host.take() {
@@ -915,10 +759,6 @@ mod tests {
             platform: test_pattern_platform(),
             viewer: Box::new(HeadlessViewer),
             machine_name: "test".into(),
-            page_program: None,
-            page_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            origin: None,
-            origin_discovery_port: DISCOVERY_PORT,
         };
         let mut opts = opts;
         tweak(&mut opts);
@@ -1003,61 +843,6 @@ mod tests {
         a.ctl.shutdown();
         let _ = std::fs::remove_dir_all(&a.dir);
         let _ = std::fs::remove_dir_all(&b.dir);
-    }
-
-    #[test]
-    fn invited_pc_downloads_from_the_page_and_finds_its_origin_without_broadcast() {
-        let (qa, qb, da, db) = (free_udp_port(), free_udp_port(), free_udp_port(), free_udp_port());
-        let program = std::env::temp_dir().join(format!("lanes-ctl-program-{}", std::process::id()));
-        std::fs::write(&program, b"MZ the lanes program").unwrap();
-        // Neither PC broadcasts anywhere: B only knows A from the download.
-        let p = program.clone();
-        let mut a = pc_with("ia", "Desk PC", qa, da, vec![], move |o| o.page_program = Some(p));
-        let url = a.ctl.invite_url().expect("page is on by default");
-        let port: u16 = url.rsplit(':').next().unwrap().parse().unwrap();
-        assert!(a.ctl.invite_command().unwrap().ends_with(&format!(":{port}/install.ps1 | iex")));
-
-        let page = SocketAddr::from(([127, 0, 0, 1], port));
-        let (status, _, body) =
-            invite::server::get(page, "GET", &format!("/download/{}", invite::page::DOWNLOAD_NAME), "");
-        assert_eq!(status, "HTTP/1.1 200 OK");
-        let mut origin = invite::overlay::read(&body).expect("download is stamped");
-        assert_eq!(invite::overlay::strip(&body), b"MZ the lanes program");
-        assert_eq!(origin.name, "Desk PC");
-        assert_eq!(from_hex(&origin.id), Some(a.ctl.fingerprint()));
-        assert!(origin.address.ends_with(&format!(":{qa}")));
-        origin.address = format!("127.0.0.1:{qa}"); // the test PCs live on loopback
-
-        let o = origin.clone();
-        let mut b = pc_with("ib", "New laptop", qb, db, vec![], move |opts| {
-            opts.origin = Some(o);
-            opts.origin_discovery_port = da;
-        });
-        assert_eq!(b.ctl.origin().map(|o| o.name.as_str()), Some("Desk PC"));
-        until("new laptop sees desk pc", &mut [&mut a, &mut b], |p| {
-            p[1].ctl.peers().iter().any(|x| x.name == "Desk PC" && x.invited_by)
-        });
-        until("desk pc sees the new laptop", &mut [&mut a, &mut b], |p| {
-            p[0].ctl.peers().iter().any(|x| x.name == "New laptop" && !x.invited_by)
-        });
-
-        // Connecting to the origin directly pins its certificate and goes through pairing.
-        b.ctl.connect_origin();
-        until("pairing prompt on desk pc", &mut [&mut a, &mut b], |p| !p[0].ctl.incoming().is_empty());
-        let id = a.ctl.incoming()[0].id;
-        a.ctl.answer(id, true);
-        until("connected", &mut [&mut a, &mut b], |p| matches!(p[1].ctl.client_state(), ClientState::Connected { .. }));
-
-        // Turning the page off closes it.
-        a.ctl.update_settings(|s| s.invite.enabled = false);
-        assert_eq!(a.ctl.invite_url(), None);
-        assert!(std::net::TcpStream::connect(page).is_err(), "page closed");
-
-        b.ctl.shutdown();
-        a.ctl.shutdown();
-        let _ = std::fs::remove_dir_all(&a.dir);
-        let _ = std::fs::remove_dir_all(&b.dir);
-        let _ = std::fs::remove_file(program);
     }
 
     #[test]

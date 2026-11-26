@@ -108,17 +108,8 @@ pub fn run(cmd: Command) -> i32 {
 }
 
 fn controller(synthetic: bool) -> Result<Controller> {
-    make_controller(synthetic, false)
-}
-
-/// `page`: also serve the download page (only `host` does; quick commands shouldn't).
-fn make_controller(synthetic: bool, page: bool) -> Result<Controller> {
     let platform = if synthetic { controller::test_pattern_platform() } else { native_platform() };
-    let mut opts = Options::standard(platform, Box::new(controller::HeadlessViewer));
-    if !page {
-        opts.page_program = None;
-    }
-    Controller::new(opts, Arc::new(|| {}))
+    Controller::new(Options::standard(platform, Box::new(controller::HeadlessViewer)), Arc::new(|| {}))
 }
 
 #[cfg(windows)]
@@ -229,11 +220,26 @@ fn diagnose(input: bool) -> Result<()> {
         let yes = |b: bool| if b { "allowed" } else { "NOT allowed" };
         println!("screen recording: {}", yes(p.screen_recording));
         println!("accessibility:    {}", yes(p.accessibility));
+        let fw = crate::mac::firewall::status();
+        println!(
+            "firewall:         {}",
+            match (fw.enabled, fw.block_all, fw.lanes_allowed) {
+                (false, _, _) => "off",
+                (true, true, _) => "on, BLOCKS ALL incoming connections",
+                (true, false, true) => "on, Lanes allowed",
+                (true, false, false) => "on, Lanes NOT allowed (your PCs can't connect)",
+            }
+        );
         for (i, (id, r)) in crate::mac::capture::displays().iter().enumerate() {
             println!(
                 "display {i}: id {id}, {}x{} points at ({}, {})",
                 r.size.width, r.size.height, r.origin.x, r.origin.y
             );
+        }
+    }
+    for iface in if_addrs::get_if_addrs().unwrap_or_default() {
+        if !iface.is_loopback() {
+            println!("network: {} {}", iface.name, iface.ip());
         }
     }
     let platform = native_platform();
@@ -295,7 +301,7 @@ fn diagnose(input: bool) -> Result<()> {
 }
 
 fn host(synthetic: bool, accept_new: bool) -> Result<()> {
-    let mut ctl = make_controller(synthetic, true)?;
+    let mut ctl = controller(synthetic)?;
     if !ctl.settings().host.enabled {
         ctl.set_sharing(true);
     }
@@ -305,14 +311,6 @@ fn host(synthetic: bool, accept_new: bool) -> Result<()> {
         ctl.name(),
         ctl.settings().host.port
     );
-    match (ctl.invite_url(), ctl.invite_error()) {
-        (Some(url), _) => println!("Other PCs get {} at {url}", brand::NAME),
-        (None, Some(e)) => println!("{e}"),
-        _ => {}
-    }
-    if let Some(o) = ctl.origin() {
-        println!("This copy came from {} ({}).", o.name, o.page);
-    }
     let stop = ctrl_c();
     let answers = stdin_lines();
     let mut asked = std::collections::HashSet::new();

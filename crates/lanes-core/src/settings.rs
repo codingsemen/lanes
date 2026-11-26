@@ -22,22 +22,7 @@ pub struct Settings {
     pub desktops: Vec<DesktopProfile>,
     pub host: HostSettings,
     pub client: ClientSettings,
-    pub invite: InviteSettings,
     pub ui: UiSettings,
-}
-
-/// The download page other PCs open in a browser to get Lanes from this PC.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct InviteSettings {
-    /// Serve the page (TCP, same number as the host port; the next free one if taken). LAN only.
-    pub enabled: bool,
-}
-
-impl Default for InviteSettings {
-    fn default() -> Self {
-        Self { enabled: true }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,7 +113,6 @@ impl Default for Settings {
             desktops: (0..MAX_DESKTOPS as usize).map(DesktopProfile::default_for).collect(),
             host: HostSettings::default(),
             client: ClientSettings::default(),
-            invite: InviteSettings::default(),
             ui: UiSettings::default(),
         }
     }
@@ -263,7 +247,6 @@ mod tests {
     fn sharing_is_on_by_default_and_display_name_falls_back() {
         let mut s = Settings::default();
         assert!(s.host.enabled);
-        assert!(s.invite.enabled, "the download page is on by default");
         assert_eq!(s.display_name("PC-1"), "PC-1");
         s.host.name = " Studio ".into();
         assert_eq!(s.display_name("PC-1"), "Studio");

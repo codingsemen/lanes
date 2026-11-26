@@ -4,7 +4,6 @@
 
 mod cli;
 mod controller;
-mod invite;
 #[cfg(any(test, target_os = "macos"))]
 mod keymap;
 #[cfg(target_os = "macos")]

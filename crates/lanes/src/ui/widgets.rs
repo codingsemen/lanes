@@ -97,59 +97,6 @@ pub fn secondary_button(ui: &mut Ui, text: &str) -> Response {
     )
 }
 
-pub fn primary_button(ui: &mut Ui, text: &str) -> Response {
-    ui.add(
-        egui::Button::new(egui::RichText::new(text).font(semibold(14.0)).color(Color32::WHITE))
-            .fill(ACCENT)
-            .stroke(Stroke::NONE)
-            .corner_radius(CornerRadius::same(RADIUS_SM))
-            .min_size(vec2(0.0, 36.0)),
-    )
-    .on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
-/// Read-only text in a dark box with a Copy button that confirms for a moment.
-pub fn copy_field(ui: &mut Ui, text: &str, size: f32) {
-    let id = egui::Id::unique(("lanes-copy", text));
-    let copied_at: Option<f64> = ui.data(|d| d.get_temp(id));
-    let now = ui.input(|i| i.time);
-    let copied = copied_at.is_some_and(|t| now - t < 1.6);
-    egui::Frame::new()
-        .fill(BG)
-        .stroke(Stroke::new(1.0, BORDER))
-        .corner_radius(CornerRadius::same(RADIUS_SM))
-        .inner_margin(egui::Margin { left: 12, right: 6, top: 6, bottom: 6 })
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                let button_w = 84.0;
-                ui.allocate_ui_with_layout(
-                    vec2(ui.available_width() - button_w - 8.0, 30.0),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                        let t = egui::RichText::new(text).font(egui::FontId::monospace(size)).color(TEXT);
-                        ui.add(egui::Label::new(t).wrap().selectable(true));
-                    },
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let (label, fill) = if copied { ("Copied", SUCCESS) } else { ("Copy", ACCENT) };
-                    let b = egui::Button::new(egui::RichText::new(label).font(semibold(13.0)).color(Color32::WHITE))
-                        .fill(fill)
-                        .stroke(Stroke::NONE)
-                        .corner_radius(CornerRadius::same(6))
-                        .min_size(vec2(button_w, 30.0));
-                    if ui.add(b).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                        ui.ctx().copy_text(text.to_string());
-                        ui.data_mut(|d| d.insert_temp(id, now));
-                    }
-                });
-            });
-        });
-    if copied {
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
-    }
-}
-
 pub fn danger_button(ui: &mut Ui, text: &str) -> Response {
     ui.add(
         egui::Button::new(egui::RichText::new(text).font(semibold(14.0)).color(DANGER))

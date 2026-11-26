@@ -18,20 +18,19 @@ enum Page {
 pub struct LanesApp {
     ctl: Controller,
     page: Page,
-    address: String,
     name_edit: String,
     hidden: bool,
     quitting: bool,
-    invite_open: bool,
     #[cfg(target_os = "macos")]
-    mac_status: Option<(std::time::Instant, crate::mac::permissions::Status)>,
+    mac_status: Option<(std::time::Instant, crate::mac::permissions::Status, crate::mac::firewall::Status)>,
+    #[cfg(target_os = "macos")]
+    mac_note: Option<String>,
     #[cfg(windows)]
     tray: Option<crate::win::tray::Tray>,
 }
 
 impl LanesApp {
     pub fn new(ctl: Controller, ctx: &egui::Context) -> Self {
-        let address = ctl.settings().client.last_address.clone();
         let name_edit = ctl.settings().host.name.clone();
         let _ = ctx;
         Self {
@@ -39,13 +38,13 @@ impl LanesApp {
             tray: crate::win::tray::Tray::new(ctx).ok(),
             ctl,
             page: Page::Devices,
-            address,
             name_edit,
             hidden: false,
             quitting: false,
-            invite_open: false,
             #[cfg(target_os = "macos")]
             mac_status: None,
+            #[cfg(target_os = "macos")]
+            mac_note: None,
         }
     }
 
@@ -119,7 +118,6 @@ impl eframe::App for LanesApp {
                 });
             });
 
-        self.invite_modal(&ctx);
         self.pairing_modal(&ctx);
         self.toasts(&ctx);
     }
@@ -176,7 +174,7 @@ impl LanesApp {
 
     fn devices_page(&mut self, ui: &mut Ui) {
         #[cfg(target_os = "macos")]
-        self.mac_permissions_card(ui);
+        self.mac_setup_card(ui);
         self.session_card(ui);
         self.guests_card(ui);
 
@@ -202,29 +200,6 @@ impl LanesApp {
             ui.add_space(12.0);
         }
 
-        if self.ctl.origin_waiting() && matches!(self.ctl.client_state(), ClientState::Idle) {
-            let o = self.ctl.origin().cloned().expect("waiting implies origin");
-            accent_card(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(strong(format!("You got {} from {}", brand::NAME, o.name), 15.0));
-                        ui.label(muted(format!(
-                            "Asking {} ({}) directly. Is {} open there?",
-                            o.name,
-                            o.address,
-                            brand::NAME
-                        )));
-                    });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if secondary_button(ui, "Connect now").clicked() {
-                            self.ctl.connect_origin();
-                        }
-                    });
-                });
-            });
-            ui.add_space(12.0);
-        }
-
         let peers = self.ctl.peers();
         if peers.is_empty() {
             card(ui, |ui| {
@@ -238,16 +213,7 @@ impl LanesApp {
                         "Open {} on another PC in the same network. It shows up here on its own.",
                         brand::NAME
                     )));
-                    ui.add_space(12.0);
-                    if primary_button(ui, "  Invite a PC  ").clicked() {
-                        self.invite_open = true;
-                    }
-                    ui.label(
-                        RichText::new(format!("{} not installed there yet? Send it over.", brand::NAME))
-                            .size(12.0)
-                            .color(FAINT),
-                    );
-                    ui.add_space(8.0);
+                    ui.add_space(10.0);
                 });
             });
         } else {
@@ -273,28 +239,6 @@ impl LanesApp {
                 ui.add_space(10.0);
             }
         }
-
-        ui.add_space(18.0);
-        ui.horizontal(|ui| {
-            ui.label(muted("Not listed?"));
-            let edit = ui.add(
-                egui::TextEdit::singleline(&mut self.address)
-                    .hint_text("PC name or IP address")
-                    .desired_width(240.0)
-                    .margin(Margin::symmetric(10, 8)),
-            );
-            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if secondary_button(ui, "Connect").clicked() || enter {
-                let a = self.address.clone();
-                self.ctl.connect_address(&a);
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if secondary_button(ui, "Invite a PC").clicked() {
-                    self.invite_open = true;
-                }
-                ui.label(muted(format!("{} not on it yet?", brand::NAME)));
-            });
-        });
     }
 
     /// Returns true if Connect was clicked.
@@ -329,9 +273,6 @@ impl LanesApp {
                         chip(ui, "Paired", ACCENT_2);
                     } else {
                         chip(ui, "New", WARNING);
-                    }
-                    if p.invited_by {
-                        chip(ui, "Invited you", ACCENT);
                     }
                 });
                 ui.add_space(10.0);
@@ -516,20 +457,7 @@ impl LanesApp {
                     }
                 });
             }
-            setting_row(ui, "Download page", "Other PCs get Lanes from this one in a browser", |ui| {
-                let mut on = self.ctl.settings().invite.enabled;
-                if toggle(ui, &mut on).changed() {
-                    self.ctl.update_settings(|s| s.invite.enabled = on);
-                }
-                if on && self.ctl.invite_url().is_some() && secondary_button(ui, "Invite…").clicked() {
-                    self.invite_open = true;
-                }
-            });
-            if let Some(e) = self.ctl.invite_error() {
-                ui.label(RichText::new(e).size(12.5).color(DANGER));
-                ui.add_space(6.0);
-            }
-            setting_row(ui, "Port", "Connections (UDP) and download page (TCP)", |ui| {
+            setting_row(ui, "Port", "UDP, for connections (discovery uses 47801)", |ui| {
                 let mut port = self.ctl.settings().host.port;
                 if ui.add(egui::DragValue::new(&mut port).range(1024..=65535)).changed() {
                     self.ctl.update_settings(|s| s.host.port = port);
@@ -554,62 +482,124 @@ impl LanesApp {
 
     /// What macOS has to allow before this Mac can be shared. Shown while something is missing.
     #[cfg(target_os = "macos")]
-    fn mac_permissions_card(&mut self, ui: &mut Ui) {
+    fn mac_setup_card(&mut self, ui: &mut Ui) {
+        use crate::mac::firewall;
         use crate::mac::permissions::{self, ACCESSIBILITY_PANE, SCREEN_RECORDING_PANE};
         if !self.ctl.settings().host.enabled {
             return;
         }
         let now = std::time::Instant::now();
-        if self.mac_status.is_none_or(|(at, _)| now.duration_since(at) > Duration::from_secs(1)) {
-            self.mac_status = Some((now, permissions::status()));
+        if self.mac_status.as_ref().is_none_or(|(at, _, _)| now.duration_since(*at) > Duration::from_secs(2)) {
+            self.mac_status = Some((now, permissions::status(), firewall::status()));
         }
-        let status = self.mac_status.expect("just set").1;
-        if status.screen_recording && status.accessibility {
+        let (_, perms, fw) = self.mac_status.clone().expect("just set");
+        if perms.screen_recording && perms.accessibility && !fw.blocks_lanes() {
             return;
         }
         notice_card(
             ui,
             WARNING,
-            "Allow Lanes to share this Mac",
-            "macOS asks once per permission. Without them your other PCs see nothing or can't control the Mac.",
+            "Set up this Mac for sharing",
+            "macOS asks once for each of these. Until then your other PCs can't see, control or reach this Mac.",
         );
         ui.add_space(6.0);
+        let mut refresh = false;
         card(ui, |ui| {
             ui.set_width(ui.available_width());
-            let row = |ui: &mut Ui, ok: bool, title: &str, help: &str| -> bool {
+            let row = |ui: &mut Ui, ok: bool, title: &str, help: &str, action: &str| -> bool {
                 let mut clicked = false;
                 setting_row(ui, title, help, |ui| {
                     if ok {
                         chip(ui, "Allowed", SUCCESS);
                     } else {
-                        clicked = secondary_button(ui, "Open System Settings").clicked();
+                        clicked = secondary_button(ui, action).clicked();
                     }
                 });
                 clicked
             };
             if row(
                 ui,
-                status.screen_recording,
+                perms.screen_recording,
                 "Screen & System Audio Recording",
                 "So your other PCs can see this Mac's screens. Restart Lanes after allowing it.",
+                "Open System Settings",
             ) {
                 permissions::request_screen_recording();
                 permissions::open_settings(SCREEN_RECORDING_PANE);
             }
             if row(
                 ui,
-                status.accessibility,
+                perms.accessibility,
                 "Accessibility",
                 "So your other PCs can use this Mac's mouse and keyboard.",
+                "Open System Settings",
             ) {
                 permissions::request_accessibility();
                 permissions::open_settings(ACCESSIBILITY_PANE);
             }
-            if !status.screen_recording && secondary_button(ui, "Restart Lanes").clicked() && crate::mac::relaunch() {
-                self.quitting = true;
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            if fw.enabled
+                && row(
+                    ui,
+                    !fw.blocks_lanes(),
+                    "Firewall",
+                    if fw.block_all {
+                        "The firewall blocks all incoming connections, so your PCs can't reach this Mac."
+                    } else {
+                        "Your PCs see this Mac but can't connect until Lanes may accept connections."
+                    },
+                    "Allow Lanes…",
+                )
+            {
+                self.mac_note = Some(match firewall::allow_lanes() {
+                    Ok(()) if fw.block_all => "Lanes is allowed, but \"Block all incoming connections\" is still on: \
+                         turn it off in System Settings → Network → Firewall → Options."
+                        .into(),
+                    Ok(()) => "Lanes may now accept connections.".into(),
+                    Err(e) if e == "cancelled" => "Nothing changed.".into(),
+                    Err(e) => {
+                        format!("Couldn't change the firewall ({e}). If IT manages this Mac, they have to allow Lanes.")
+                    }
+                });
+                refresh = true;
+            }
+            if let Some(note) = &self.mac_note {
+                ui.label(RichText::new(note).size(12.5).color(MUTED));
+                ui.add_space(4.0);
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if !perms.screen_recording && secondary_button(ui, "Restart Lanes").clicked() && crate::mac::relaunch()
+                {
+                    self.quitting = true;
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                if (!perms.screen_recording || !perms.accessibility)
+                    && secondary_button(ui, "Reset and ask again").clicked()
+                {
+                    self.mac_note = Some(if permissions::reset() {
+                        permissions::request_accessibility();
+                        permissions::request_screen_recording();
+                        "Removed the old entries. Allow Lanes again when macOS asks, then restart Lanes.".into()
+                    } else {
+                        "Couldn't reset. Remove Lanes from both lists in System Settings (−) and add it again.".into()
+                    });
+                    refresh = true;
+                }
+            });
+            if !perms.screen_recording || !perms.accessibility {
+                ui.label(
+                    RichText::new(
+                        "System Settings already shows Lanes as allowed? That entry belongs to an earlier Lanes \
+                         build. Use Reset and ask again.",
+                    )
+                    .size(12.0)
+                    .color(FAINT),
+                );
             }
         });
+        if refresh {
+            self.mac_status = None;
+        }
         ui.add_space(14.0);
     }
 
@@ -766,98 +756,6 @@ impl LanesApp {
     }
 
     // ----- Overlays -------------------------------------------------------------------------
-
-    fn invite_modal(&mut self, ctx: &egui::Context) {
-        if !self.invite_open {
-            return;
-        }
-        let (url, command, error) = (self.ctl.invite_url(), self.ctl.invite_command(), self.ctl.invite_error());
-        let mac_command = self.ctl.invite_mac_command();
-        let error = error.map(str::to_string);
-        let name = self.ctl.name();
-        let mut close = false;
-        let modal = egui::Modal::new(Id::unique("invite"))
-            .backdrop_color(Color32::from_black_alpha(170))
-            .frame(
-                egui::Frame::new()
-                    .fill(SURFACE)
-                    .stroke(Stroke::new(1.0, BORDER))
-                    .corner_radius(CornerRadius::same(18))
-                    .inner_margin(Margin::same(28)),
-            )
-            .show(ctx, |ui| {
-                ui.set_width(480.0);
-                ui.horizontal(|ui| {
-                    let (tile, _) = ui.allocate_exact_size(vec2(48.0, 48.0), egui::Sense::hover());
-                    ui.painter().rect_filled(tile, CornerRadius::same(12), ACCENT.gamma_multiply(0.16));
-                    paint_logo(ui.painter(), tile.shrink(10.0));
-                    ui.vertical(|ui| {
-                        ui.add_space(4.0);
-                        chip(ui, "Invite", ACCENT_2);
-                        ui.label(strong("Add another PC", 19.0));
-                    });
-                });
-                ui.add_space(14.0);
-                match (&url, &command) {
-                    (Some(url), Some(command)) => {
-                        ui.label(RichText::new("On the other PC, open this in a browser:").color(TEXT));
-                        ui.add_space(6.0);
-                        copy_field(ui, url, 16.0);
-                        ui.add_space(14.0);
-                        if crate::invite::page::HOST_OS == crate::invite::page::Os::Windows {
-                            ui.label(RichText::new("Or paste this into PowerShell there:").color(TEXT));
-                            ui.label(
-                                RichText::new("Installs without the Windows “unknown app” warning.")
-                                    .size(12.0)
-                                    .color(MUTED),
-                            );
-                            ui.add_space(6.0);
-                            copy_field(ui, command, 13.0);
-                            ui.add_space(14.0);
-                        }
-                        if let Some(mac) = &mac_command {
-                            ui.label(RichText::new("On a Mac, paste this into Terminal:").color(TEXT));
-                            ui.add_space(6.0);
-                            copy_field(ui, mac, 13.0);
-                            ui.add_space(14.0);
-                        }
-                        ui.label(
-                            RichText::new(format!(
-                                "The new PC gets this exact version of {} and finds {name} by itself. \
-                                 Only PCs on your local network can open the page.",
-                                brand::NAME
-                            ))
-                            .size(12.5)
-                            .color(MUTED),
-                        );
-                    }
-                    _ => {
-                        let why = error.unwrap_or_else(|| "The download page is turned off.".into());
-                        notice_card(ui, WARNING, "Download page is off", &why);
-                        ui.add_space(8.0);
-                        if !self.ctl.settings().invite.enabled && primary_button(ui, "Turn it on").clicked() {
-                            self.ctl.update_settings(|s| s.invite.enabled = true);
-                        }
-                    }
-                }
-                ui.add_space(18.0);
-                ui.horizontal(|ui| {
-                    if let Some(url) = &url
-                        && secondary_button(ui, "Preview page").clicked()
-                    {
-                        open_path(std::path::Path::new(url));
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if primary_button(ui, "   Done   ").clicked() {
-                            close = true;
-                        }
-                    });
-                });
-            });
-        if close || modal.should_close() {
-            self.invite_open = false;
-        }
-    }
 
     fn pairing_modal(&mut self, ctx: &egui::Context) {
         let Some(req) = self.ctl.incoming().first() else { return };
