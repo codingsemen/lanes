@@ -161,6 +161,8 @@ fn client_cfg(host: &Host, name: &str, desktops: &[(u8, u32)]) -> ClientConfig {
                 codec: Default::default(),
                 encoder: Default::default(),
                 virtual_size: None,
+                place: None,
+                mirror_own: false,
             })
             .collect(),
         identity: Identity::load_or_create(&dir).unwrap(),

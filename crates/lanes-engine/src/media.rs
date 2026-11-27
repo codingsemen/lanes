@@ -80,11 +80,15 @@ pub struct CaptureOptions {
     /// If the display doesn't exist, make a virtual screen of this size (pixels) where the
     /// platform can; None: a missing display is an error.
     pub virtual_size: Option<(u32, u32)>,
+    /// Where to put a virtual screen relative to lane 1's screen (see `DesktopRequest::place`).
+    pub place: Option<(i32, i32)>,
+    /// Mirror the platform's own screens onto this (virtual) screen.
+    pub mirror_own: bool,
 }
 
 impl Default for CaptureOptions {
     fn default() -> Self {
-        Self { max_height: 0, fps: 60, show_cursor: true, virtual_size: None }
+        Self { max_height: 0, fps: 60, show_cursor: true, virtual_size: None, place: None, mirror_own: false }
     }
 }
 

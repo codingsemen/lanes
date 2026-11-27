@@ -51,6 +51,8 @@ pub struct HostPrefs {
     pub codec: CodecPref,
     /// Lanes beyond the other PC's real screens get virtual ones (a Mac makes them).
     pub virtual_screens: VirtualScreens,
+    /// Every lane is a virtual screen; the other PC's own screens mirror lane 1 (a Mac).
+    pub virtual_only: bool,
 }
 
 /// The size of virtual screens the other PC makes for lanes it has no screen for.
@@ -160,7 +162,8 @@ pub struct DesktopProfile {
     pub name: String,
     /// Host display streamed for this desktop (0 = left-most). `None` = same index as the desktop.
     pub source_display: Option<u32>,
-    /// Local monitor the viewer window goes to (0 = left-most). `None` = same index as the desktop.
+    /// Local monitor the viewer window goes to (0 = left-most). `None` = automatic: lane 1 on the
+    /// main monitor, the next ones on the nearest.
     pub monitor: Option<u32>,
     pub fps: u32,
     pub bitrate_kbps: u32,

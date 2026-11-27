@@ -21,6 +21,10 @@ use crate::trust::{self, TrustStore};
 pub const MAGIC: [u8; 4] = [0xFF, b'L', b'U', b'P'];
 /// Largest file accepted.
 const MAX_SIZE: u64 = 512 * 1024 * 1024;
+/// What's asked for instead of an OS: the end of the other PC's log (for diagnosing it from here).
+pub const LOG: &str = "log";
+/// How much of the log is sent.
+const LOG_TAIL: u64 = 512 * 1024;
 const MAX_HEADER: usize = 4096;
 
 /// What a PC can hand out, by the OS it's for ("windows", "macos").
@@ -82,20 +86,30 @@ pub async fn serve(
         (true, None) => (Answer { error: format!("no Lanes for {} here", req.os), ..Default::default() }, None),
         (true, Some((version, path))) => {
             let size = std::fs::metadata(&path).with_context(|| path.display().to_string())?.len();
+            let size = if req.os == LOG { size.min(LOG_TAIL) } else { size };
             (Answer { version, size, error: String::new() }, Some(path))
         }
     };
     write_json(&mut send, &answer).await?;
     if let Some(path) = path {
-        logging::info(format!(
-            "update: sending {} ({}, {} bytes) to {}",
-            path.display(),
-            answer.version,
-            answer.size,
-            conn.remote_address()
-        ));
+        if req.os != LOG {
+            logging::info(format!(
+                "update: sending {} ({}, {} bytes) to {}",
+                path.display(),
+                answer.version,
+                answer.size,
+                conn.remote_address()
+            ));
+        }
         let mut file = tokio::fs::File::open(&path).await?;
-        tokio::io::copy(&mut file, &mut send).await?;
+        if req.os == LOG {
+            use tokio::io::{AsyncReadExt, AsyncSeekExt};
+            let len = file.metadata().await?.len();
+            file.seek(std::io::SeekFrom::Start(len.saturating_sub(answer.size))).await?;
+            tokio::io::copy(&mut file.take(answer.size), &mut send).await?;
+        } else {
+            tokio::io::copy(&mut file, &mut send).await?;
+        }
     }
     let _ = send.finish();
     let _ = send.stopped().await;

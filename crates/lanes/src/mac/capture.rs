@@ -42,15 +42,41 @@ const MAX_SIZE: (u32, u32) = (2560, 1600);
 pub struct MacPlatform;
 
 impl HostPlatform for MacPlatform {
-    /// A display the Mac doesn't have becomes a virtual screen when the viewer asked for one.
+    /// A display the Mac doesn't have becomes a virtual screen when the viewer asked for one;
+    /// numbers from `VIRTUAL_SCREEN` on are always virtual screens. Virtual screens are arranged
+    /// like the viewer's monitors, next to lane 1's screen.
     fn open_display(&self, index: u32, options: CaptureOptions) -> Result<Box<dyn Capturer>> {
-        if let Some(size) = options.virtual_size {
-            let physical = displays().len() - super::screens::ids().len();
-            if let Some(slot) = (index as usize).checked_sub(physical) {
-                super::screens::ensure(slot, size)?;
+        use super::screens;
+        let own = || -> Vec<CGDirectDisplayID> {
+            let virtual_ids = screens::ids();
+            let mut ids = [0 as CGDirectDisplayID; 16];
+            let mut n = 0u32;
+            // SAFETY: a buffer of 16 ids and a valid count pointer.
+            unsafe { objc2_core_graphics::CGGetOnlineDisplayList(16, ids.as_mut_ptr(), &mut n) };
+            ids[..n as usize].iter().copied().filter(|d| !virtual_ids.contains(d)).collect()
+        };
+        let id = if let Some(slot) = index.checked_sub(lanes_engine::VIRTUAL_SCREEN) {
+            let id = screens::ensure(slot as usize, options.virtual_size.unwrap_or((1920, 1080)))?;
+            if options.mirror_own
+                && let Err(e) = screens::mirror_own_onto(id, &own())
+            {
+                lanes_core::logging::warn(format!("{e:#}"));
             }
+            Some(id)
+        } else {
+            screens::unmirror(&own());
+            if let Some(size) = options.virtual_size {
+                let physical = displays().len() - screens::ids().len();
+                if let Some(slot) = (index as usize).checked_sub(physical) {
+                    screens::ensure(slot, size)?;
+                }
+            }
+            displays().get(index as usize).map(|(id, _)| *id)
+        };
+        if let (Some(id), Some(place)) = (id, options.place) {
+            arrange(id, place);
         }
-        Ok(Box::new(SckCapturer::open(index, options)?))
+        Ok(Box::new(SckCapturer::open(u32::try_from(display_index(index)).unwrap_or(u32::MAX), options)?))
     }
 
     fn input(&self) -> Box<dyn InputInjector> {
@@ -69,24 +95,23 @@ impl HostPlatform for MacPlatform {
         Ok(Box::new(super::blackhole::BlackHoleMic::open()?))
     }
 
-    /// OBS Virtual Camera if OBS is installed, else NDI (for NDI Virtual Input).
+    /// OBS Virtual Camera if it's there, else NDI (for NDI Virtual Input); why OBS didn't take
+    /// it is passed on to the viewer.
     fn camera(&self, from: &str) -> Result<Box<dyn lanes_engine::media::VideoSink>> {
-        let mut obs_error = None;
-        if super::obs_camera::obs_installed() {
-            match super::obs_camera::ObsCamera::open() {
-                Ok(c) => return Ok(Box::new(c)),
-                Err(e) => {
-                    lanes_core::logging::warn(format!("camera: {e:#}; trying NDI"));
-                    obs_error = Some(e);
-                }
+        let obs_error = match super::obs_camera::ObsCamera::open() {
+            Ok(c) => return Ok(Box::new(c)),
+            Err(e) => {
+                lanes_core::logging::warn(format!("camera: {e:#}; trying NDI"));
+                e
             }
+        };
+        match super::camera::NdiCamera::open(from) {
+            Ok(mut c) => {
+                c.note = Some(format!("OBS Virtual Camera: {obs_error:#}"));
+                Ok(Box::new(c))
+            }
+            Err(e) => Err(anyhow::anyhow!("OBS Virtual Camera: {obs_error:#}; NDI: {e:#}")),
         }
-        super::camera::NdiCamera::open(from).map(|c| Box::new(c) as Box<dyn lanes_engine::media::VideoSink>).map_err(
-            |e| match obs_error {
-                Some(o) => anyhow::anyhow!("{o:#}; NDI: {e:#}"),
-                None => e,
-            },
-        )
     }
 
     /// VideoToolbox (the Mac's media engine) unless software is asked for; if it can't do the
@@ -116,6 +141,37 @@ impl HostPlatform for MacPlatform {
                 software()
             }
         }
+    }
+}
+
+/// Lane 1's screen and the virtual screens placed next to it this session.
+static ANCHOR: std::sync::Mutex<Option<(CGDirectDisplayID, Vec<CGRect>)>> = std::sync::Mutex::new(None);
+
+/// Lane 1 (`place` 0,0) is the anchor; a virtual screen of another lane goes next to it.
+fn arrange(id: CGDirectDisplayID, place: (i32, i32)) {
+    let mut anchor = ANCHOR.lock().expect("lock");
+    if place == (0, 0) {
+        *anchor = Some((id, Vec::new()));
+        return;
+    }
+    let Some((anchor_id, taken)) = anchor.as_mut() else { return };
+    if *anchor_id == id || !super::screens::ids().contains(&id) {
+        return; // only virtual screens are moved
+    }
+    let anchor_rect = CGDisplayBounds(*anchor_id);
+    match super::screens::arrange(id, anchor_rect, place, taken) {
+        Ok(_) => taken.push(CGDisplayBounds(id)),
+        Err(e) => lanes_core::logging::warn(format!("{e:#}")),
+    }
+}
+
+/// Where a lane's source display is in `displays()` (virtual screen numbers included).
+pub fn display_index(source: u32) -> usize {
+    match source.checked_sub(lanes_engine::VIRTUAL_SCREEN) {
+        Some(slot) => super::screens::id(slot as usize)
+            .and_then(|id| displays().iter().position(|(d, _)| *d == id))
+            .unwrap_or(usize::MAX),
+        None => source as usize,
     }
 }
 

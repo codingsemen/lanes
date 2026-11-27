@@ -3,7 +3,10 @@
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u16 = 6;
+pub const PROTOCOL_VERSION: u16 = 7;
+/// `DesktopRequest::source_display` from here on: the host's virtual screen number
+/// (`VIRTUAL_SCREEN` = the first), made if needed, never one of its own screens.
+pub const VIRTUAL_SCREEN: u32 = 1000;
 /// Upper bound for one control message; protects against garbage lengths.
 pub const MAX_MESSAGE: usize = 64 * 1024;
 
@@ -57,6 +60,11 @@ pub struct DesktopRequest {
     /// If the host has no display `source_display`, make a virtual screen of this size (pixels),
     /// where it can.
     pub virtual_size: Option<(u32, u32)>,
+    /// Where this lane's monitor is, relative to lane 1's (top-left corners, viewer's pixels):
+    /// the host arranges its virtual screens the same way, so the pointer crosses where expected.
+    pub place: Option<(i32, i32)>,
+    /// Lane 1 is a virtual screen and the host's own screens mirror it (they hold no windows).
+    pub mirror_own: bool,
 }
 
 /// Video codec of a desktop's stream (Annex B in either case).
@@ -241,6 +249,8 @@ mod tests {
                 codec: Codec::Hevc,
                 encoder: EncoderChoice::Software,
                 virtual_size: Some((2560, 1440)),
+                place: Some((-1920, 0)),
+                mirror_own: true,
             }],
             stream_tag: 7,
             audio: true,

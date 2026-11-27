@@ -30,6 +30,8 @@ pub fn virtual_input() -> Option<PathBuf> {
 
 pub struct NdiCamera {
     sender: ndi::Sender,
+    /// Why the camera isn't in OBS Virtual Camera instead (told to the viewer).
+    pub note: Option<String>,
     from: String,
     frames: u32,
     since: Instant,
@@ -40,13 +42,20 @@ impl NdiCamera {
         let sender = ndi::Sender::new(SOURCE).map_err(|e| {
             anyhow!("{e:#}. On the Mac: Lanes → Settings → Camera from your PC (needs NDI Tools, {})", ndi::TOOLS_URL)
         })?;
-        Ok(Self { sender, from: from.to_string(), frames: 0, since: Instant::now() })
+        Ok(Self { sender, note: None, from: from.to_string(), frames: 0, since: Instant::now() })
     }
 }
 
 impl VideoSink for NdiCamera {
     fn name(&self) -> String {
-        format!("the NDI source \"{SOURCE}\" (pick it in NDI Virtual Input, then \"NDI Video\" in your apps)")
+        let mut s = format!(
+            "the NDI source \"{SOURCE}\" (NDI Virtual Input: allow its camera extension once, pick the source in its \
+             menu bar icon, then \"NDI Video\" in your apps)"
+        );
+        if let Some(n) = &self.note {
+            s += &format!(". {n}");
+        }
+        s
     }
 
     fn show(&mut self, frame: &BgraFrame) {

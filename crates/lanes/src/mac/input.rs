@@ -22,8 +22,10 @@ const DOUBLE_CLICK_DISTANCE: f64 = 4.0;
 
 pub struct MacInjector {
     source: Option<CFRetained<CGEventSource>>,
-    /// Display bounds in points, numbered like the capturer's displays.
+    /// Display bounds in points, numbered like the capturer's displays; read again every so
+    /// often (a screen's resolution or arrangement may change during a session).
     displays: Vec<CGRect>,
+    displays_read: Instant,
     pos: CGPoint,
     buttons: BTreeSet<u8>,
     keys: BTreeSet<(u16, bool)>,
@@ -48,6 +50,7 @@ impl MacInjector {
         Self {
             source: CGEventSource::new(CGEventSourceStateID::HIDSystemState),
             displays,
+            displays_read: Instant::now(),
             pos,
             buttons: BTreeSet::new(),
             keys: BTreeSet::new(),
@@ -164,7 +167,12 @@ impl InputInjector for MacInjector {
     fn inject(&mut self, event: &InputEvent, display: Option<u32>) {
         match *event {
             InputEvent::MouseMove { x, y, .. } => {
-                let Some(r) = display.and_then(|d| self.displays.get(d as usize)) else { return };
+                if self.displays_read.elapsed() > Duration::from_millis(500) {
+                    self.displays = super::capture::displays().into_iter().map(|(_, r)| r).collect();
+                    self.displays_read = Instant::now();
+                }
+                let index = display.map(super::capture::display_index);
+                let Some(r) = index.and_then(|d| self.displays.get(d)) else { return };
                 let p = CGPoint {
                     x: r.origin.x + x as f64 / 65535.0 * (r.size.width - 1.0).max(0.0),
                     y: r.origin.y + y as f64 / 65535.0 * (r.size.height - 1.0).max(0.0),

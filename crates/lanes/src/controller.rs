@@ -296,6 +296,8 @@ struct Updates {
     last_check: Option<Instant>,
     /// Installed: the app restarts into it.
     restart: bool,
+    /// When the paired PCs' logs were fetched last.
+    logs_at: Option<Instant>,
 }
 
 const UPDATE_CHECK_EVERY: Duration = Duration::from_secs(15);
@@ -307,6 +309,10 @@ struct LocalUpdates;
 
 impl lanes_engine::update::UpdateFiles for LocalUpdates {
     fn offer(&self, os: &str) -> Option<(String, PathBuf)> {
+        if os == lanes_engine::update::LOG {
+            let log = lanes_core::store::data_dir().join("logs").join("lanes.log");
+            return log.is_file().then(|| (crate::cli::VERSION.to_string(), log));
+        }
         if !cfg!(windows) {
             return None;
         }
@@ -745,6 +751,7 @@ impl Controller {
 
         self.pump_client();
         self.check_updates();
+        self.fetch_peer_logs();
         self.toasts.retain(|t| t.at.elapsed() < TOAST_TTL);
     }
 
@@ -810,6 +817,30 @@ impl Controller {
             *slot.lock().expect("lock") = Some(result.map_err(|e| format!("{e:#}")));
             wake();
         });
+    }
+
+    /// Every 30 s, the end of each paired PC's log (over a connection the two have) into
+    /// `logs/<its name>.log` here: what went wrong over there can be read on this PC.
+    fn fetch_peer_logs(&mut self) {
+        if self.updates.logs_at.is_some_and(|t| t.elapsed() < Duration::from_secs(30)) {
+            return;
+        }
+        self.updates.logs_at = Some(Instant::now());
+        let dir = lanes_core::store::data_dir().join("logs");
+        let trust = self.trust.lock().expect("lock");
+        for p in discovery::snapshot(&self.peers) {
+            if !(trust.is_client_trusted(&p.id) || trust.host(&p.id).is_some()) {
+                continue;
+            }
+            let conn = host::standby_connection(&self.standby_out, &p.id)
+                .or_else(|| host::standby_connection(&self.standby, &p.id));
+            let Some(conn) = conn else { continue };
+            let safe: String = p.name.chars().map(|c| if c.is_alphanumeric() || c == '-' { c } else { '_' }).collect();
+            let file = dir.join(format!("peer-{safe}.log"));
+            self.rt.spawn(async move {
+                let _ = lanes_engine::update::fetch(&conn, lanes_engine::update::LOG, &file).await;
+            });
+        }
     }
 
     /// An update was installed: the app should start the new copy and quit.
@@ -1018,13 +1049,18 @@ fn direct_addresses(settings: &Settings) -> Vec<SocketAddr> {
 pub fn desktop_requests(settings: &Settings, host: Option<&str>) -> Vec<DesktopRequest> {
     let prefs = host.map(|h| settings.host_prefs(h)).unwrap_or_default();
     let monitors = local_monitors();
+    let first_monitor = settings.desktops.first().and_then(|d| d.monitor);
     settings
         .desktops_for(host)
         .iter()
         .enumerate()
         .map(|(i, d)| DesktopRequest {
             desktop: i as u8 + 1,
-            source_display: d.source_display_for(i),
+            source_display: if prefs.virtual_only {
+                lanes_engine::VIRTUAL_SCREEN + i as u32
+            } else {
+                d.source_display_for(i)
+            },
             fps: prefs.fps.unwrap_or(d.fps),
             bitrate_kbps: d.bitrate_kbps,
             max_height: prefs.max_height,
@@ -1039,20 +1075,28 @@ pub fn desktop_requests(settings: &Settings, host: Option<&str>) -> Vec<DesktopR
                 EncoderPref::Software => EncoderChoice::Software,
             },
             virtual_size: match prefs.virtual_screens {
-                VirtualScreens::Off => None,
+                VirtualScreens::Off if !prefs.virtual_only => None,
                 VirtualScreens::Size(w, h) => Some((w, h)),
-                VirtualScreens::MatchMonitor => Some(
+                _ => Some(
                     geometry::target_monitor(&monitors, i, d.monitor)
                         .map(|m| (m.rect.width().max(640) as u32, m.rect.height().max(480) as u32))
                         .unwrap_or((1920, 1080)),
                 ),
             },
+            place: match (
+                geometry::target_monitor(&monitors, 0, first_monitor),
+                geometry::target_monitor(&monitors, i, d.monitor),
+            ) {
+                (Some(a), Some(b)) => Some((b.rect.left - a.rect.left, b.rect.top - a.rect.top)),
+                _ => None,
+            },
+            mirror_own: prefs.virtual_only && i == 0,
         })
         .collect()
 }
 
 /// This PC's monitors, left to right (none where the viewer isn't built).
-fn local_monitors() -> Vec<geometry::Monitor> {
+pub fn local_monitors() -> Vec<geometry::Monitor> {
     #[cfg(windows)]
     {
         let mut m = crate::win::monitors();

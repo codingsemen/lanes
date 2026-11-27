@@ -193,7 +193,7 @@ fn device_uid(device: u32) -> Option<String> {
 /// OBS is in /Applications (its camera extension comes with it; checked without touching the
 /// camera system, which would ask for the camera permission).
 pub fn obs_installed() -> bool {
-    std::path::Path::new("/Applications/OBS.app").exists()
+    ["/Applications/OBS.app", "/Applications/OBS Studio.app"].iter().any(|p| std::path::Path::new(p).exists())
 }
 
 /// OBS's camera and its sink stream (the second stream, as OBS uses it), if installed.
@@ -204,6 +204,8 @@ pub fn find() -> Option<(u32, u32)> {
     let streams = property::<u32>(device, DEVICE_STREAMS);
     streams.get(1).map(|&s| (device, s))
 }
+
+unsafe extern "C" fn queue_altered(_stream: u32, _token: *mut c_void, _refcon: *mut c_void) {}
 
 pub struct ObsCamera {
     device: u32,
@@ -219,14 +221,21 @@ unsafe impl Send for ObsCamera {}
 
 impl ObsCamera {
     pub fn open() -> Result<Self> {
-        let (device, stream) =
-            find().ok_or_else(|| anyhow!("OBS Virtual Camera isn't installed (start OBS's virtual camera once)"))?;
+        let (device, stream) = find().ok_or_else(|| {
+            anyhow!(
+                "not found{} (start OBS's virtual camera once so macOS installs it; Lanes needs the camera \
+                 permission to see it)",
+                if obs_installed() { "" } else { ", OBS isn't in Applications" }
+            )
+        })?;
         // SAFETY: CoreMediaIO/CoreMedia/CoreVideo calls with valid arguments; every object
         // created here is released in Drop (or right here on failure).
         unsafe {
             let mut queue: Ref = std::ptr::null_mut();
-            if CMIOStreamCopyBufferQueue(stream, None, std::ptr::null_mut(), &mut queue) != 0 || queue.is_null() {
-                bail!("OBS Virtual Camera doesn't take pictures");
+            // A callback is passed as OBS does (an empty one: nothing to do when the queue changes).
+            let err = CMIOStreamCopyBufferQueue(stream, Some(queue_altered), std::ptr::null_mut(), &mut queue);
+            if err != 0 || queue.is_null() {
+                bail!("doesn't take pictures ({err})");
             }
             let mut format: Ref = std::ptr::null_mut();
             CMVideoFormatDescriptionCreate(
@@ -240,11 +249,11 @@ impl ObsCamera {
             let pool = pixel_buffer_pool();
             let camera = Self { device, stream, queue, format, pool };
             if format.is_null() || pool.is_null() {
-                bail!("can't make pictures for OBS Virtual Camera");
+                bail!("can't make pictures for it");
             }
             let err = CMIODeviceStartStream(device, stream);
             if err != 0 {
-                bail!("OBS Virtual Camera didn't start ({err})");
+                bail!("didn't start ({err})");
             }
             lanes_core::logging::info("camera: feeding OBS Virtual Camera");
             Ok(camera)

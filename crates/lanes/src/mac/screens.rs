@@ -29,13 +29,138 @@ struct Screen {
 struct Screens {
     slots: Vec<Option<Screen>>,
     queue: Option<DispatchRetained<DispatchQueue>>,
+    /// The Mac's own screens mirror this virtual screen (they hold no windows then).
+    mirrored_onto: Option<CGDirectDisplayID>,
 }
 
 // SAFETY: the display objects are only touched while holding the lock; CGVirtualDisplay talks
 // to the window server and isn't tied to a thread.
 unsafe impl Send for Screens {}
 
-static SCREENS: Mutex<Screens> = Mutex::new(Screens { slots: Vec::new(), queue: None });
+static SCREENS: Mutex<Screens> = Mutex::new(Screens { slots: Vec::new(), queue: None, mirrored_onto: None });
+
+#[repr(C)]
+struct ConfigRef(*mut std::ffi::c_void);
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGBeginDisplayConfiguration(config: *mut ConfigRef) -> i32;
+    fn CGConfigureDisplayOrigin(config: *mut std::ffi::c_void, display: u32, x: i32, y: i32) -> i32;
+    fn CGConfigureDisplayMirrorOfDisplay(config: *mut std::ffi::c_void, display: u32, master: u32) -> i32;
+    fn CGCompleteDisplayConfiguration(config: *mut std::ffi::c_void, option: u32) -> i32;
+    fn CGCancelDisplayConfiguration(config: *mut std::ffi::c_void) -> i32;
+}
+
+/// Until Lanes quits (or the user logs out); the virtual screens go with Lanes anyway.
+const CONFIGURE_FOR_SESSION: u32 = 1;
+
+/// Applies display changes in one configuration.
+fn configure(change: impl FnOnce(*mut std::ffi::c_void) -> i32) -> Result<()> {
+    let mut config = ConfigRef(std::ptr::null_mut());
+    // SAFETY: CoreGraphics' configuration transaction; cancelled when a change fails.
+    unsafe {
+        let err = CGBeginDisplayConfiguration(&mut config);
+        if err != 0 {
+            bail!("can't change the screen arrangement ({err})");
+        }
+        let err = change(config.0);
+        if err != 0 {
+            CGCancelDisplayConfiguration(config.0);
+            bail!("macOS refused the screen arrangement ({err})");
+        }
+        let err = CGCompleteDisplayConfiguration(config.0, CONFIGURE_FOR_SESSION);
+        if err != 0 {
+            bail!("macOS refused the screen arrangement ({err})");
+        }
+    }
+    Ok(())
+}
+
+/// The display of virtual screen `slot`, if it exists.
+pub fn id(slot: usize) -> Option<CGDirectDisplayID> {
+    SCREENS.lock().expect("lock").slots.get(slot)?.as_ref().map(|s| s.id)
+}
+
+/// Makes the Mac's own screens (`own`) mirror `onto`, so lane 1's virtual screen is the main one
+/// and nothing lands on the Mac's own screen. Done once; undone by `unmirror`.
+pub fn mirror_own_onto(onto: CGDirectDisplayID, own: &[CGDirectDisplayID]) -> Result<()> {
+    let mut screens = SCREENS.lock().expect("lock");
+    if screens.mirrored_onto == Some(onto) {
+        return Ok(());
+    }
+    configure(|c| {
+        own.iter()
+            // SAFETY: valid configuration and display ids.
+            .map(|&d| unsafe { CGConfigureDisplayMirrorOfDisplay(c, d, onto) })
+            .find(|&e| e != 0)
+            .unwrap_or(0)
+    })?;
+    screens.mirrored_onto = Some(onto);
+    lanes_core::logging::info(format!("the Mac's own screen mirrors virtual screen {onto}"));
+    Ok(())
+}
+
+/// The Mac's own screens show their own desktops again.
+pub fn unmirror(own: &[CGDirectDisplayID]) {
+    let mut screens = SCREENS.lock().expect("lock");
+    if screens.mirrored_onto.take().is_none() {
+        return;
+    }
+    // SAFETY: valid configuration and display ids; 0 = mirror nothing.
+    let r = configure(|c| {
+        own.iter().map(|&d| unsafe { CGConfigureDisplayMirrorOfDisplay(c, d, 0) }).find(|&e| e != 0).unwrap_or(0)
+    });
+    if let Err(e) = r {
+        lanes_core::logging::warn(format!("{e:#}"));
+    }
+}
+
+/// Puts virtual screen `id` where its lane's monitor is on the viewer, next to `anchor` (lane 1's
+/// screen): left, right, above or below it, after any screen already on that side (`taken`).
+/// Returns where it went.
+pub fn arrange(
+    id: CGDirectDisplayID,
+    anchor: objc2_core_foundation::CGRect,
+    place: (i32, i32),
+    taken: &[objc2_core_foundation::CGRect],
+) -> Result<(i32, i32)> {
+    let me = objc2_core_graphics::CGDisplayBounds(id);
+    let (w, h) = (me.size.width as i32, me.size.height as i32);
+    let (ax, ay, aw, ah) =
+        (anchor.origin.x as i32, anchor.origin.y as i32, anchor.size.width as i32, anchor.size.height as i32);
+    let (dx, dy) = place;
+    let mut at = if dx < 0 {
+        (ax - w, ay)
+    } else if dx > 0 {
+        (ax + aw, ay)
+    } else if dy < 0 {
+        (ax, ay - h)
+    } else {
+        (ax, ay + ah)
+    };
+    // Beyond screens already on that side.
+    for r in taken {
+        let (rx, ry, rw, rh) = (r.origin.x as i32, r.origin.y as i32, r.size.width as i32, r.size.height as i32);
+        let overlaps = at.0 < rx + rw && rx < at.0 + w && at.1 < ry + rh && ry < at.1 + h;
+        if overlaps {
+            at = if dx < 0 {
+                (rx - w, at.1)
+            } else if dx > 0 {
+                (rx + rw, at.1)
+            } else if dy < 0 {
+                (at.0, ry - h)
+            } else {
+                (at.0, ry + rh)
+            };
+        }
+    }
+    if (me.origin.x as i32, me.origin.y as i32) != at {
+        // SAFETY: valid configuration and display id.
+        configure(|c| unsafe { CGConfigureDisplayOrigin(c, id, at.0, at.1) })?;
+        lanes_core::logging::info(format!("virtual screen {id} placed at {},{}", at.0, at.1));
+    }
+    Ok(at)
+}
 
 /// The virtual screens' display ids, in slot order.
 pub fn ids() -> Vec<CGDirectDisplayID> {
@@ -89,6 +214,7 @@ pub fn ensure(slot: usize, size: (u32, u32)) -> Result<CGDirectDisplayID> {
 /// Removes every virtual screen (windows on them move to the remaining screens).
 pub fn remove_all() -> usize {
     let mut screens = SCREENS.lock().expect("lock");
+    screens.mirrored_onto = None; // mirroring ends with the screen
     let n = screens.slots.iter().flatten().count();
     screens.slots.clear();
     if n > 0 {

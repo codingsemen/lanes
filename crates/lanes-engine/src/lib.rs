@@ -19,4 +19,6 @@ pub mod trust;
 pub mod update;
 
 pub use lanes_proto::audio;
-pub use lanes_proto::msg::{Codec, DesktopInfo, DesktopRequest, EncoderChoice, InputEvent, MouseButton, Welcome};
+pub use lanes_proto::msg::{
+    Codec, DesktopInfo, DesktopRequest, EncoderChoice, InputEvent, MouseButton, VIRTUAL_SCREEN, Welcome,
+};

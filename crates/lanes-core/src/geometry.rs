@@ -33,14 +33,60 @@ pub fn sort_left_to_right(monitors: &mut [Monitor]) {
 }
 
 /// Monitor for the desktop at `index` (0-based). An explicit `wanted` index wins if it exists;
-/// otherwise desktop N uses monitor N; with fewer monitors the primary is used.
+/// otherwise lane 1 goes to the main monitor and the next lanes to the others, nearest to the
+/// main one first (left before right); with fewer monitors the main one is used.
 pub fn target_monitor(sorted: &[Monitor], index: usize, wanted: Option<u32>) -> Option<Monitor> {
+    let order = default_order(sorted);
     wanted
         .and_then(|w| sorted.get(w as usize))
-        .or_else(|| sorted.get(index))
+        .or_else(|| order.get(index).map(|&i| &sorted[i]))
         .or_else(|| sorted.iter().find(|m| m.primary))
         .or_else(|| sorted.first())
         .copied()
+}
+
+/// Monitor indexes in the order lanes take them by default: the main monitor, then the others
+/// by distance from it (left before right at the same distance).
+pub fn default_order(sorted: &[Monitor]) -> Vec<usize> {
+    let main = sorted.iter().position(|m| m.primary).unwrap_or(0);
+    let Some(m) = sorted.get(main) else { return Vec::new() };
+    let centre = |r: Rect| ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+    let (mx, my) = centre(m.rect);
+    let mut others: Vec<usize> = (0..sorted.len()).filter(|&i| i != main).collect();
+    others.sort_by_key(|&i| {
+        let (x, y) = centre(sorted[i].rect);
+        ((x - mx).abs() as i64 + (y - my).abs() as i64, x)
+    });
+    std::iter::once(main).chain(others).collect()
+}
+
+/// "Main", "Left", "Right", "Above", "Below" (numbered when two are on the same side), with the
+/// size: how the monitor at `index` is called in Settings.
+pub fn describe(sorted: &[Monitor], index: usize) -> String {
+    let Some(m) = sorted.get(index) else { return format!("Monitor {}", index + 1) };
+    let size = format!("{}×{}", m.rect.width(), m.rect.height());
+    let main = sorted.iter().find(|m| m.primary).copied().unwrap_or(sorted[0]);
+    let side = |r: Rect| {
+        if r == main.rect {
+            "Main"
+        } else if r.right <= main.rect.left {
+            "Left"
+        } else if r.left >= main.rect.right {
+            "Right"
+        } else if r.bottom <= main.rect.top {
+            "Above"
+        } else {
+            "Below"
+        }
+    };
+    let name = side(m.rect);
+    let same: Vec<usize> = (0..sorted.len()).filter(|&i| side(sorted[i].rect) == name).collect();
+    if same.len() > 1 {
+        let n = same.iter().position(|&i| i == index).unwrap_or(0) + 1;
+        format!("{name} {n} · {size}")
+    } else {
+        format!("{name} · {size}")
+    }
 }
 
 /// Largest rect with the source aspect ratio, centered in `dst` (letterbox / pillarbox).
@@ -88,13 +134,27 @@ mod tests {
     }
 
     #[test]
-    fn explicit_then_index_then_primary() {
+    fn explicit_then_main_then_nearest() {
         let m = [mon(0, false), mon(1920, true)];
-        assert_eq!(target_monitor(&m, 0, Some(1)).unwrap().rect.left, 1920);
-        assert_eq!(target_monitor(&m, 0, Some(7)).unwrap().rect.left, 0);
-        assert_eq!(target_monitor(&m, 1, None).unwrap().rect.left, 1920);
+        assert_eq!(target_monitor(&m, 0, Some(0)).unwrap().rect.left, 0);
+        assert_eq!(target_monitor(&m, 0, Some(7)).unwrap().rect.left, 1920, "missing: like Auto");
+        assert_eq!(target_monitor(&m, 0, None).unwrap().rect.left, 1920, "lane 1 on the main monitor");
+        assert_eq!(target_monitor(&m, 1, None).unwrap().rect.left, 0, "lane 2 on the other one");
         assert_eq!(target_monitor(&m, 2, None).unwrap().rect.left, 1920);
         assert!(target_monitor(&[], 0, None).is_none());
+        // Left, main, right: the left one is as near as the right one and comes first.
+        let three = [mon(-1920, false), mon(0, true), mon(1920, false)];
+        assert_eq!(default_order(&three), vec![1, 0, 2]);
+    }
+
+    #[test]
+    fn monitors_are_named_by_where_they_are() {
+        let three = [mon(-1920, false), mon(0, true), mon(1920, false)];
+        assert_eq!(describe(&three, 0), "Left · 1920×1080");
+        assert_eq!(describe(&three, 1), "Main · 1920×1080");
+        assert_eq!(describe(&three, 2), "Right · 1920×1080");
+        let two_left = [mon(-3840, false), mon(-1920, false), mon(0, true)];
+        assert_eq!(describe(&two_left, 1), "Left 2 · 1920×1080");
     }
 
     #[test]

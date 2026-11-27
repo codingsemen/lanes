@@ -50,6 +50,13 @@ unsafe extern "C" {
         size: *mut u32,
         data: *mut c_void,
     ) -> i32;
+    fn AudioObjectGetPropertyDataSize(
+        object: u32,
+        address: *const Address,
+        qualifier_size: u32,
+        qualifier: *const c_void,
+        size: *mut u32,
+    ) -> i32;
     fn AudioHardwareCreateProcessTap(description: *const AnyObject, tap: *mut u32) -> i32;
     fn AudioHardwareDestroyProcessTap(tap: u32) -> i32;
     fn AudioHardwareCreateAggregateDevice(description: *const AnyObject, device: *mut u32) -> i32;
@@ -221,6 +228,17 @@ fn ensure_device() -> Result<()> {
     Ok(())
 }
 
+/// How many input streams "Lanes Microphone" has (for diagnosing).
+#[cfg_attr(not(test), allow(dead_code))]
+fn input_streams() -> Option<u32> {
+    let device = DEVICE.lock().expect("lock").as_ref()?.device;
+    let address = Address { selector: fourcc(b"stm#"), scope: fourcc(b"inpt"), element: 0 };
+    let mut size = 0u32;
+    // SAFETY: a size query for the device's input stream list.
+    let err = unsafe { AudioObjectGetPropertyDataSize(device, &address, 0, std::ptr::null(), &mut size) };
+    (err == 0).then_some(size / 4)
+}
+
 /// Removes the device and the tap (when Lanes quits; apps then lose the microphone).
 pub fn remove() {
     if let Some(d) = DEVICE.lock().expect("lock").take() {
@@ -281,38 +299,86 @@ pub fn test_tone(via_tap: bool) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[repr(C)]
+    struct AudioBuffer {
+        channels: u32,
+        size: u32,
+        data: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct AudioBufferList {
+        count: u32,
+        buffers: [AudioBuffer; 4],
+    }
+
+    type IoProc = unsafe extern "C" fn(
+        u32,
+        *const c_void,
+        *const AudioBufferList,
+        *const c_void,
+        *mut c_void,
+        *const c_void,
+        *mut c_void,
+    ) -> i32;
+
+    #[link(name = "CoreAudio", kind = "framework")]
+    unsafe extern "C" {
+        fn AudioDeviceCreateIOProcID(device: u32, proc_: IoProc, client: *mut c_void, id: *mut *mut c_void) -> i32;
+        fn AudioDeviceStart(device: u32, id: *mut c_void) -> i32;
+        fn AudioDeviceStop(device: u32, id: *mut c_void) -> i32;
+        fn AudioDeviceDestroyIOProcID(device: u32, id: *mut c_void) -> i32;
+    }
+
+    /// Peak of what the device delivers (f32 samples), in thousandths.
+    static PEAK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    unsafe extern "C" fn record(
+        _device: u32,
+        _now: *const c_void,
+        input: *const AudioBufferList,
+        _input_time: *const c_void,
+        _output: *mut c_void,
+        _output_time: *const c_void,
+        _client: *mut c_void,
+    ) -> i32 {
+        use std::sync::atomic::Ordering;
+        CALLS.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: Core Audio's buffer list for this call (at most 4 buffers read).
+        unsafe {
+            let Some(list) = input.as_ref() else { return 0 };
+            for b in &list.buffers[..(list.count as usize).min(4)] {
+                if b.data.is_null() {
+                    continue;
+                }
+                let samples = std::slice::from_raw_parts(b.data as *const f32, b.size as usize / 4);
+                let peak = samples.iter().fold(0f32, |m, v| m.max(v.abs()));
+                PEAK.fetch_max((peak * 1000.0) as u32, Ordering::Relaxed);
+            }
+        }
+        0
+    }
+
     /// On a Mac that allows Lanes "System Audio Recording": a tone played into the tap comes
-    /// out of "Lanes Microphone" when recorded (here by this process). Informational on CI.
+    /// out of "Lanes Microphone" when its input is read (here by this process, with an IOProc as
+    /// in Apple's tap sample). Informational on CI.
     #[test]
     #[ignore]
     fn lanes_microphone_carries_a_tone() {
-        use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+        use std::sync::atomic::Ordering;
         let mut mic = match TapMic::open() {
             Ok(m) => m,
             Err(e) => return eprintln!("Lanes Microphone not made: {e:#}"),
         };
-        let device = cpal::default_host()
-            .input_devices()
-            .expect("devices")
-            .find(|d| d.to_string() == NAME)
-            .expect("Lanes Microphone is listed");
-        let config = device.default_input_config().expect("config");
-        eprintln!("recording from {NAME}: {config:?}");
-        let peak = std::sync::Arc::new(std::sync::Mutex::new(0f32));
-        let p = peak.clone();
-        let stream = device
-            .build_input_stream(
-                config.into(),
-                move |data: &[f32], _| {
-                    let m = data.iter().fold(0f32, |m, v| m.max(v.abs()));
-                    let mut p = p.lock().unwrap();
-                    *p = p.max(m);
-                },
-                |e| eprintln!("input: {e}"),
-                None,
-            )
-            .expect("input stream");
-        stream.play().expect("play");
+        let device = DEVICE.lock().unwrap().as_ref().expect("made").device;
+        eprintln!("input streams: {:?}", input_streams());
+        let mut id: *mut c_void = std::ptr::null_mut();
+        // SAFETY: our device; the IOProc only reads the buffers it's given.
+        unsafe {
+            assert_eq!(AudioDeviceCreateIOProcID(device, record, std::ptr::null_mut(), &mut id), 0, "IOProc");
+            assert_eq!(AudioDeviceStart(device, id), 0, "start");
+        }
         let mut phase = 0u32;
         for _ in 0..200 {
             let piece: Vec<i16> = (0..480)
@@ -325,8 +391,14 @@ mod tests {
             mic.play(&piece);
             std::thread::sleep(Duration::from_millis(10));
         }
-        let peak = *peak.lock().unwrap();
-        eprintln!("peak recorded from {NAME}: {peak}");
-        assert!(peak > 0.05, "silence from {NAME}");
+        // SAFETY: stops and removes the IOProc made above.
+        unsafe {
+            AudioDeviceStop(device, id);
+            AudioDeviceDestroyIOProcID(device, id);
+        }
+        let (peak, calls) = (PEAK.load(Ordering::Relaxed), CALLS.load(Ordering::Relaxed));
+        eprintln!("Lanes Microphone: {calls} input callbacks, peak {:.3}", peak as f32 / 1000.0);
+        assert!(calls > 0, "the device delivered nothing");
+        assert!(peak > 50, "silence from {NAME}");
     }
 }

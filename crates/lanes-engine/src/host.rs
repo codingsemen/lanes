@@ -332,6 +332,8 @@ async fn session_on(
                 fps: req.fps.clamp(1, 240),
                 show_cursor: req.show_cursor,
                 virtual_size: req.virtual_size,
+                place: req.place,
+                mirror_own: req.mirror_own,
             },
         );
         let r = req.clone();

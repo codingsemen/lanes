@@ -1,6 +1,8 @@
 //! The Lanes window.
 
 mod app;
+#[cfg(windows)]
+mod preview;
 pub mod theme;
 pub mod widgets;
 

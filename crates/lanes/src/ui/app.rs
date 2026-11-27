@@ -43,6 +43,10 @@ pub struct LanesApp {
     /// This PC's microphones and cameras, listed in the background (for the Settings choices).
     #[cfg(windows)]
     devices: DeviceLists,
+    #[cfg(windows)]
+    mic_test: super::preview::MicTest,
+    #[cfg(windows)]
+    camera_test: super::preview::CameraTest,
     /// Installing BlackHole: None while running, then the outcome.
     #[cfg(target_os = "macos")]
     blackhole: Option<InstallState>,
@@ -119,6 +123,10 @@ impl LanesApp {
             blackhole: None,
             #[cfg(windows)]
             devices: DeviceLists::default(),
+            #[cfg(windows)]
+            mic_test: Default::default(),
+            #[cfg(windows)]
+            camera_test: Default::default(),
         }
     }
 
@@ -369,6 +377,17 @@ impl LanesApp {
                     if let Some(i) = pills(ui, &["1", "2", "3"], lanes.saturating_sub(1) as usize) {
                         change = Some(HostPrefs { lanes: Some(i as u8 + 1), ..prefs.clone() });
                     }
+                });
+                ui.add_space(4.0);
+                row(ui, "Its own screen", &mut |ui| {
+                    let label = |v: bool| if v { "Mirrors lane 1 (all virtual)" } else { "Used as a lane" };
+                    combo(ui, ("own", p.id), 164.0, label(prefs.virtual_only), |ui| {
+                        for v in [false, true] {
+                            if ui.selectable_label(prefs.virtual_only == v, label(v)).clicked() {
+                                change = Some(HostPrefs { virtual_only: v, ..prefs.clone() });
+                            }
+                        }
+                    });
                 });
                 ui.add_space(4.0);
                 row(ui, "Missing screens", &mut |ui| {
@@ -982,10 +1001,27 @@ impl LanesApp {
                             }
                         }
                     });
-                    let mon = d.monitor.unwrap_or(i as u32);
-                    combo(ui, ("mon", i), w, &format!("Monitor {}", mon + 1), |ui| {
-                        for k in 0..3u32 {
-                            if ui.selectable_label(mon == k, format!("Monitor {}", k + 1)).clicked() {
+                    // Auto: lane 1 on the main monitor, the next ones on the nearest (left first).
+                    let monitors = crate::controller::local_monitors();
+                    let name = |k: u32| {
+                        if monitors.is_empty() {
+                            format!("Monitor {}", k + 1)
+                        } else {
+                            lanes_core::geometry::describe(&monitors, k as usize)
+                        }
+                    };
+                    let auto = lanes_core::geometry::default_order(&monitors)
+                        .get(i)
+                        .map(|&k| format!("Auto ({})", name(k as u32)))
+                        .unwrap_or_else(|| "Auto".into());
+                    let shown = d.monitor.map_or(auto.clone(), name);
+                    combo(ui, ("mon", i), w, &shown, |ui| {
+                        if ui.selectable_label(d.monitor.is_none(), &auto).clicked() {
+                            d.monitor = None;
+                        }
+                        let count = if monitors.is_empty() { 3 } else { monitors.len() as u32 };
+                        for k in 0..count {
+                            if ui.selectable_label(d.monitor == Some(k), name(k)).clicked() {
                                 d.monitor = Some(k);
                             }
                         }
@@ -1086,10 +1122,28 @@ impl LanesApp {
             setting_row(ui, "Microphone", "The one that's sent (the Mac shows whether it hears you)", |ui| {
                 let current = self.ctl.settings().client.mic_device.clone();
                 let default = mics.first().cloned().unwrap_or_else(|| "none found".into());
+                let label = if self.mic_test.running() { "Stop" } else { "Test" };
+                if secondary_button(ui, label).on_hover_text("Shows how loud it hears you").clicked() {
+                    self.mic_test.toggle(current.clone(), ui.ctx());
+                }
                 if let Some(n) = device_combo(ui, "mic-device", &current, &default, &mics) {
                     self.ctl.update_settings(|s| s.client.mic_device = n);
                 }
             });
+            #[cfg(windows)]
+            if self.mic_test.running() {
+                let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 10.0), egui::Sense::hover());
+                ui.painter().rect_filled(rect, CornerRadius::same(5), SURFACE_2);
+                let level = self.mic_test.level().sqrt(); // closer to how loud it sounds
+                let mut bar = rect;
+                bar.set_width(rect.width() * level);
+                ui.painter().rect_filled(bar, CornerRadius::same(5), if level > 0.9 { WARNING } else { SUCCESS });
+                ui.add_space(6.0);
+            }
+            #[cfg(windows)]
+            if let Some(e) = self.mic_test.error() {
+                ui.label(RichText::new(e).size(12.5).color(DANGER));
+            }
             if cfg!(windows) {
                 setting_row(
                     ui,
@@ -1109,10 +1163,25 @@ impl LanesApp {
             setting_row(ui, "Camera", "The one that's sent (up to 1280×720)", |ui| {
                 let current = self.ctl.settings().client.camera_device.clone();
                 let default = cameras.first().cloned().unwrap_or_else(|| "none found".into());
+                let label = if self.camera_test.running() { "Stop" } else { "Preview" };
+                if secondary_button(ui, label).on_hover_text("A live picture for 20 seconds").clicked() {
+                    self.camera_test.toggle(current.clone(), ui.ctx());
+                }
                 if let Some(n) = device_combo(ui, "camera-device", &current, &default, &cameras) {
                     self.ctl.update_settings(|s| s.client.camera_device = n);
                 }
             });
+            #[cfg(windows)]
+            if let Some(t) = self.camera_test.texture(ui.ctx()) {
+                let size = t.size_vec2();
+                let w = ui.available_width().min(320.0);
+                ui.add(egui::Image::new(t).fit_to_exact_size(vec2(w, w * size.y / size.x.max(1.0))).corner_radius(8));
+                ui.add_space(6.0);
+            }
+            #[cfg(windows)]
+            if let Some(e) = self.camera_test.error() {
+                ui.label(RichText::new(e).size(12.5).color(DANGER));
+            }
             setting_row(
                 ui,
                 "Show the other PC's pointer",
