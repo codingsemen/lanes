@@ -10,6 +10,16 @@ use openh264::encoder::{
 };
 use openh264::formats::{BgraSliceU8, YUVBuffer, YUVSource};
 
+/// Turns frames into H.264 (Annex B, constrained baseline so every decoder here can read it).
+pub trait VideoEncoder: Send {
+    /// The encoded size (frames may be larger; they are cropped).
+    fn size(&self) -> (u32, u32);
+    /// Encodes one frame; `None` if the encoder produced no output (e.g. it skipped the frame).
+    fn encode(&mut self, frame: &BgraFrame, force_keyframe: bool) -> Result<Option<EncodedUnit>>;
+    /// Shown in the log ("openh264", "VideoToolbox").
+    fn name(&self) -> &'static str;
+}
+
 pub struct H264Encoder {
     encoder: Encoder,
     yuv: YUVBuffer,
@@ -44,13 +54,18 @@ impl H264Encoder {
         let encoder = Encoder::with_api_config(OpenH264API::from_source(), config).context("openh264 encoder")?;
         Ok(Self { encoder, yuv: YUVBuffer::new(width as usize, height as usize), width, height, scratch: Vec::new() })
     }
+}
 
-    pub fn size(&self) -> (u32, u32) {
+impl VideoEncoder for H264Encoder {
+    fn size(&self) -> (u32, u32) {
         (self.width, self.height)
     }
 
-    /// Encodes one frame; `None` if the encoder produced no output.
-    pub fn encode(&mut self, frame: &BgraFrame, force_keyframe: bool) -> Result<Option<EncodedUnit>> {
+    fn name(&self) -> &'static str {
+        "openh264"
+    }
+
+    fn encode(&mut self, frame: &BgraFrame, force_keyframe: bool) -> Result<Option<EncodedUnit>> {
         anyhow::ensure!(
             frame.width >= self.width && frame.height >= self.height,
             "frame {}x{} smaller than encoder {}x{}",

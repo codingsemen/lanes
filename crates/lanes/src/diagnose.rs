@@ -90,10 +90,16 @@ pub fn report(checks: Checks, out: &mut dyn FnMut(&str)) -> bool {
         };
         let lit =
             frame.data.chunks(4).filter(|p| p[..3].iter().any(|&c| c > 16)).count() * 100 / (frame.data.len() / 4);
+        let mut encoder = match platform.encoder(frame.width, frame.height, 60, 20_000) {
+            Ok(e) => e,
+            Err(e) => {
+                say(format!("display {index}: H.264 encoder failed: {e:#}"));
+                continue;
+            }
+        };
+        let _ = encoder.encode(&frame, true); // the first frame also sets the encoder up
         let t = Instant::now();
-        let unit = match lanes_engine::codec::H264Encoder::new(frame.width, frame.height, 30, 20_000)
-            .and_then(|mut enc| enc.encode(&frame, true))
-        {
+        let unit = match encoder.encode(&frame, true) {
             Ok(u) => u,
             Err(e) => {
                 say(format!("display {index}: H.264 encoder failed: {e:#}"));
@@ -101,9 +107,10 @@ pub fn report(checks: Checks, out: &mut dyn FnMut(&str)) -> bool {
             }
         };
         say(format!(
-            "display {index}: {}x{} captured (opened in {opened:?}, {lit}% non-black), H.264 keyframe {} KB in {:?}",
+            "display {index}: {}x{} captured (opened in {opened:?}, {lit}% non-black), {} keyframe {} KB in {:?}",
             frame.width,
             frame.height,
+            encoder.name(),
             unit.map_or(0, |u| u.data.len() / 1024),
             t.elapsed()
         ));

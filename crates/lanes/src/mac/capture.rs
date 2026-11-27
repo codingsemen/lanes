@@ -9,6 +9,7 @@ use super::permissions;
 use anyhow::{Result, anyhow, bail};
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchRetained};
+use lanes_engine::codec::{H264Encoder, VideoEncoder};
 use lanes_engine::media::{BgraFrame, Capturer, HostPlatform, InputInjector};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -43,6 +44,17 @@ impl HostPlatform for MacPlatform {
 
     fn input(&self) -> Box<dyn InputInjector> {
         Box::new(MacInjector::new(displays().into_iter().map(|(_, r)| r).collect()))
+    }
+
+    /// The Mac's hardware encoder; openh264 if VideoToolbox can't give one.
+    fn encoder(&self, width: u32, height: u32, fps: u32, bitrate_kbps: u32) -> Result<Box<dyn VideoEncoder>> {
+        match super::encode::VtEncoder::new(width, height, fps, bitrate_kbps) {
+            Ok(e) => Ok(Box::new(e)),
+            Err(e) => {
+                lanes_core::logging::warn(format!("hardware encoder unavailable, using openh264: {e:#}"));
+                Ok(Box::new(H264Encoder::new(width, height, fps, bitrate_kbps)?))
+            }
+        }
     }
 }
 

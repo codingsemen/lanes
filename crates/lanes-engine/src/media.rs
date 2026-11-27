@@ -1,6 +1,7 @@
 //! Seams between the engine and the platform (screen capture, input injection, display).
 
 use crate::InputEvent;
+use crate::codec::{H264Encoder, VideoEncoder};
 use anyhow::Result;
 use lanes_proto::msg::Welcome;
 use std::sync::Arc;
@@ -36,6 +37,10 @@ pub trait InputInjector: Send {
 pub trait HostPlatform: Send + Sync + 'static {
     fn open_display(&self, index: u32) -> Result<Box<dyn Capturer>>;
     fn input(&self) -> Box<dyn InputInjector>;
+    /// The video encoder: openh264 (software) unless the platform has a hardware one.
+    fn encoder(&self, width: u32, height: u32, fps: u32, bitrate_kbps: u32) -> Result<Box<dyn VideoEncoder>> {
+        Ok(Box::new(H264Encoder::new(width, height, fps, bitrate_kbps)?))
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]

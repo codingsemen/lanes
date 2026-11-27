@@ -3,7 +3,6 @@
 //! One client session at a time; a new authenticated client replaces the previous one
 //! (you switch from laptop to tablet without disconnecting by hand).
 
-use crate::codec::H264Encoder;
 use crate::media::{Capturer, HostPlatform, InputInjector};
 use crate::net::{self, read_msg, write_msg};
 use crate::trust::{self, Fingerprint, Identity, TrustStore};
@@ -326,11 +325,11 @@ async fn session_on(
         let flag = Arc::new(AtomicBool::new(false));
         key_flags.insert(req.desktop, flag.clone());
         displays.insert(req.desktop, req.source_display);
-        let (conn, stop) = (conn.clone(), stop.clone());
+        let (conn, stop, platform) = (conn.clone(), stop.clone(), platform.clone());
         threads.push(
             std::thread::Builder::new()
                 .name(format!("stream-{}", req.desktop))
-                .spawn(move || stream_desktop(conn, cap, req, flag, stop))?,
+                .spawn(move || stream_desktop(conn, cap, platform, req, flag, stop))?,
         );
     }
 
@@ -415,11 +414,12 @@ async fn pair(
 fn stream_desktop(
     conn: quinn::Connection,
     mut capturer: Box<dyn Capturer>,
+    platform: Arc<dyn HostPlatform>,
     req: DesktopRequest,
     keyframe_wanted: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
 ) {
-    if let Err(e) = stream_loop(&conn, capturer.as_mut(), &req, &keyframe_wanted, &stop) {
+    if let Err(e) = stream_loop(&conn, capturer.as_mut(), platform.as_ref(), &req, &keyframe_wanted, &stop) {
         logging::error(format!("desktop {}: {e:#}", req.desktop));
     }
 }
@@ -427,6 +427,7 @@ fn stream_desktop(
 fn stream_loop(
     conn: &quinn::Connection,
     capturer: &mut dyn Capturer,
+    platform: &dyn HostPlatform,
     req: &DesktopRequest,
     keyframe_wanted: &AtomicBool,
     stop: &AtomicBool,
@@ -434,7 +435,8 @@ fn stream_loop(
     let (w, h) = capturer.size();
     let fps = req.fps.clamp(1, 240);
     let interval = Duration::from_secs_f64(1.0 / fps as f64);
-    let mut encoder = H264Encoder::new(w, h, fps, req.bitrate_kbps)?;
+    let mut encoder = platform.encoder(w, h, fps, req.bitrate_kbps)?;
+    logging::info(format!("desktop {}: {w}x{h} at up to {fps} fps with {}", req.desktop, encoder.name()));
     let mut packetizer = Packetizer::new(req.desktop, DEFAULT_FEC_GROUP);
     let mut last = None;
     let mut next_tick = Instant::now();
