@@ -7,13 +7,14 @@
 use crate::download::{self, PageInfo};
 use anyhow::{Context, Result};
 use lanes_core::logging;
-use lanes_core::settings::{DISCOVERY_PORT, HostPrefs, Settings};
+use lanes_core::settings::{CodecPref, DISCOVERY_PORT, DecoderPref, EncoderPref, HostPrefs, Pacing, Settings};
 use lanes_core::store::{SettingsStore, data_dir, migrate_legacy_data_dir};
 use lanes_engine::client::{self, ClientConfig, Ended};
 use lanes_engine::discovery::{self, Announcement, Discovery, PeerTable, Targets};
 use lanes_engine::host::{self, HostConfig, HostEvent, PairingRequest, StandbyRegistry};
 use lanes_engine::media::{BgraFrame, FrameSink, HostPlatform, SessionStats};
 use lanes_engine::trust::{self, Fingerprint, Identity, TrustStore, TrustedDevice};
+use lanes_engine::{Codec, EncoderChoice};
 use lanes_engine::{DesktopRequest, Welcome};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -52,6 +53,10 @@ pub enum OverlayChoice {
     Fps(Option<u32>),
     ShowHostCursor(bool),
     Sound(bool),
+    Encoder(EncoderPref),
+    Codec(CodecPref),
+    Decoder(DecoderPref),
+    Pacing(Pacing),
 }
 
 pub trait ClientSession {
@@ -69,6 +74,10 @@ pub trait Viewer {
         cfg: ClientConfig,
         wake: Wake,
     ) -> Box<dyn ClientSession>;
+    /// Whether this PC can decode the codec (HEVC needs the system's hardware decoder).
+    fn can_decode(&self, codec: Codec) -> bool {
+        codec == Codec::H264
+    }
 }
 
 pub struct Options {
@@ -519,11 +528,20 @@ impl Controller {
 
     fn connect(&mut self, target: String, expected: Option<Fingerprint>, label: String) {
         self.stop_client();
+        let mut desktops = desktop_requests(&self.settings, expected.map(|fp| trust::hex(&fp)).as_deref());
+        if desktops.iter().any(|d| d.codec != Codec::H264) && !self.opts_viewer.can_decode(Codec::Hevc) {
+            desktops.iter_mut().for_each(|d| d.codec = Codec::H264);
+            self.toast(
+                Level::Info,
+                "This PC can't decode HEVC (Windows needs Microsoft's \"HEVC Video Extensions\"), so H.264 is used",
+            );
+        }
         let cfg = ClientConfig {
             target: target.clone(),
             expected_host: expected,
             client_name: self.name(),
-            desktops: desktop_requests(&self.settings, expected.map(|fp| trust::hex(&fp)).as_deref()),
+            desktops,
+            decoders: None, // the viewer brings its own
             identity: self.identity.clone(),
             trust: self.trust.clone(),
             // A standby connection between the two (that PC may be unreachable otherwise, e.g. behind
@@ -694,6 +712,10 @@ impl Controller {
                     match (choice, self.viewing()) {
                         (OverlayChoice::ShowHostCursor(on), _) => self.set_show_host_cursor(on),
                         (OverlayChoice::Sound(on), _) => self.update_settings(|s| s.client.sound = on),
+                        (OverlayChoice::Decoder(d), _) => self.update_settings(|s| s.client.decoder = d),
+                        (OverlayChoice::Pacing(p), _) => self.update_settings(|s| s.client.pacing = p),
+                        (OverlayChoice::Encoder(e), Some(fp)) => self.set_host_prefs(&fp, |p| p.encoder = e),
+                        (OverlayChoice::Codec(c), Some(fp)) => self.set_host_prefs(&fp, |p| p.codec = c),
                         (OverlayChoice::Lanes(n), Some(fp)) => self.set_host_prefs(&fp, |p| p.lanes = Some(n)),
                         (OverlayChoice::MaxHeight(h), Some(fp)) => self.set_host_prefs(&fp, |p| p.max_height = h),
                         (OverlayChoice::Fps(f), Some(fp)) => self.set_host_prefs(&fp, |p| p.fps = f),
@@ -852,6 +874,15 @@ pub fn desktop_requests(settings: &Settings, host: Option<&str>) -> Vec<DesktopR
             bitrate_kbps: d.bitrate_kbps,
             max_height: prefs.max_height,
             show_cursor: settings.client.show_host_cursor,
+            codec: match prefs.codec {
+                CodecPref::H264 => Codec::H264,
+                CodecPref::Hevc => Codec::Hevc,
+            },
+            encoder: match prefs.encoder {
+                EncoderPref::Auto => EncoderChoice::Auto,
+                EncoderPref::Hardware => EncoderChoice::Hardware,
+                EncoderPref::Software => EncoderChoice::Software,
+            },
         })
         .collect()
 }
@@ -955,7 +986,8 @@ mod tests {
         let mut s = Settings::default();
         s.set_desktop_count(1);
         s.client.show_host_cursor = true;
-        s.hosts.insert("mac".into(), HostPrefs { lanes: Some(2), max_height: 720, fps: Some(30) });
+        s.hosts
+            .insert("mac".into(), HostPrefs { lanes: Some(2), max_height: 720, fps: Some(30), ..Default::default() });
         let mac = desktop_requests(&s, Some("mac"));
         assert_eq!(mac.len(), 2);
         assert!(mac.iter().all(|d| d.max_height == 720 && d.fps == 30 && d.show_cursor));

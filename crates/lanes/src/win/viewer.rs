@@ -17,7 +17,7 @@ use anyhow::Result;
 use lanes_core::brand;
 use lanes_core::geometry::{self, Rect};
 use lanes_core::logging;
-use lanes_core::settings::{FRAME_RATES, RESOLUTIONS, Settings};
+use lanes_core::settings::{CodecPref, DecoderPref, EncoderPref, FRAME_RATES, Pacing, RESOLUTIONS, Settings};
 use lanes_engine::client::{self, ClientConfig, Ended};
 use lanes_engine::media::{BgraFrame, FrameSink, SessionStats};
 use lanes_engine::{InputEvent, MouseButton, Welcome};
@@ -63,6 +63,10 @@ struct MenuState {
     fps: Option<u32>,
     show_cursor: bool,
     sound: bool,
+    encoder: EncoderPref,
+    codec: CodecPref,
+    decoder: DecoderPref,
+    pacing: Pacing,
     /// Viewing a PC from the list (choices are saved for it); `false` for a typed address.
     known_host: bool,
 }
@@ -208,6 +212,10 @@ impl LaneSession {
             fps: prefs.fps,
             show_cursor: settings.client.show_host_cursor,
             sound: settings.client.sound,
+            encoder: prefs.encoder,
+            codec: prefs.codec,
+            decoder: settings.client.decoder,
+            pacing: settings.client.pacing,
             known_host: host.is_some(),
         };
         let shared = Arc::new(Shared {
@@ -843,7 +851,7 @@ impl PanelItem {
     }
 }
 
-const PANEL_W: i32 = 312;
+const PANEL_W: i32 = 344;
 const PAD: i32 = 14;
 const ROW: i32 = 34;
 
@@ -911,7 +919,39 @@ fn panel_layout(shared: &Shared, button: Rect, area: Rect) -> (Rect, Vec<PanelIt
                 })
                 .collect(),
         );
+        pills(
+            &mut y,
+            "Codec",
+            [(CodecPref::H264, "H.264"), (CodecPref::Hevc, "HEVC")]
+                .into_iter()
+                .map(|(c, t)| (t.to_string(), c == m.codec, choice(OverlayChoice::Codec(c))))
+                .collect(),
+        );
+        pills(
+            &mut y,
+            "Encoder",
+            [(EncoderPref::Auto, "Auto"), (EncoderPref::Hardware, "Hardware"), (EncoderPref::Software, "Software")]
+                .into_iter()
+                .map(|(e, t)| (t.to_string(), e == m.encoder, choice(OverlayChoice::Encoder(e))))
+                .collect(),
+        );
     }
+    pills(
+        &mut y,
+        "Decoder",
+        [(DecoderPref::Auto, "Auto"), (DecoderPref::Hardware, "Hardware"), (DecoderPref::Software, "Software")]
+            .into_iter()
+            .map(|(d, t)| (t.to_string(), d == m.decoder, choice(OverlayChoice::Decoder(d))))
+            .collect(),
+    );
+    pills(
+        &mut y,
+        "Pacing",
+        [(Pacing::LowestLatency, "Lowest latency"), (Pacing::Smooth, "Smooth")]
+            .into_iter()
+            .map(|(p, t)| (t.to_string(), p == m.pacing, choice(OverlayChoice::Pacing(p))))
+            .collect(),
+    );
     let showing = shared.show_stats.load(Ordering::Relaxed);
     for (label, on, action) in [
         ("Sound", m.sound, choice(OverlayChoice::Sound(!m.sound))),

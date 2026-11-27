@@ -90,7 +90,15 @@ pub fn report(checks: Checks, out: &mut dyn FnMut(&str)) -> bool {
         };
         let lit =
             frame.data.chunks(4).filter(|p| p[..3].iter().any(|&c| c > 16)).count() * 100 / (frame.data.len() / 4);
-        let mut encoder = match platform.encoder(frame.width, frame.height, 60, 20_000) {
+        let spec = lanes_engine::media::EncoderSpec {
+            width: frame.width,
+            height: frame.height,
+            fps: 60,
+            bitrate_kbps: 20_000,
+            codec: lanes_engine::Codec::H264,
+            choice: lanes_engine::EncoderChoice::Auto,
+        };
+        let mut encoder = match platform.encoder(spec) {
             Ok(e) => e,
             Err(e) => {
                 say(format!("display {index}: H.264 encoder failed: {e:#}"));

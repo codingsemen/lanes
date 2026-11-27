@@ -7,12 +7,14 @@
 
 use super::capture::MacPixelBuffer;
 use anyhow::{Result, anyhow, bail, ensure};
+use lanes_engine::Codec;
 use lanes_engine::codec::{EncodedUnit, VideoEncoder};
 use lanes_engine::media::BgraFrame;
 use objc2_core_foundation::{CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType};
 use objc2_core_media::{
     CMFormatDescription, CMSampleBuffer, CMTime, CMVideoFormatDescriptionGetH264ParameterSetAtIndex,
-    kCMSampleAttachmentKey_NotSync, kCMVideoCodecType_H264,
+    CMVideoFormatDescriptionGetHEVCParameterSetAtIndex, kCMSampleAttachmentKey_NotSync, kCMVideoCodecType_H264,
+    kCMVideoCodecType_HEVC,
 };
 use objc2_core_video::{
     CVPixelBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow, CVPixelBufferLockBaseAddress,
@@ -26,7 +28,7 @@ use objc2_video_toolbox::{
     kVTCompressionPropertyKey_MaxFrameDelayCount, kVTCompressionPropertyKey_MaxKeyFrameInterval,
     kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kVTCompressionPropertyKey_ProfileLevel,
     kVTCompressionPropertyKey_RealTime, kVTEncodeFrameOptionKey_ForceKeyFrame,
-    kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel,
+    kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel, kVTProfileLevel_HEVC_Main_AutoLevel,
     kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder,
     kVTVideoEncoderSpecification_EnableLowLatencyRateControl,
 };
@@ -35,7 +37,11 @@ use std::ptr::{NonNull, null_mut};
 use std::sync::Mutex;
 
 /// What the output callback leaves for `encode`.
-type Slot = Mutex<Option<Result<Option<EncodedUnit>, String>>>;
+#[derive(Default)]
+struct Slot {
+    hevc: bool,
+    result: Mutex<Option<Result<Option<EncodedUnit>, String>>>,
+}
 
 pub struct VtEncoder {
     session: CFRetained<VTCompressionSession>,
@@ -45,6 +51,7 @@ pub struct VtEncoder {
     height: u32,
     fps: i32,
     frame: i64,
+    codec: Codec,
 }
 
 // SAFETY: the session is only used from the thread that owns the encoder; VideoToolbox sessions
@@ -52,13 +59,13 @@ pub struct VtEncoder {
 unsafe impl Send for VtEncoder {}
 
 impl VtEncoder {
-    pub fn new(width: u32, height: u32, fps: u32, bitrate_kbps: u32) -> Result<Self> {
+    pub fn new(width: u32, height: u32, fps: u32, bitrate_kbps: u32, codec: Codec) -> Result<Self> {
         let (width, height) = (width & !1, height & !1);
         ensure!(width >= 16 && height >= 16, "frame too small: {width}x{height}");
-        let slot: Box<Slot> = Box::default();
+        let slot = Box::new(Slot { hevc: codec == Codec::Hevc, ..Default::default() });
         let yes = CFBoolean::new(true);
         // SAFETY: the statics are valid CFStrings for the process' lifetime.
-        let (spec, source) = unsafe {
+        let (low_latency, plain, source) = unsafe {
             (
                 CFDictionary::<CFString, CFType>::from_slices(
                     &[
@@ -66,6 +73,10 @@ impl VtEncoder {
                         kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder,
                     ],
                     &[yes.as_ref(), yes.as_ref()],
+                ),
+                CFDictionary::<CFString, CFType>::from_slices(
+                    &[kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder],
+                    &[yes.as_ref()],
                 ),
                 CFDictionary::<CFString, CFType>::from_slices(
                     &[
@@ -83,24 +94,33 @@ impl VtEncoder {
                 ),
             )
         };
-        let mut raw: *mut VTCompressionSession = null_mut();
-        // SAFETY: valid dictionaries; the callback's refcon (the slot) outlives the session
-        // (invalidated in Drop before the slot is freed).
-        let status = unsafe {
-            VTCompressionSession::create(
-                None,
-                width as i32,
-                height as i32,
-                kCMVideoCodecType_H264,
-                Some(spec.as_opaque()),
-                Some(source.as_opaque()),
-                None,
-                Some(on_output),
-                (&*slot as *const Slot).cast_mut().cast(),
-                NonNull::from(&mut raw),
-            )
+        let codec_type = if codec == Codec::Hevc { kCMVideoCodecType_HEVC } else { kCMVideoCodecType_H264 };
+        let create = |spec: &CFDictionary<CFString, CFType>| {
+            let mut raw: *mut VTCompressionSession = null_mut();
+            // SAFETY: valid dictionaries; the callback's refcon (the slot) outlives the session
+            // (invalidated in Drop before the slot is freed).
+            let status = unsafe {
+                VTCompressionSession::create(
+                    None,
+                    width as i32,
+                    height as i32,
+                    codec_type,
+                    Some(spec.as_opaque()),
+                    Some(source.as_opaque()),
+                    None,
+                    Some(on_output),
+                    (&*slot as *const Slot).cast_mut().cast(),
+                    NonNull::from(&mut raw),
+                )
+            };
+            (status, raw)
         };
-        ensure!(status == 0 && !raw.is_null(), "VideoToolbox can't create an H.264 encoder (error {status})");
+        // Low-latency rate control where the system offers it for this codec.
+        let (mut status, mut raw) = create(&low_latency);
+        if status != 0 || raw.is_null() {
+            (status, raw) = create(&plain);
+        }
+        ensure!(status == 0 && !raw.is_null(), "VideoToolbox can't create a {} encoder (error {status})", codec.name());
         // SAFETY: created with +1 retain count.
         let session = unsafe { CFRetained::from_raw(NonNull::new(raw).expect("checked")) };
 
@@ -114,7 +134,12 @@ impl VtEncoder {
         // SAFETY: the statics are valid CFStrings.
         unsafe {
             set(kVTCompressionPropertyKey_RealTime, yes.as_ref())?;
-            set(kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel.as_ref())?;
+            let profile = if codec == Codec::Hevc {
+                kVTProfileLevel_HEVC_Main_AutoLevel
+            } else {
+                kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel
+            };
+            set(kVTCompressionPropertyKey_ProfileLevel, profile.as_ref())?;
             set(kVTCompressionPropertyKey_AllowFrameReordering, no.as_ref())?;
             set(
                 kVTCompressionPropertyKey_AverageBitRate,
@@ -131,7 +156,7 @@ impl VtEncoder {
             let _ = set(kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, yes.as_ref());
             session.prepare_to_encode_frames();
         }
-        Ok(Self { session, slot, width, height, fps: fps.max(1) as i32, frame: 0 })
+        Ok(Self { session, slot, width, height, fps: fps.max(1) as i32, frame: 0, codec })
     }
 
     /// A pixel buffer from the session's pool with `frame` copied in (cropped to the encoder size).
@@ -176,6 +201,10 @@ impl VideoEncoder for VtEncoder {
         false
     }
 
+    fn codec(&self) -> Codec {
+        self.codec
+    }
+
     fn encode(&mut self, frame: &BgraFrame, force_keyframe: bool) -> Result<Option<EncodedUnit>> {
         // The capture's own GPU buffer when it has the encoder's size (no copies); else a copy.
         let captured = frame
@@ -212,7 +241,7 @@ impl VideoEncoder for VtEncoder {
             let status = self.session.complete_frames(pts);
             ensure!(status == 0, "VideoToolbox complete (error {status})");
         }
-        match self.slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        match self.slot.result.lock().unwrap_or_else(|e| e.into_inner()).take() {
             Some(r) => r.map_err(|e| anyhow!(e)),
             None => Ok(None),
         }
@@ -242,15 +271,16 @@ unsafe extern "C-unwind" fn on_output(
         Ok(None)
     } else {
         // SAFETY: a valid sample buffer for the duration of the callback.
-        unsafe { annex_b(&*sample) }.map(Some)
+        unsafe { annex_b(&*sample, slot.hevc) }.map(Some)
     };
-    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+    *slot.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
 }
 
 const START: [u8; 4] = [0, 0, 0, 1];
 
-/// AVCC (length-prefixed NAL units) → Annex B (start codes), with SPS/PPS in front of keyframes.
-unsafe fn annex_b(sample: &CMSampleBuffer) -> Result<EncodedUnit, String> {
+/// Length-prefixed NAL units → Annex B (start codes), with the parameter sets in front of
+/// keyframes (SPS/PPS for H.264, VPS/SPS/PPS for HEVC).
+unsafe fn annex_b(sample: &CMSampleBuffer, hevc: bool) -> Result<EncodedUnit, String> {
     // SAFETY (whole fn): valid sample buffer; pointers from CoreMedia are read within their sizes.
     unsafe {
         let block = sample.data_buffer().ok_or("no data in the encoded sample")?;
@@ -275,14 +305,12 @@ unsafe fn annex_b(sample: &CMSampleBuffer) -> Result<EncodedUnit, String> {
             let mut i = 0;
             loop {
                 let (mut ptr, mut size) = (std::ptr::null(), 0usize);
-                let s = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
-                    &desc,
-                    i,
-                    &mut ptr,
-                    &mut size,
-                    &mut count,
-                    &mut nal_len,
-                );
+                let get = if hevc {
+                    CMVideoFormatDescriptionGetHEVCParameterSetAtIndex
+                } else {
+                    CMVideoFormatDescriptionGetH264ParameterSetAtIndex
+                };
+                let s = get(&desc, i, &mut ptr, &mut size, &mut count, &mut nal_len);
                 if s != 0 || ptr.is_null() {
                     break;
                 }
@@ -322,7 +350,7 @@ mod tests {
     fn videotoolbox_output_decodes_with_openh264() {
         let (w, h) = (640, 360);
         let mut cap = SyntheticCapturer::new(w, h);
-        let mut enc = VtEncoder::new(w, h, 60, 8000).expect("VideoToolbox encoder");
+        let mut enc = VtEncoder::new(w, h, 60, 8000, Codec::H264).expect("VideoToolbox encoder");
         let mut dec = H264Decoder::new().unwrap();
         let mut decoded = 0;
         for i in 0..10 {
@@ -346,7 +374,7 @@ mod tests {
         use lanes_engine::media::NativeImage;
         let (w, h) = (640, 360);
         let mut cap = SyntheticCapturer::new(w, h);
-        let mut enc = VtEncoder::new(w, h, 60, 8000).expect("VideoToolbox encoder");
+        let mut enc = VtEncoder::new(w, h, 60, 8000, Codec::H264).expect("VideoToolbox encoder");
         let mut dec = H264Decoder::new().unwrap();
         let mut decoded = 0;
         for i in 0..6 {
@@ -364,5 +392,21 @@ mod tests {
             }
         }
         assert!(decoded >= 5, "decoded {decoded} of 6");
+    }
+
+    /// HEVC keyframes start with the VPS, SPS and PPS (what a decoder on the PC needs first).
+    #[test]
+    fn hevc_keyframes_carry_their_parameter_sets() {
+        let (w, h) = (640, 360);
+        let mut cap = SyntheticCapturer::new(w, h);
+        let Ok(mut enc) = VtEncoder::new(w, h, 60, 8000, Codec::Hevc) else {
+            return eprintln!("no HEVC encoder on this Mac");
+        };
+        let f = cap.capture(Duration::ZERO).unwrap().unwrap();
+        let unit = enc.encode(&f, true).unwrap().expect("a keyframe");
+        assert!(unit.keyframe);
+        // NAL unit types after each start code: 32 VPS, 33 SPS, 34 PPS come first.
+        let types: Vec<u8> = unit.data.windows(5).filter(|w| w[..4] == START).map(|w| (w[4] >> 1) & 0x3F).collect();
+        assert_eq!(&types[..3], &[32, 33, 34], "{types:?}");
     }
 }

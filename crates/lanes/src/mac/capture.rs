@@ -10,7 +10,8 @@ use anyhow::{Result, anyhow, bail};
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchRetained};
 use lanes_engine::codec::{H264Encoder, VideoEncoder};
-use lanes_engine::media::{BgraFrame, CaptureOptions, Capturer, HostPlatform, InputInjector, NativeImage};
+use lanes_engine::media::{BgraFrame, CaptureOptions, Capturer, EncoderSpec, HostPlatform, InputInjector, NativeImage};
+use lanes_engine::{Codec, EncoderChoice};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{AllocAnyThread, DefinedClass, define_class, msg_send};
@@ -51,13 +52,31 @@ impl HostPlatform for MacPlatform {
         Ok(Box::new(super::audio::SckAudio::open()?))
     }
 
-    /// The Mac's hardware encoder; openh264 if VideoToolbox can't give one.
-    fn encoder(&self, width: u32, height: u32, fps: u32, bitrate_kbps: u32) -> Result<Box<dyn VideoEncoder>> {
-        match super::encode::VtEncoder::new(width, height, fps, bitrate_kbps) {
+    /// VideoToolbox (the Mac's media engine) unless software is asked for; if it can't do the
+    /// codec, H.264; if it can't start at all, openh264.
+    fn encoder(&self, spec: EncoderSpec) -> Result<Box<dyn VideoEncoder>> {
+        let EncoderSpec { width, height, fps, bitrate_kbps, codec, choice } = spec;
+        let software = || -> Result<Box<dyn VideoEncoder>> {
+            if codec != Codec::H264 {
+                lanes_core::logging::info(format!("{} needs the hardware encoder; using H.264", codec.name()));
+            }
+            Ok(Box::new(H264Encoder::new(width, height, fps, bitrate_kbps)?))
+        };
+        if choice == EncoderChoice::Software {
+            return software();
+        }
+        let hardware = super::encode::VtEncoder::new(width, height, fps, bitrate_kbps, codec).or_else(|e| {
+            if codec == Codec::H264 {
+                return Err(e);
+            }
+            lanes_core::logging::warn(format!("{e:#}; using H.264"));
+            super::encode::VtEncoder::new(width, height, fps, bitrate_kbps, Codec::H264)
+        });
+        match hardware {
             Ok(e) => Ok(Box::new(e)),
             Err(e) => {
                 lanes_core::logging::warn(format!("hardware encoder unavailable, using openh264: {e:#}"));
-                Ok(Box::new(H264Encoder::new(width, height, fps, bitrate_kbps)?))
+                software()
             }
         }
     }

@@ -40,6 +40,49 @@ pub struct HostPrefs {
     pub max_height: u32,
     /// Frames per second (None: each desktop's own setting).
     pub fps: Option<u32>,
+    pub encoder: EncoderPref,
+    pub codec: CodecPref,
+}
+
+/// Which encoder the other PC uses.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EncoderPref {
+    #[default]
+    Auto,
+    Hardware,
+    Software,
+}
+
+/// Video codec asked of the other PC.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodecPref {
+    #[default]
+    H264,
+    Hevc,
+}
+
+/// Which decoder this PC uses for the pictures it receives.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecoderPref {
+    /// The graphics card if it can, else software.
+    #[default]
+    Auto,
+    Hardware,
+    Software,
+}
+
+/// When a decoded frame is shown.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Pacing {
+    /// The moment it's decoded (the screen may tear slightly).
+    #[default]
+    LowestLatency,
+    /// At the screen's next refresh.
+    Smooth,
 }
 
 /// Picture heights offered for `HostPrefs::max_height` (0 = full size).
@@ -122,6 +165,8 @@ pub struct ClientSettings {
     pub show_host_cursor: bool,
     /// Play the other PC's sound.
     pub sound: bool,
+    pub decoder: DecoderPref,
+    pub pacing: Pacing,
 }
 
 impl DesktopProfile {
@@ -154,7 +199,14 @@ impl Default for HostSettings {
 
 impl Default for ClientSettings {
     fn default() -> Self {
-        Self { last_address: String::new(), fullscreen: true, show_host_cursor: false, sound: true }
+        Self {
+            last_address: String::new(),
+            fullscreen: true,
+            show_host_cursor: false,
+            sound: true,
+            decoder: DecoderPref::Auto,
+            pacing: Pacing::LowestLatency,
+        }
     }
 }
 
@@ -379,16 +431,20 @@ mod tests {
     fn each_pc_keeps_its_own_lanes_and_quality() {
         let mut s = Settings::default();
         s.set_desktop_count(2);
-        s.hosts.insert("mac".into(), HostPrefs { lanes: Some(3), max_height: 1080, fps: Some(120) });
+        s.hosts
+            .insert("mac".into(), HostPrefs { lanes: Some(3), max_height: 1080, fps: Some(120), ..Default::default() });
         s.hosts.insert("plain".into(), HostPrefs::default());
-        s.hosts.insert("wild".into(), HostPrefs { lanes: Some(9), max_height: 99_999, fps: Some(1) });
+        s.hosts.insert(
+            "wild".into(),
+            HostPrefs { lanes: Some(9), max_height: 99_999, fps: Some(1), ..Default::default() },
+        );
         s.normalize();
         assert_eq!(s.lanes_for(Some("mac")), 3);
         assert_eq!(s.desktops_for(Some("mac")).len(), 3);
         assert_eq!(s.lanes_for(Some("unknown")), 2, "others use the general count");
         assert_eq!(s.lanes_for(None), 2);
         assert!(!s.hosts.contains_key("plain"), "entries without a choice aren't kept");
-        assert_eq!(s.hosts["wild"], HostPrefs { lanes: Some(3), max_height: 4320, fps: Some(5) });
+        assert_eq!(s.hosts["wild"], HostPrefs { lanes: Some(3), max_height: 4320, fps: Some(5), ..Default::default() });
         assert!(!s.client.show_host_cursor, "the other PC's pointer is hidden by default");
     }
 }

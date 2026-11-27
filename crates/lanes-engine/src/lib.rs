@@ -18,4 +18,4 @@ mod net;
 pub mod trust;
 
 pub use lanes_proto::audio;
-pub use lanes_proto::msg::{DesktopInfo, DesktopRequest, InputEvent, MouseButton, Welcome};
+pub use lanes_proto::msg::{Codec, DesktopInfo, DesktopRequest, EncoderChoice, InputEvent, MouseButton, Welcome};

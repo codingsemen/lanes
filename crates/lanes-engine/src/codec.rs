@@ -3,6 +3,7 @@
 
 use crate::media::BgraFrame;
 use anyhow::{Context, Result};
+use lanes_proto::msg::Codec;
 use openh264::OpenH264API;
 use openh264::decoder::{Decoder, DecoderConfig};
 use openh264::encoder::{
@@ -22,6 +23,27 @@ pub trait VideoEncoder: Send {
     fn needs_cpu_pixels(&self) -> bool {
         true
     }
+    fn codec(&self) -> Codec {
+        Codec::H264
+    }
+}
+
+/// Turns received access units back into pictures.
+pub trait VideoDecoder: Send {
+    /// `None` if the decoder needs more data. The frame may carry only a platform image
+    /// (`BgraFrame::native`, e.g. a GPU texture) when the viewer can show that.
+    fn decode(&mut self, unit: &[u8]) -> Result<Option<BgraFrame>>;
+    /// Shown in the log ("openh264", "Media Foundation (hardware)").
+    fn name(&self) -> String;
+}
+
+/// Makes a decoder for a desktop's stream (the viewer's choice of hardware or software).
+pub type DecoderFactory = std::sync::Arc<dyn Fn(Codec) -> Result<Box<dyn VideoDecoder>> + Send + Sync>;
+
+/// The software decoder: openh264, H.264 only.
+pub fn software_decoder(codec: Codec) -> Result<Box<dyn VideoDecoder>> {
+    anyhow::ensure!(codec == Codec::H264, "{} needs a hardware decoder here", codec.name());
+    Ok(Box::new(H264Decoder::new()?))
 }
 
 pub struct H264Encoder {
@@ -114,6 +136,16 @@ impl H264Decoder {
 
     /// Decodes one access unit into BGRA. `None` if the decoder needs more data.
     pub fn decode(&mut self, unit: &[u8]) -> Result<Option<BgraFrame>> {
+        VideoDecoder::decode(self, unit)
+    }
+}
+
+impl VideoDecoder for H264Decoder {
+    fn name(&self) -> String {
+        "openh264".into()
+    }
+
+    fn decode(&mut self, unit: &[u8]) -> Result<Option<BgraFrame>> {
         let Some(yuv) = self.decoder.decode(unit).context("openh264 decode")? else { return Ok(None) };
         let (w, h) = yuv.dimensions();
         let mut data = vec![0u8; w * h * 4];

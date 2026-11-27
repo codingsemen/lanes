@@ -3,7 +3,7 @@
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u16 = 4;
+pub const PROTOCOL_VERSION: u16 = 5;
 /// Upper bound for one control message; protects against garbage lengths.
 pub const MAX_MESSAGE: usize = 64 * 1024;
 
@@ -45,6 +45,36 @@ pub struct DesktopRequest {
     /// Draw the host's mouse pointer into the picture. Off: the viewer's own pointer is the
     /// only one (it moves instantly; the host's arrives one round trip late).
     pub show_cursor: bool,
+    /// The codec the viewer wants (it can decode it); the host may fall back to H.264.
+    pub codec: Codec,
+    pub encoder: EncoderChoice,
+}
+
+/// Video codec of a desktop's stream (Annex B in either case).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Codec {
+    #[default]
+    H264,
+    Hevc,
+}
+
+impl Codec {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::H264 => "H.264",
+            Self::Hevc => "HEVC",
+        }
+    }
+}
+
+/// Which encoder the host uses.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EncoderChoice {
+    /// The hardware encoder if the host has one, else software.
+    #[default]
+    Auto,
+    Hardware,
+    Software,
 }
 
 /// How a desktop's stream is doing on the host, sent every few seconds.
@@ -96,6 +126,8 @@ pub struct DesktopInfo {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    /// What the host actually sends (it falls back to H.264 if it can't encode the wish).
+    pub codec: Codec,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,6 +225,8 @@ mod tests {
                 bitrate_kbps: 20_000,
                 max_height: 1080,
                 show_cursor: false,
+                codec: Codec::Hevc,
+                encoder: EncoderChoice::Software,
             }],
             stream_tag: 7,
             audio: true,
@@ -201,7 +235,7 @@ mod tests {
         round_trip(ClientMsg::Input(InputEvent::Key { scancode: 0x1D, extended: true, down: false }));
         round_trip(HostMsg::Welcome(Welcome {
             host_name: "pc".into(),
-            desktops: vec![DesktopInfo { desktop: 1, width: 2560, height: 1440, fps: 60 }],
+            desktops: vec![DesktopInfo { desktop: 1, width: 2560, height: 1440, fps: 60, codec: Codec::Hevc }],
         }));
         round_trip(HostMsg::Rejected { reason: "pairing was declined".into() });
         round_trip(HostMsg::PairingRequired { code: 482_913 });

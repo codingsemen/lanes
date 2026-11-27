@@ -3,7 +3,8 @@
 //! One client session at a time; a new authenticated client replaces the previous one
 //! (you switch from laptop to tablet without disconnecting by hand).
 
-use crate::media::{CaptureOptions, Capturer, HostPlatform, InputInjector};
+use crate::codec::VideoEncoder;
+use crate::media::{CaptureOptions, Capturer, EncoderSpec, HostPlatform, InputInjector};
 use crate::net::{self, read_msg, write_msg};
 use crate::trust::{self, Fingerprint, Identity, TrustStore};
 use crate::{DesktopInfo, DesktopRequest, InputEvent, Welcome};
@@ -298,11 +299,29 @@ async fn session_on(
             req.source_display,
             CaptureOptions { max_height: req.max_height, fps: req.fps.clamp(1, 240), show_cursor: req.show_cursor },
         );
-        match tokio::task::spawn_blocking(move || p.open_display(display, options)).await? {
-            Ok(cap) => {
-                let (w, h) = cap.size();
-                infos.push(DesktopInfo { desktop: req.desktop, width: w & !1, height: h & !1, fps: req.fps });
-                desktops.push((req.clone(), cap));
+        let r = req.clone();
+        let opened = tokio::task::spawn_blocking(move || -> Result<(Box<dyn Capturer>, Box<dyn VideoEncoder>)> {
+            let mut cap = p.open_display(display, options)?;
+            let (width, height) = cap.size();
+            let spec = EncoderSpec {
+                width,
+                height,
+                fps: r.fps.clamp(1, 240),
+                bitrate_kbps: r.bitrate_kbps,
+                codec: r.codec,
+                choice: r.encoder,
+            };
+            let encoder = p.encoder(spec)?;
+            cap.set_cpu_pixels(encoder.needs_cpu_pixels());
+            Ok((cap, encoder))
+        })
+        .await?;
+        match opened {
+            Ok((cap, encoder)) => {
+                let (w, h) = encoder.size();
+                let codec = encoder.codec();
+                infos.push(DesktopInfo { desktop: req.desktop, width: w, height: h, fps: req.fps, codec });
+                desktops.push((req.clone(), cap, encoder));
             }
             Err(e) => {
                 logging::warn(format!("desktop {}: {e:#}", req.desktop));
@@ -325,15 +344,15 @@ async fn session_on(
     let mut displays: HashMap<u8, u32> = HashMap::new();
     let mut threads = Vec::new();
     let (stats_tx, mut stats_rx) = mpsc::unbounded_channel::<StreamStats>();
-    for (req, cap) in desktops {
+    for (req, cap, encoder) in desktops {
         let flag = Arc::new(AtomicBool::new(false));
         key_flags.insert(req.desktop, flag.clone());
         displays.insert(req.desktop, req.source_display);
-        let (conn, stop, platform, stats) = (conn.clone(), stop.clone(), platform.clone(), stats_tx.clone());
+        let (conn, stop, stats) = (conn.clone(), stop.clone(), stats_tx.clone());
         let tag = hello.stream_tag;
         threads.push(std::thread::Builder::new().name(format!("stream-{}", req.desktop)).spawn(move || {
             let lane = Lane { req, stream_tag: tag, keyframe_wanted: flag, stop, stats };
-            stream_desktop(conn, cap, platform, lane)
+            stream_desktop(conn, cap, encoder, lane)
         })?);
     }
     drop(stats_tx);
@@ -482,10 +501,10 @@ struct Lane {
 fn stream_desktop(
     conn: quinn::Connection,
     mut capturer: Box<dyn Capturer>,
-    platform: Arc<dyn HostPlatform>,
+    mut encoder: Box<dyn VideoEncoder>,
     lane: Lane,
 ) {
-    if let Err(e) = stream_loop(&conn, capturer.as_mut(), platform.as_ref(), &lane) {
+    if let Err(e) = stream_loop(&conn, capturer.as_mut(), encoder.as_mut(), &lane) {
         logging::error(format!("desktop {}: {e:#}", lane.req.desktop));
     }
 }
@@ -493,7 +512,7 @@ fn stream_desktop(
 fn stream_loop(
     conn: &quinn::Connection,
     capturer: &mut dyn Capturer,
-    platform: &dyn HostPlatform,
+    encoder: &mut dyn VideoEncoder,
     lane: &Lane,
 ) -> Result<()> {
     let Lane { req, stream_tag, keyframe_wanted, stop, stats } = lane;
@@ -501,9 +520,12 @@ fn stream_loop(
     let (w, h) = capturer.size();
     let fps = req.fps.clamp(1, 240);
     let interval = Duration::from_secs_f64(1.0 / fps as f64);
-    let mut encoder = platform.encoder(w, h, fps, req.bitrate_kbps)?;
-    capturer.set_cpu_pixels(encoder.needs_cpu_pixels());
-    logging::info(format!("desktop {}: {w}x{h} at up to {fps} fps with {}", req.desktop, encoder.name()));
+    logging::info(format!(
+        "desktop {}: {w}x{h} at up to {fps} fps, {} with {}",
+        req.desktop,
+        encoder.codec().name(),
+        encoder.name()
+    ));
     let mut packetizer = Packetizer::new(req.desktop, DEFAULT_FEC_GROUP).with_stream(stream_tag);
     let mut last = None;
     // Frames are encoded the moment they arrive; only a frame that comes sooner than the

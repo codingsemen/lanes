@@ -4,6 +4,7 @@ use crate::InputEvent;
 use crate::codec::{H264Encoder, VideoEncoder};
 use anyhow::Result;
 use lanes_proto::msg::Welcome;
+use lanes_proto::msg::{Codec, EncoderChoice};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -56,6 +57,17 @@ pub trait Capturer: Send {
     fn set_cpu_pixels(&mut self, _needed: bool) {}
 }
 
+/// What a lane's encoder should do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EncoderSpec {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate_kbps: u32,
+    pub codec: Codec,
+    pub choice: EncoderChoice,
+}
+
 /// How a display should be captured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CaptureOptions {
@@ -92,9 +104,11 @@ pub trait HostPlatform: Send + Sync + 'static {
     fn audio(&self) -> Result<Box<dyn AudioSource>> {
         anyhow::bail!("this system can't capture its sound yet")
     }
-    /// The video encoder: openh264 (software) unless the platform has a hardware one.
-    fn encoder(&self, width: u32, height: u32, fps: u32, bitrate_kbps: u32) -> Result<Box<dyn VideoEncoder>> {
-        Ok(Box::new(H264Encoder::new(width, height, fps, bitrate_kbps)?))
+    /// The video encoder for a lane. Platforms with a hardware encoder use it unless software is
+    /// asked for; without one (or for a codec it can't do) it's openh264, H.264. The encoder
+    /// tells which codec it produces.
+    fn encoder(&self, spec: EncoderSpec) -> Result<Box<dyn VideoEncoder>> {
+        Ok(Box::new(H264Encoder::new(spec.width, spec.height, spec.fps, spec.bitrate_kbps)?))
     }
 }
 

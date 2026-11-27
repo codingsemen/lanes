@@ -128,12 +128,15 @@ fn client_cfg(host: &Host, name: &str, desktops: &[(u8, u32)]) -> ClientConfig {
                 bitrate_kbps: 4000,
                 max_height: 0,
                 show_cursor: true,
+                codec: Default::default(),
+                encoder: Default::default(),
             })
             .collect(),
         identity: Identity::load_or_create(&dir).unwrap(),
         trust: TrustStore::shared(dir.join("trusted.json")).unwrap(),
         via: None,
         audio: false,
+        decoders: None,
     }
 }
 

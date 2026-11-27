@@ -1,6 +1,6 @@
 //! Client side: connect, authenticate, receive and decode desktops, send input.
 
-use crate::codec::H264Decoder;
+use crate::codec::{DecoderFactory, software_decoder};
 use crate::media::{FrameSink, SessionStats};
 use crate::net::{self, now_us, read_msg, write_msg};
 use crate::trust::{self, Fingerprint, Identity, TrustStore};
@@ -31,6 +31,8 @@ pub struct ClientConfig {
     pub via: Option<StandbyLookup>,
     /// Ask for the host's sound.
     pub audio: bool,
+    /// Makes the decoders (the viewer's hardware decoder); `None`: openh264.
+    pub decoders: Option<DecoderFactory>,
 }
 
 pub type StandbyLookup = Arc<dyn Fn() -> Option<quinn::Connection> + Send + Sync>;
@@ -98,11 +100,17 @@ pub async fn run(
         let (tx, rx) = std_mpsc::sync_channel::<EncodedFrame>(3);
         decoders.insert(d.desktop, tx);
         let (sink, flag, desktop, decode_us) = (sink.clone(), resync[&d.desktop].clone(), d.desktop, decode_us.clone());
+        let (codec, factory) = (d.codec, cfg.decoders.clone());
         threads.push(std::thread::Builder::new().name(format!("decode-{desktop}")).spawn(move || {
-            let mut dec = match H264Decoder::new() {
+            let made = match &factory {
+                Some(make) => make(codec),
+                None => software_decoder(codec),
+            };
+            let mut dec = match made {
                 Ok(d) => d,
                 Err(e) => return sink.on_notice(&format!("desktop {desktop}: {e:#}")),
             };
+            logging::info(format!("lane {desktop}: decoding {} with {}", codec.name(), dec.name()));
             for unit in rx {
                 let t = Instant::now();
                 match dec.decode(&unit.data) {

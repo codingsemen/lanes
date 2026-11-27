@@ -5,7 +5,9 @@ use super::widgets::*;
 use crate::controller::{ClientState, Controller, HostState, Level, PeerView};
 use eframe::egui::{self, Align, Align2, Color32, CornerRadius, Id, Layout, Margin, RichText, Stroke, Ui, vec2};
 use lanes_core::brand;
-use lanes_core::settings::{FRAME_RATES, HostPrefs, MAX_DESKTOPS, RESOLUTIONS};
+use lanes_core::settings::{
+    CodecPref, DecoderPref, EncoderPref, FRAME_RATES, HostPrefs, MAX_DESKTOPS, Pacing, RESOLUTIONS,
+};
 use lanes_engine::trust::short_fingerprint;
 use std::time::Duration;
 
@@ -235,7 +237,7 @@ impl LanesApp {
             for row in peers.chunks(cols) {
                 ui.horizontal(|ui| {
                     for p in row {
-                        ui.allocate_ui_with_layout(vec2(width, 240.0), Layout::top_down(Align::Min), |ui| {
+                        ui.allocate_ui_with_layout(vec2(width, 272.0), Layout::top_down(Align::Min), |ui| {
                             ui.set_width(width);
                             if self.peer_card(ui, p, viewing == Some(p.id)) {
                                 self.ctl.connect_peer(p);
@@ -318,6 +320,23 @@ impl LanesApp {
                         for h in RESOLUTIONS {
                             if ui.selectable_label(prefs.max_height == h, resolution_label(h)).clicked() {
                                 change = Some(HostPrefs { max_height: h, ..prefs.clone() });
+                            }
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                row(ui, "Encoding", &mut |ui| {
+                    combo(ui, ("codec", p.id), 74.0, codec_label(prefs.codec), |ui| {
+                        for c in [CodecPref::H264, CodecPref::Hevc] {
+                            if ui.selectable_label(prefs.codec == c, codec_label(c)).clicked() {
+                                change = Some(HostPrefs { codec: c, ..prefs.clone() });
+                            }
+                        }
+                    });
+                    combo(ui, ("enc", p.id), 86.0, encoder_label(prefs.encoder), |ui| {
+                        for e in [EncoderPref::Auto, EncoderPref::Hardware, EncoderPref::Software] {
+                            if ui.selectable_label(prefs.encoder == e, encoder_label(e)).clicked() {
+                                change = Some(HostPrefs { encoder: e, ..prefs.clone() });
                             }
                         }
                     });
@@ -759,6 +778,36 @@ impl LanesApp {
                     self.ctl.update_settings(|s| s.client.fullscreen = on);
                 }
             });
+            setting_row(
+                ui,
+                "Decoder",
+                "Hardware: the graphics card (Windows Media Foundation); Software: openh264",
+                |ui| {
+                    let current = self.ctl.settings().client.decoder;
+                    combo(ui, "decoder", 110.0, decoder_label(current), |ui| {
+                        for d in [DecoderPref::Auto, DecoderPref::Hardware, DecoderPref::Software] {
+                            if ui.selectable_label(current == d, decoder_label(d)).clicked() {
+                                self.ctl.update_settings(|s| s.client.decoder = d);
+                            }
+                        }
+                    });
+                },
+            );
+            setting_row(
+                ui,
+                "Frame pacing",
+                "Lowest latency shows each frame at once (may tear slightly); Smooth waits for the screen's refresh",
+                |ui| {
+                    let current = self.ctl.settings().client.pacing;
+                    combo(ui, "pacing", 130.0, pacing_label(current), |ui| {
+                        for p in [Pacing::LowestLatency, Pacing::Smooth] {
+                            if ui.selectable_label(current == p, pacing_label(p)).clicked() {
+                                self.ctl.update_settings(|s| s.client.pacing = p);
+                            }
+                        }
+                    });
+                },
+            );
             setting_row(ui, "Sound", "Play the other PC's sound here (a Mac sends it; Windows PCs can't yet)", |ui| {
                 let mut on = self.ctl.settings().client.sound;
                 if toggle(ui, &mut on).changed() {
@@ -1123,4 +1172,34 @@ fn fps_label(fps: u32) -> String {
 
 fn resolution_label(height: u32) -> String {
     if height == 0 { "Full size".into() } else { format!("{height}p") }
+}
+
+fn codec_label(c: CodecPref) -> &'static str {
+    match c {
+        CodecPref::H264 => "H.264",
+        CodecPref::Hevc => "HEVC",
+    }
+}
+
+fn encoder_label(e: EncoderPref) -> &'static str {
+    match e {
+        EncoderPref::Auto => "Auto",
+        EncoderPref::Hardware => "Hardware",
+        EncoderPref::Software => "Software",
+    }
+}
+
+fn decoder_label(d: DecoderPref) -> &'static str {
+    match d {
+        DecoderPref::Auto => "Auto",
+        DecoderPref::Hardware => "Hardware",
+        DecoderPref::Software => "Software",
+    }
+}
+
+fn pacing_label(p: Pacing) -> &'static str {
+    match p {
+        Pacing::LowestLatency => "Lowest latency",
+        Pacing::Smooth => "Smooth",
+    }
 }
