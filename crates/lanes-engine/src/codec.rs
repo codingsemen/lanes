@@ -18,6 +18,10 @@ pub trait VideoEncoder: Send {
     fn encode(&mut self, frame: &BgraFrame, force_keyframe: bool) -> Result<Option<EncodedUnit>>;
     /// Shown in the log ("openh264", "VideoToolbox").
     fn name(&self) -> &'static str;
+    /// Reads the frames' `data` (false: it uses the platform image in `native`).
+    fn needs_cpu_pixels(&self) -> bool {
+        true
+    }
 }
 
 pub struct H264Encoder {
@@ -117,7 +121,7 @@ impl H264Decoder {
         for px in data.as_chunks_mut::<4>().0 {
             px.swap(0, 2); // RGBA -> BGRA
         }
-        Ok(Some(BgraFrame { width: w as u32, height: h as u32, data }))
+        Ok(Some(BgraFrame::new(w as u32, h as u32, data)))
     }
 }
 

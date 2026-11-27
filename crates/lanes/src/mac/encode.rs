@@ -5,6 +5,7 @@
 //! decodes it). Each frame is encoded and collected synchronously: `encode` hands the frame over
 //! and waits for its output (`complete_frames`), so the host loop keeps its simple shape.
 
+use super::capture::MacPixelBuffer;
 use anyhow::{Result, anyhow, bail, ensure};
 use lanes_engine::codec::{EncodedUnit, VideoEncoder};
 use lanes_engine::media::BgraFrame;
@@ -135,6 +136,7 @@ impl VtEncoder {
 
     /// A pixel buffer from the session's pool with `frame` copied in (cropped to the encoder size).
     fn pixel_buffer(&self, frame: &BgraFrame) -> Result<CFRetained<CVPixelBuffer>> {
+        ensure!(!frame.data.is_empty(), "frame has neither a usable GPU buffer nor pixels");
         // SAFETY: valid session.
         let pool =
             unsafe { self.session.pixel_buffer_pool() }.ok_or_else(|| anyhow!("VideoToolbox has no buffer pool"))?;
@@ -170,8 +172,22 @@ impl VideoEncoder for VtEncoder {
         "VideoToolbox"
     }
 
+    fn needs_cpu_pixels(&self) -> bool {
+        false
+    }
+
     fn encode(&mut self, frame: &BgraFrame, force_keyframe: bool) -> Result<Option<EncodedUnit>> {
-        let pb = self.pixel_buffer(frame)?;
+        // The capture's own GPU buffer when it has the encoder's size (no copies); else a copy.
+        let captured = frame
+            .native
+            .as_ref()
+            .and_then(|n| n.0.downcast_ref::<MacPixelBuffer>())
+            .filter(|_| (frame.width, frame.height) == (self.width, self.height))
+            .map(|b| b.0.clone());
+        let pb = match captured {
+            Some(pb) => pb,
+            None => self.pixel_buffer(frame)?,
+        };
         // SAFETY: plain value constructors.
         let (pts, duration) = unsafe { (CMTime::new(self.frame, self.fps), CMTime::new(1, self.fps)) };
         self.frame += 1;
@@ -322,5 +338,31 @@ mod tests {
             }
         }
         assert!(decoded >= 8, "openh264 decoded {decoded} of 10 frames");
+    }
+
+    /// The capture's GPU buffer goes into VideoToolbox without any pixels in `data`.
+    #[test]
+    fn encodes_straight_from_a_gpu_buffer() {
+        use lanes_engine::media::NativeImage;
+        let (w, h) = (640, 360);
+        let mut cap = SyntheticCapturer::new(w, h);
+        let mut enc = VtEncoder::new(w, h, 60, 8000).expect("VideoToolbox encoder");
+        let mut dec = H264Decoder::new().unwrap();
+        let mut decoded = 0;
+        for i in 0..6 {
+            let f = cap.capture(Duration::ZERO).unwrap().unwrap();
+            let pb = enc.pixel_buffer(&f).unwrap();
+            let gpu_only = BgraFrame {
+                width: w,
+                height: h,
+                data: Vec::new(),
+                native: Some(NativeImage(std::sync::Arc::new(MacPixelBuffer(pb)))),
+            };
+            let Some(unit) = enc.encode(&gpu_only, i == 0).unwrap() else { continue };
+            if dec.decode(&unit.data).unwrap().is_some() {
+                decoded += 1;
+            }
+        }
+        assert!(decoded >= 5, "decoded {decoded} of 6");
     }
 }

@@ -469,6 +469,7 @@ fn stream_loop(
     let fps = req.fps.clamp(1, 240);
     let interval = Duration::from_secs_f64(1.0 / fps as f64);
     let mut encoder = platform.encoder(w, h, fps, req.bitrate_kbps)?;
+    capturer.set_cpu_pixels(encoder.needs_cpu_pixels());
     logging::info(format!("desktop {}: {w}x{h} at up to {fps} fps with {}", req.desktop, encoder.name()));
     let mut packetizer = Packetizer::new(req.desktop, DEFAULT_FEC_GROUP).with_stream(stream_tag);
     let mut last = None;

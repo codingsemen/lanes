@@ -12,8 +12,29 @@ use std::time::Duration;
 pub struct BgraFrame {
     pub width: u32,
     pub height: u32,
+    /// Empty when the capturer was told no CPU copy is needed (`Capturer::set_cpu_pixels`).
     pub data: Vec<u8>,
+    /// The platform's own image (the Mac's GPU pixel buffer), for encoders that read it directly.
+    pub native: Option<NativeImage>,
 }
+
+impl BgraFrame {
+    pub fn new(width: u32, height: u32, data: Vec<u8>) -> Self {
+        Self { width, height, data, native: None }
+    }
+}
+
+/// A platform image handle (downcast by the platform's own encoder).
+#[derive(Clone)]
+pub struct NativeImage(pub Arc<dyn std::any::Any + Send + Sync>);
+
+impl PartialEq for NativeImage {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for NativeImage {}
 
 impl std::fmt::Debug for BgraFrame {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -31,6 +52,8 @@ pub trait Capturer: Send {
     fn delivered(&mut self) -> Option<u32> {
         None
     }
+    /// Whether frames need their pixels in `data` (false: the encoder reads `native`).
+    fn set_cpu_pixels(&mut self, _needed: bool) {}
 }
 
 /// How a display should be captured.
@@ -118,7 +141,7 @@ impl Capturer for SyntheticCapturer {
             }
         }
         self.tick = self.tick.wrapping_add(1);
-        Ok(Some(BgraFrame { width: self.width, height: self.height, data }))
+        Ok(Some(BgraFrame::new(self.width, self.height, data)))
     }
 }
 

@@ -10,25 +10,26 @@ use anyhow::{Result, anyhow, bail};
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchRetained};
 use lanes_engine::codec::{H264Encoder, VideoEncoder};
-use lanes_engine::media::{BgraFrame, CaptureOptions, Capturer, HostPlatform, InputInjector};
+use lanes_engine::media::{BgraFrame, CaptureOptions, Capturer, HostPlatform, InputInjector, NativeImage};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{AllocAnyThread, DefinedClass, define_class, msg_send};
-use objc2_core_foundation::CGRect;
+use objc2_core_foundation::{CFRetained, CGRect};
 use objc2_core_graphics::{
     CGDirectDisplayID, CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayMode, CGGetActiveDisplayList,
 };
 use objc2_core_media::{CMSampleBuffer, CMTime};
 use objc2_core_video::{
-    CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow, CVPixelBufferGetHeight, CVPixelBufferGetPixelFormatType,
-    CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress,
-    kCVPixelFormatType_32BGRA, kCVReturnSuccess,
+    CVPixelBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow, CVPixelBufferGetHeight,
+    CVPixelBufferGetPixelFormatType, CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
+    CVPixelBufferUnlockBaseAddress, kCVPixelFormatType_32BGRA, kCVReturnSuccess,
 };
 use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol};
 use objc2_screen_capture_kit::{
     SCContentFilter, SCShareableContent, SCStream, SCStreamConfiguration, SCStreamDelegate, SCStreamOutput,
     SCStreamOutputType,
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -89,7 +90,16 @@ fn capture_size(id: CGDirectDisplayID, bounds: CGRect, max_height: u32) -> (u32,
 struct Shared {
     state: Mutex<State>,
     ready: Condvar,
+    /// The encoder reads the GPU buffer itself: skip the CPU copy.
+    skip_cpu: AtomicBool,
 }
+
+/// ScreenCaptureKit's pixel buffer (IOSurface-backed BGRA), handed to VideoToolbox as is.
+pub struct MacPixelBuffer(pub CFRetained<CVPixelBuffer>);
+// SAFETY: CoreVideo buffers are reference counted and may be used from any thread; the
+// encoder only reads it.
+unsafe impl Send for MacPixelBuffer {}
+unsafe impl Sync for MacPixelBuffer {}
 
 #[derive(Default)]
 struct State {
@@ -114,8 +124,8 @@ define_class!(
             if kind != SCStreamOutputType::Screen {
                 return;
             }
-            if let Some(frame) = copy_frame(sample) {
-                let shared = self.ivars();
+            let shared = self.ivars();
+            if let Some(frame) = copy_frame(sample, !shared.skip_cpu.load(Ordering::Relaxed)) {
                 let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.frame = Some(frame);
                 st.delivered += 1;
@@ -143,8 +153,9 @@ impl FrameOutput {
     }
 }
 
-/// Copies a BGRA sample buffer into a tightly packed frame. `None` for idle frames (no image).
-fn copy_frame(sample: &CMSampleBuffer) -> Option<BgraFrame> {
+/// A frame from a BGRA sample buffer: the GPU buffer itself, plus a tightly packed CPU copy
+/// if `cpu` (openh264, the checks). `None` for idle frames (no image).
+fn copy_frame(sample: &CMSampleBuffer, cpu: bool) -> Option<BgraFrame> {
     // SAFETY: the sample buffer is valid during the callback; the pixel buffer is locked (read
     // only) while its memory is read, and rows are read within `bytes_per_row * height`.
     unsafe {
@@ -152,6 +163,11 @@ fn copy_frame(sample: &CMSampleBuffer) -> Option<BgraFrame> {
         let pb = &*image;
         if CVPixelBufferGetPixelFormatType(pb) != kCVPixelFormatType_32BGRA {
             return None;
+        }
+        let native = Some(NativeImage(Arc::new(MacPixelBuffer(image.clone()))));
+        let (w, h) = (CVPixelBufferGetWidth(pb), CVPixelBufferGetHeight(pb));
+        if !cpu {
+            return (w > 0).then_some(BgraFrame { width: w as u32, height: h as u32, data: Vec::new(), native });
         }
         if CVPixelBufferLockBaseAddress(pb, CVPixelBufferLockFlags::ReadOnly) != kCVReturnSuccess {
             return None;
@@ -165,7 +181,7 @@ fn copy_frame(sample: &CMSampleBuffer) -> Option<BgraFrame> {
             }
         }
         CVPixelBufferUnlockBaseAddress(pb, CVPixelBufferLockFlags::ReadOnly);
-        (data.len() == w * h * 4 && w > 0).then_some(BgraFrame { width: w as u32, height: h as u32, data })
+        (data.len() == w * h * 4 && w > 0).then_some(BgraFrame { width: w as u32, height: h as u32, data, native })
     }
 }
 
@@ -307,6 +323,10 @@ impl Capturer for SckCapturer {
             }
             st = self.shared.ready.wait_timeout(st, left).unwrap_or_else(|e| e.into_inner()).0;
         }
+    }
+
+    fn set_cpu_pixels(&mut self, needed: bool) {
+        self.shared.skip_cpu.store(!needed, Ordering::Relaxed);
     }
 
     fn delivered(&mut self) -> Option<u32> {

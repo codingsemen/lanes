@@ -206,7 +206,7 @@ impl Capturer for DxgiCapturer {
                 }
                 self.context.Unmap(staging, 0);
                 self.delivered = true;
-                Ok(Some(BgraFrame { width: self.width, height: self.height, data }))
+                Ok(Some(BgraFrame::new(self.width, self.height, data)))
             }
         })();
         // SAFETY: pairs with the successful AcquireNextFrame above.
