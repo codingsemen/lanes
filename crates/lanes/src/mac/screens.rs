@@ -60,8 +60,8 @@ pub fn ensure(slot: usize, size: (u32, u32)) -> Result<CGDirectDisplayID> {
         screens.slots.resize_with(slot + 1, || None);
     }
     let mut changed = Vec::new();
-    for i in 0..=slot {
-        match &mut screens.slots[i] {
+    for (i, entry) in screens.slots.iter_mut().enumerate().take(slot + 1) {
+        match entry {
             Some(s) if s.size == (w, h) || i != slot => {}
             Some(s) if apply(&s.display, w, h) => {
                 lanes_core::logging::info(format!("virtual screen {}: now {w}x{h}", i + 1));
