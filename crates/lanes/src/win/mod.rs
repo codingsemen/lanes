@@ -3,6 +3,7 @@
 pub mod audio;
 pub mod capture;
 pub mod decode;
+pub mod draw;
 pub mod input;
 pub mod render;
 pub mod tray;
