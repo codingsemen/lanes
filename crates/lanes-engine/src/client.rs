@@ -268,7 +268,6 @@ pub async fn run(
                     ));
                     (log_bytes, log_window, decoder_behind) = (0, Instant::now(), 0);
                     lane_frames.clear();
-                    host_stats.clear();
                 }
             }
             _ = shutdown.changed() => if *shutdown.borrow() { break Ended::Local },
