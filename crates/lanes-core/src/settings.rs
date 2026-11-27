@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 pub const MIN_DESKTOPS: u8 = 1;
 pub const MAX_DESKTOPS: u8 = 3;
 pub const DEFAULT_DESKTOPS: u8 = 2;
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
 pub const DISCOVERY_PORT: u16 = 47801;
 pub const DEFAULT_PORT: u16 = 47800;
 
@@ -105,7 +105,7 @@ impl DesktopProfile {
             name: format!("Desktop {}", index + 1),
             source_display: None,
             monitor: None,
-            fps: 30,
+            fps: 60,
             bitrate_kbps: 20_000,
         }
     }
@@ -186,6 +186,10 @@ impl Settings {
             if self.schema < 3 {
                 // Lanes finds PCs on the network; sharing is on by default (connections need pairing).
                 self.host.enabled = true;
+            }
+            if self.schema < 4 {
+                // 60 fps is the new default; 30 was the old one, not a choice.
+                self.desktops.iter_mut().filter(|d| d.fps == 30).for_each(|d| d.fps = 60);
             }
             self.schema = SCHEMA_VERSION;
         }
@@ -318,6 +322,7 @@ mod tests {
         assert_eq!(s.schema, SCHEMA_VERSION);
         assert_eq!(s.desktop_count, 3);
         assert!(s.host.enabled, "sharing switched on by the v3 migration");
+        assert!(s.desktops.iter().all(|d| d.fps == 60), "the old 30 fps default became 60");
         assert_eq!(w.len(), 1);
     }
 }
