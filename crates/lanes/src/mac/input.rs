@@ -132,9 +132,9 @@ impl MacInjector {
     }
 
     fn wheel(&self, delta: i16, horizontal: bool) {
-        // Windows: 120 per notch, positive = up / right. macOS: positive = up / left.
+        // Windows: 120 per notch = 3 lines, positive = up / right. macOS: positive = up / left.
         let (units, amount) = if delta % 120 == 0 {
-            (CGScrollEventUnit::Line, delta as i32 / 120)
+            (CGScrollEventUnit::Line, delta as i32 / 40)
         } else {
             (CGScrollEventUnit::Pixel, delta as i32 / 3) // touchpads send small steps
         };
