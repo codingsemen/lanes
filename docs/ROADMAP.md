@@ -41,7 +41,14 @@ New ideas go to **Backlog**.
 - [x] Behind a company VPN: remembered PCs asked directly (installer remembers the PC it came
       from), standby connections from the Mac so the PC can start sessions over them; pinning
       only when a VPN took the route; Copy works (clipboard), buttons react to hover/press
-- [ ] PC → Mac over the Mac's standby connection (Mac → PC works since ci.18)
+- [ ] PC → Mac over standby connections: sessions run over either side's standby connection and
+      connecting waits for one (Citrix lets into the Mac only replies to what the Mac sent, so
+      only connections the Mac opened, or from the port it talked to, get through) — confirm
+- [ ] Updates that spread by themselves (like LANPARTY): every Lanes hands out its own copy
+      (Windows PCs also the Mac app); when a paired PC runs a newer CI build, fetch its copy over
+      the paired QUIC connection, check it (newer CI version; on the Mac also the code signature's
+      designated requirement), offer "Update" (swap the exe / the app bundle, start again).
+      Replaces the Terminal line for updates (it stays for the first install)
 - [ ] Pairing by typing the code: the host shows it, the connecting PC enters it (proves the
       connection end to end; replaces comparing + Allow)
 - [ ] Mac as viewer: lane windows for other PCs' screens on the Mac (today the session connects
