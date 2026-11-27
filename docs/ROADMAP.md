@@ -109,15 +109,17 @@ New ideas go to **Backlog**.
       Server plug-in would need an Apple Developer ID (current macOS rejects ad-hoc HAL plug-ins)
 - [ ] Echo cancellation for the microphone (today: use a headset)
 - [x] Camera from the viewing PC to a Mac: Media Foundation capture (up to 720p), H.264 over the
-      session (keyframe every second), decoded on the Mac and offered as the NDI® source "Lanes
-      Camera"; NDI Virtual Input (free NDI Tools, signed camera extension) makes it a webcam.
-      Lanes loads the NDI runtime the user installed (nothing bundled). An own Camera Extension
-      would need an Apple Developer ID. Fallback if NDI Virtual Input fails: OBS (window/NDI
-      source → OBS Virtual Camera)
+      session (keyframe every second), decoded on the Mac, then
+      - into "OBS Virtual Camera" when OBS is installed: its camera extension's sink stream takes
+        pictures from any app (as OBS feeds it); OBS needn't run. Not an official OBS interface
+      - else the NDI® source "Lanes Camera" for NDI Virtual Input (free NDI Tools). Lanes loads
+        the NDI runtime the user installed (nothing bundled)
+      An own Camera Extension would need an Apple Developer ID
 - [ ] Camera choice (several cameras), resolution choice; send the camera without viewing
-- [ ] USB forwarding: only via VirtualHere/FlexiHub-style tools; on Apple silicon their kernel
-      extensions need Reduced Security (Recovery mode), unlikely on a managed Mac. Cameras and
-      microphones go the device-class way above
+- [ ] Microphone clock drift: adjust the playback rate slowly instead of trimming the buffer
+- [ ] Experiment: microphone without BlackHole through a Core Audio process tap (macOS 14.2+)
+      on Lanes' own playback, in a public aggregate device ("Lanes Microphone"). Unknown whether
+      other apps may record from a tap-backed device; needs the System Audio Recording permission
 - [ ] Option: an Apple Developer account ($99/yr) would let Lanes ship its own signed mic and
       camera drivers in one install
 

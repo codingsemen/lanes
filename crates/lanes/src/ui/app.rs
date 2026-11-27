@@ -643,7 +643,14 @@ impl LanesApp {
             ui.add_space(10.0);
             let runtime = crate::ndi::runtime_path().is_some();
             let virtual_input = crate::mac::camera::virtual_input().is_some();
+            let obs = crate::mac::obs_camera::obs_installed();
             let (help, color) = match (runtime, virtual_input) {
+                _ if obs => (
+                    "Ready: choose \"OBS Virtual Camera\" in your apps (start OBS's virtual camera once so \
+                     macOS installs it; OBS needn't run afterwards)"
+                        .to_string(),
+                    SUCCESS,
+                ),
                 (true, true) => (
                     format!(
                         "Ready: in NDI Virtual Input (menu bar) pick \"{}\", then \"NDI Video\" as the camera in \
@@ -653,7 +660,7 @@ impl LanesApp {
                     SUCCESS,
                 ),
                 _ => (
-                    "Needs NDI® Tools (free, by NDI): its Virtual Input turns Lanes' camera into a webcam".to_string(),
+                    "Needs OBS (its virtual camera, free) or NDI® Tools (free, by NDI: its Virtual Input)".to_string(),
                     MUTED,
                 ),
             };
@@ -669,6 +676,12 @@ impl LanesApp {
                     );
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if obs {
+                        return;
+                    }
+                    if secondary_button(ui, "Get OBS").on_hover_text("https://obsproject.com").clicked() {
+                        open_path(std::path::Path::new("https://obsproject.com"));
+                    }
                     if !virtual_input {
                         if secondary_button(ui, "Get NDI Tools").on_hover_text(crate::ndi::TOOLS_URL).clicked() {
                             open_path(std::path::Path::new(crate::ndi::TOOLS_URL));
@@ -969,8 +982,9 @@ impl LanesApp {
                 setting_row(
                     ui,
                     "Send my camera",
-                    "The Mac you view offers it as \"Lanes Camera\" to NDI® Virtual Input (free NDI Tools, \
-                     ndi.video), which apps there pick as a webcam. NDI® is a registered trademark of Vizrt NDI AB",
+                    "The Mac you view shows it as \"OBS Virtual Camera\" (with OBS installed there) or as the \
+                     NDI® source \"Lanes Camera\" for NDI Virtual Input (ndi.video). NDI® is a registered trademark \
+                     of Vizrt NDI AB",
                     |ui| {
                         let mut on = self.ctl.settings().client.camera;
                         if toggle(ui, &mut on).changed() {

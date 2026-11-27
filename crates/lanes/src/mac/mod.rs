@@ -8,6 +8,7 @@ pub mod capture;
 pub mod encode;
 pub mod firewall;
 pub mod input;
+pub mod obs_camera;
 pub mod permissions;
 pub mod screens;
 

@@ -13,6 +13,8 @@
   <key>LSMinimumSystemVersion</key><string>12.3</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSCameraUsageDescription</key>
+  <string>Lanes hands the camera of the PC viewing this Mac to OBS Virtual Camera.</string>
   <key>NSLocalNetworkUsageDescription</key>
   <string>Lanes finds your other PCs on the local network and connects to them.</string>
 </dict>

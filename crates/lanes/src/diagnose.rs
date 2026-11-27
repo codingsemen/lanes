@@ -52,7 +52,8 @@ pub fn report(checks: Checks, out: &mut dyn FnMut(&str)) -> bool {
             }
         ));
         say(format!(
-            "camera:           NDI runtime {}, NDI Virtual Input {}",
+            "camera:           OBS {}, NDI runtime {}, NDI Virtual Input {}",
+            if crate::mac::obs_camera::obs_installed() { "installed" } else { "missing" },
             crate::ndi::runtime_path().map_or("missing".into(), |p| format!("at {}", p.display())),
             if crate::mac::camera::virtual_input().is_some() { "installed" } else { "missing" }
         ));
