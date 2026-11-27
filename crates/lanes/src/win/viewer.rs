@@ -27,11 +27,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLACK_BRUSH, BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
-    COLORONCOLOR, ClientToScreen, CreateFontW, CreatePen, CreateSolidBrush, DEFAULT_CHARSET, DIB_RGB_COLORS,
-    DeleteObject, EndPaint, ExcludeClipRect, FW_SEMIBOLD, FillRect, GetStockObject, HALFTONE, HBRUSH, HDC, HGDIOBJ,
+    COLORONCOLOR, CreateFontW, CreatePen, CreateSolidBrush, DEFAULT_CHARSET, DIB_RGB_COLORS, DeleteObject, EndPaint,
+    ExcludeClipRect, FW_SEMIBOLD, FillRect, GetStockObject, GetTextExtentPoint32W, HALFTONE, HBRUSH, HDC, HGDIOBJ,
     InvalidateRect, LineTo, MoveToEx, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, RoundRect, SRCCOPY, SelectClipRgn,
     SelectObject, SetBkMode, SetBrushOrgEx, SetStretchBltMode, SetTextColor, StretchDIBits, TRANSPARENT, TextOutW,
 };
@@ -39,10 +39,6 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_CONTROL,
     VK_MENU, VK_SHIFT,
-};
-use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, HMENU, MENU_ITEM_FLAGS, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR,
-    MF_STRING, PostMessageW, TPM_NONOTIFY, TPM_RETURNCMD, TrackPopupMenu, WM_APP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, IDC_ARROW, LoadCursorW,
@@ -54,9 +50,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, w};
 
 const CLASS: windows::core::PCWSTR = w!("LanesLaneWindow");
-/// Posted to a lane window to open the overlay menu (outside the window procedure's borrow,
-/// so the other windows keep painting while the menu is open).
-const WM_LANES_MENU: u32 = WM_APP + 1;
 /// winuser.h (not in the windows crate's features we use).
 const WM_MOUSELEAVE: u32 = 0x02A3;
 /// The overlay button's size and its distance from the window's corner, in pixels.
@@ -139,9 +132,7 @@ impl FrameSink for Sink {
     }
     fn on_stats(&self, s: &SessionStats) {
         *self.0.stats.lock().expect("lock") = *s;
-        if self.0.show_stats.load(Ordering::Relaxed) {
-            self.0.invalidate_all();
-        }
+        self.0.invalidate_all(); // stats line and panel header (once a second)
     }
 }
 
@@ -167,6 +158,10 @@ struct LaneWindow {
     drag: Option<Drag>,
     /// Asked Windows for WM_MOUSELEAVE.
     tracking: bool,
+    /// The overlay panel is open; the item under the mouse.
+    panel: Option<Option<usize>>,
+    /// The press that closed or used the panel: its release isn't sent to the other PC.
+    swallow_up: bool,
 }
 
 thread_local! {
@@ -314,6 +309,8 @@ impl LaneSession {
                                 hover: false,
                                 drag: None,
                                 tracking: false,
+                                panel: None,
+                                swallow_up: false,
                             },
                         )
                     });
@@ -414,10 +411,6 @@ fn key_down(vk: u16) -> bool {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if msg == WM_LANES_MENU {
-        overlay_menu(hwnd);
-        return LRESULT(0);
-    }
     // try_borrow: Win32 calls inside `handle` (SetCapture, ReleaseCapture) send messages
     // synchronously, re-entering this procedure; those nested messages get default handling.
     let handled = VIEWERS.with(|v| {
@@ -487,6 +480,17 @@ fn handle(v: &mut LaneWindow, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                 v.hover = over;
                 invalidate(hwnd, v.button);
             }
+            if let Some(hover) = v.panel {
+                let (rect, items) = panel_layout(&v.shared, v.button, client_rect(hwnd));
+                let now = items.iter().position(|it| contains(it.rect, x, y) && it.action().is_some());
+                if now != hover {
+                    v.panel = Some(now);
+                    invalidate(hwnd, rect);
+                }
+                if contains(rect, x, y) {
+                    return Some(LRESULT(0));
+                }
+            }
             if !over {
                 send(move_to(x, y));
             }
@@ -500,6 +504,26 @@ fn handle(v: &mut LaneWindow, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
             }
             Some(LRESULT(0))
         }
+        // Panel open: clicks inside it act, clicks elsewhere only close it.
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN if v.panel.is_some() && !contains(v.button, x, y) => {
+            let (rect, items) = panel_layout(&v.shared, v.button, client_rect(hwnd));
+            if !contains(rect, x, y) {
+                v.panel = None;
+                invalidate(hwnd, client_rect(hwnd));
+            } else if msg == WM_LBUTTONDOWN
+                && let Some(action) = items.iter().find(|it| contains(it.rect, x, y)).and_then(|it| it.action())
+            {
+                panel_click(v, hwnd, action);
+            }
+            v.swallow_up = true;
+            Some(LRESULT(0))
+        }
+        WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP if std::mem::take(&mut v.swallow_up) => Some(LRESULT(0)),
+        WM_KEYDOWN if v.panel.is_some() && wparam.0 == 0x1B => {
+            v.panel = None; // Esc closes the panel
+            invalidate(hwnd, client_rect(hwnd));
+            Some(LRESULT(0))
+        }
         WM_LBUTTONDOWN if contains(v.button, x, y) => {
             // SAFETY: capture belongs to this thread's window.
             unsafe { SetCapture(hwnd) };
@@ -508,13 +532,12 @@ fn handle(v: &mut LaneWindow, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
         }
         WM_LBUTTONUP if v.drag.is_some() => {
             let moved = v.drag.take().expect("checked").moved;
-            // SAFETY: plain Win32 calls on this thread's window.
-            unsafe {
-                let _ = ReleaseCapture();
-                if !moved {
-                    let _ = PostMessageW(Some(hwnd), WM_LANES_MENU, WPARAM(0), LPARAM(0));
-                }
+            // SAFETY: capture belongs to this thread's window.
+            let _ = unsafe { ReleaseCapture() };
+            if !moved {
+                v.panel = if v.panel.is_some() { None } else { Some(None) };
             }
+            invalidate(hwnd, client_rect(hwnd));
             Some(LRESULT(0))
         }
         WM_LBUTTONDOWN => button(MouseButton::Left, true),
@@ -569,9 +592,13 @@ fn paint(v: &mut LaneWindow, hwnd: HWND) {
         let area = client_rect(hwnd);
         // The overlay is drawn last; keep the picture out of its area so it doesn't flicker.
         let stats = v.shared.show_stats.load(Ordering::Relaxed).then(|| stats_box(&v.shared, v.button, area));
+        let panel = v.panel.map(|hover| (panel_layout(&v.shared, v.button, area), hover));
         let b = v.button;
         ExcludeClipRect(hdc, b.left, b.top, b.right, b.bottom);
         if let Some((r, _)) = &stats {
+            ExcludeClipRect(hdc, r.left, r.top, r.right, r.bottom);
+        }
+        if let Some(((r, _), _)) = &panel {
             ExcludeClipRect(hdc, r.left, r.top, r.right, r.bottom);
         }
         let frames = v.shared.frames.lock().expect("lock");
@@ -628,6 +655,9 @@ fn paint(v: &mut LaneWindow, hwnd: HWND) {
         if let Some((r, text)) = stats {
             draw_stats(hdc, r, &text);
         }
+        if let Some(((r, items), hover)) = &panel {
+            draw_panel(hdc, *r, items, *hover);
+        }
         let _ = EndPaint(hwnd, &ps);
         if let Some(sizes) = sizes {
             let mut p = v.shared.paint.lock().expect("lock");
@@ -661,7 +691,7 @@ fn invalidate(hwnd: HWND, r: Rect) {
     let _ = unsafe { InvalidateRect(Some(hwnd), Some(&rect), false) };
 }
 
-fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
+const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF(r as u32 | (g as u32) << 8 | (b as u32) << 16)
 }
 
@@ -754,97 +784,305 @@ unsafe fn draw_stats(hdc: HDC, r: Rect, text: &str) {
     }
 }
 
-/// The overlay menu, under the button. Runs its own message loop until a choice is made.
-fn overlay_menu(hwnd: HWND) {
-    let Some((shared, button)) =
-        VIEWERS.with(|v| v.borrow().get(&(hwnd.0 as isize)).map(|w| (w.shared.clone(), w.button)))
-    else {
-        return;
-    };
-    const ID_LANES: usize = 100;
-    const ID_RESOLUTION: usize = 200;
-    const ID_FPS: usize = 300;
-    const ID_CURSOR: usize = 400;
-    const ID_STATS: usize = 401;
-    const ID_DISCONNECT: usize = 402;
+/// What a click in the overlay panel does.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PanelAction {
+    Choice(OverlayChoice),
+    Stats,
+    Disconnect,
+}
+
+enum ItemKind {
+    Text {
+        text: String,
+        color: COLORREF,
+        size: i32,
+        bold: bool,
+    },
+    /// Background of a row of pills.
+    Group,
+    Pill {
+        text: String,
+        selected: bool,
+        action: PanelAction,
+    },
+    Toggle {
+        on: bool,
+        action: PanelAction,
+    },
+    /// A full-width clickable row (Disconnect).
+    Row {
+        text: String,
+        hint: String,
+        action: PanelAction,
+    },
+    Line,
+}
+
+struct PanelItem {
+    rect: Rect,
+    kind: ItemKind,
+}
+
+impl PanelItem {
+    fn action(&self) -> Option<PanelAction> {
+        match &self.kind {
+            ItemKind::Pill { action, selected: false, .. } => Some(*action),
+            ItemKind::Toggle { action, .. } | ItemKind::Row { action, .. } => Some(*action),
+            _ => None,
+        }
+    }
+}
+
+const PANEL_W: i32 = 312;
+const PAD: i32 = 14;
+const ROW: i32 = 34;
+
+/// The overlay panel under (or above) the button: its rectangle and its items.
+fn panel_layout(shared: &Shared, button: Rect, area: Rect) -> (Rect, Vec<PanelItem>) {
     let m = &shared.menu;
-    let stats = *shared.stats.lock().expect("lock");
+    let s = *shared.stats.lock().expect("lock");
     let host = shared.host_name.lock().expect("lock").clone();
-    let showing_stats = shared.show_stats.load(Ordering::Relaxed);
-    let check = |on: bool| if on { MF_CHECKED } else { MENU_ITEM_FLAGS(0) };
+    let mut items = Vec::new();
+    let (x0, inner) = (PAD, PANEL_W - 2 * PAD);
+    let mut y = PAD;
+    let text = |t: &str, color: COLORREF, size: i32, bold: bool| ItemKind::Text { text: t.into(), color, size, bold };
+    items.push(PanelItem { rect: Rect::new(x0, y, inner, 18), kind: text(&host, TEXT, 15, true) });
+    y += 20;
+    let mut line = format!("{:.0} fps · {:.1} ms", s.fps, s.rtt_ms);
+    if s.encode_ms > 0.0 {
+        line += &format!(" · encode {:.1} · decode {:.1} ms", s.encode_ms, s.decode_ms);
+    }
+    items.push(PanelItem { rect: Rect::new(x0, y, inner, 16), kind: text(&line, MUTED, 13, false) });
+    y += 26;
+
+    let mut pills = |y: &mut i32, label: &str, choices: Vec<(String, bool, PanelAction)>| {
+        items.push(PanelItem { rect: Rect::new(x0, *y, 110, ROW), kind: text(label, TEXT, 13, false) });
+        let widths: Vec<i32> = choices.iter().map(|(t, ..)| (t.chars().count() as i32 * 8 + 14).max(34)).collect();
+        let total: i32 = widths.iter().sum::<i32>() + 4;
+        let mut x = x0 + inner - total;
+        items.push(PanelItem { rect: Rect::new(x, *y + 4, total, ROW - 8), kind: ItemKind::Group });
+        x += 2;
+        for ((t, selected, action), w) in choices.into_iter().zip(widths) {
+            items.push(PanelItem {
+                rect: Rect::new(x, *y + 6, w, ROW - 12),
+                kind: ItemKind::Pill { text: t, selected, action },
+            });
+            x += w;
+        }
+        *y += ROW;
+    };
+    let choice = |c: OverlayChoice| PanelAction::Choice(c);
     // Saved per PC: only for PCs from the list (not for a typed address).
-    let per_pc = if m.known_host { MF_STRING } else { MF_GRAYED };
-    // SAFETY: menus are created, shown and destroyed here, on this window's thread.
-    let cmd = unsafe {
-        let Ok(menu) = CreatePopupMenu() else { return };
-        let item = |menu: HMENU, flags: MENU_ITEM_FLAGS, id: usize, text: &str| {
-            let _ = AppendMenuW(menu, flags, id, &HSTRING::from(text));
+    if m.known_host {
+        pills(
+            &mut y,
+            "Lanes",
+            (1..=3u8).map(|n| (n.to_string(), n == m.lanes, choice(OverlayChoice::Lanes(n)))).collect(),
+        );
+        pills(
+            &mut y,
+            "Resolution",
+            RESOLUTIONS
+                .iter()
+                .map(|&h| {
+                    let t = if h == 0 { "Full".to_string() } else { format!("{h}p") };
+                    (t, h == m.max_height, choice(OverlayChoice::MaxHeight(h)))
+                })
+                .collect(),
+        );
+        pills(
+            &mut y,
+            "Frame rate",
+            std::iter::once(None)
+                .chain(FRAME_RATES.iter().map(|&f| Some(f)))
+                .map(|f| {
+                    let t = f.map_or("Auto".to_string(), |f| f.to_string());
+                    (t, f == m.fps, choice(OverlayChoice::Fps(f)))
+                })
+                .collect(),
+        );
+    }
+    let showing = shared.show_stats.load(Ordering::Relaxed);
+    for (label, on, action) in [
+        ("Show the other PC's pointer", m.show_cursor, choice(OverlayChoice::ShowHostCursor(!m.show_cursor))),
+        ("Show stats", showing, PanelAction::Stats),
+    ] {
+        items.push(PanelItem { rect: Rect::new(x0, y, inner - 50, ROW), kind: text(label, TEXT, 13, false) });
+        items.push(PanelItem {
+            rect: Rect::new(x0 + inner - 40, y + 8, 40, ROW - 16),
+            kind: ItemKind::Toggle { on, action },
+        });
+        y += ROW;
+    }
+    y += 4;
+    items.push(PanelItem { rect: Rect::new(x0, y, inner, 1), kind: ItemKind::Line });
+    y += 6;
+    items.push(PanelItem {
+        rect: Rect::new(x0 - 6, y, inner + 12, ROW),
+        kind: ItemKind::Row {
+            text: "Disconnect".into(),
+            hint: "Ctrl+Alt+Shift+Q".into(),
+            action: PanelAction::Disconnect,
+        },
+    });
+    y += ROW + PAD - 4;
+
+    // Under the button if it fits, else above it; inside the window.
+    let left = button.left.min(area.right - PANEL_W).max(0);
+    let top = if button.bottom + 6 + y <= area.bottom { button.bottom + 6 } else { (button.top - 6 - y).max(0) };
+    for it in &mut items {
+        it.rect = Rect::new(it.rect.left + left, it.rect.top + top, it.rect.width(), it.rect.height());
+    }
+    (Rect::new(left, top, PANEL_W, y), items)
+}
+
+const TEXT: COLORREF = rgb(0xE8, 0xEC, 0xF3);
+const MUTED: COLORREF = rgb(0x8A, 0x94, 0xA7);
+const ACCENT: COLORREF = rgb(0x7C, 0x5C, 0xFF);
+const SURFACE: COLORREF = rgb(0x12, 0x17, 0x22);
+const SURFACE_2: COLORREF = rgb(0x1A, 0x21, 0x30);
+const SURFACE_3: COLORREF = rgb(0x23, 0x2B, 0x3B);
+const BORDER: COLORREF = rgb(0x27, 0x30, 0x43);
+const DANGER: COLORREF = rgb(0xF8, 0x71, 0x71);
+
+/// # Safety
+/// `hdc` must be a valid device context.
+unsafe fn round_rect(hdc: HDC, r: Rect, radius: i32, fill: COLORREF, border: Option<COLORREF>) {
+    // SAFETY: objects are selected, used and deleted here.
+    unsafe {
+        let brush = CreateSolidBrush(fill);
+        let pen = CreatePen(PS_SOLID, 1, border.unwrap_or(fill));
+        let old_brush = SelectObject(hdc, HGDIOBJ(brush.0));
+        let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+        let _ = RoundRect(hdc, r.left, r.top, r.right, r.bottom, radius, radius);
+        SelectObject(hdc, old_pen);
+        SelectObject(hdc, old_brush);
+        let _ = DeleteObject(HGDIOBJ(pen.0));
+        let _ = DeleteObject(HGDIOBJ(brush.0));
+    }
+}
+
+/// Text vertically centered in `r` (left-aligned, or right-aligned with `right`).
+///
+/// # Safety
+/// `hdc` must be a valid device context.
+unsafe fn text_in(hdc: HDC, r: Rect, text: &str, color: COLORREF, size: i32, bold: bool, align: TextAlign) {
+    // SAFETY: the font is selected, used and deleted here.
+    unsafe {
+        let weight = if bold { FW_SEMIBOLD.0 as i32 } else { 400 };
+        let font = CreateFontW(
+            -size,
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            0,
+            w!("Segoe UI"),
+        );
+        let old = SelectObject(hdc, HGDIOBJ(font.0));
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, color);
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let mut extent = SIZE::default();
+        let _ = GetTextExtentPoint32W(hdc, &wide, &mut extent);
+        let x = match align {
+            TextAlign::Left => r.left,
+            TextAlign::Center => r.left + (r.width() - extent.cx) / 2,
+            TextAlign::Right => r.right - extent.cx,
         };
-        item(menu, MF_GRAYED, 0, &format!("{host} · {:.0} fps · {:.1} ms", stats.fps, stats.rtt_ms));
-        item(menu, MF_SEPARATOR, 0, "");
-        if let Ok(sub) = CreatePopupMenu() {
-            for n in 1..=3u8 {
-                let label = format!("{n} lane{}", if n == 1 { "" } else { "s" });
-                item(sub, MF_STRING | check(n == m.lanes), ID_LANES + n as usize, &label);
-            }
-            item(menu, MF_POPUP | per_pc, sub.0 as usize, &format!("Lanes: {}", m.lanes));
-        }
-        if let Ok(sub) = CreatePopupMenu() {
-            for (i, &h) in RESOLUTIONS.iter().enumerate() {
-                item(sub, MF_STRING | check(h == m.max_height), ID_RESOLUTION + i, &resolution_label(h));
-            }
-            item(menu, MF_POPUP | per_pc, sub.0 as usize, &format!("Resolution: {}", resolution_label(m.max_height)));
-        }
-        if let Ok(sub) = CreatePopupMenu() {
-            item(sub, MF_STRING | check(m.fps.is_none()), ID_FPS, &fps_label(None));
-            for (i, &f) in FRAME_RATES.iter().enumerate() {
-                item(sub, MF_STRING | check(m.fps == Some(f)), ID_FPS + 1 + i, &fps_label(Some(f)));
-            }
-            item(menu, MF_POPUP | per_pc, sub.0 as usize, &format!("Frame rate: {}", fps_label(m.fps)));
-        }
-        item(menu, MF_SEPARATOR, 0, "");
-        item(menu, MF_STRING | check(m.show_cursor), ID_CURSOR, "Show the other PC's pointer");
-        item(menu, MF_STRING | check(showing_stats), ID_STATS, "Show stats");
-        item(menu, MF_SEPARATOR, 0, "");
-        item(menu, MF_STRING, ID_DISCONNECT, "Disconnect\tCtrl+Alt+Shift+Q");
-        let mut pt = POINT { x: button.left, y: button.bottom + 4 };
-        let _ = ClientToScreen(hwnd, &mut pt);
-        let _ = SetForegroundWindow(hwnd); // so the menu closes when clicking elsewhere
-        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, None, hwnd, None).0 as usize;
-        let _ = DestroyMenu(menu);
-        cmd
-    };
-    let choice = match cmd {
-        0 => return,
-        ID_DISCONNECT => {
-            shared.disconnect.store(true, Ordering::Relaxed);
-            (shared.wake)();
-            return;
-        }
-        ID_STATS => {
-            shared.show_stats.store(!showing_stats, Ordering::Relaxed);
-            shared.invalidate_all();
-            return;
-        }
-        ID_CURSOR => OverlayChoice::ShowHostCursor(!m.show_cursor),
-        c if (ID_LANES + 1..=ID_LANES + 3).contains(&c) => OverlayChoice::Lanes((c - ID_LANES) as u8),
-        c if (ID_RESOLUTION..ID_RESOLUTION + RESOLUTIONS.len()).contains(&c) => {
-            OverlayChoice::MaxHeight(RESOLUTIONS[c - ID_RESOLUTION])
-        }
-        ID_FPS => OverlayChoice::Fps(None),
-        c if (ID_FPS + 1..=ID_FPS + FRAME_RATES.len()).contains(&c) => {
-            OverlayChoice::Fps(Some(FRAME_RATES[c - ID_FPS - 1]))
-        }
-        _ => return,
-    };
-    shared.choices.lock().expect("lock").push(choice);
-    (shared.wake)();
+        let _ = TextOutW(hdc, x, r.top + (r.height() - extent.cy) / 2, &wide);
+        SelectObject(hdc, old);
+        let _ = DeleteObject(HGDIOBJ(font.0));
+    }
 }
 
-fn resolution_label(height: u32) -> String {
-    if height == 0 { "Full size".into() } else { format!("{height}p") }
+#[derive(Clone, Copy)]
+enum TextAlign {
+    Left,
+    Center,
+    Right,
 }
 
-fn fps_label(fps: Option<u32>) -> String {
-    fps.map_or("Auto".into(), |f| format!("{f} fps"))
+/// # Safety
+/// `hdc` must be a valid device context.
+unsafe fn draw_panel(hdc: HDC, rect: Rect, items: &[PanelItem], hover: Option<usize>) {
+    // SAFETY: drawing on a valid DC.
+    unsafe {
+        round_rect(hdc, rect, 14, SURFACE, Some(BORDER));
+        for (i, it) in items.iter().enumerate() {
+            let hovered = hover == Some(i) && it.action().is_some();
+            let r = it.rect;
+            match &it.kind {
+                ItemKind::Text { text, color, size, bold } => {
+                    text_in(hdc, r, text, *color, *size, *bold, TextAlign::Left)
+                }
+                ItemKind::Group => round_rect(hdc, r, 10, SURFACE_2, Some(BORDER)),
+                ItemKind::Pill { text, selected, .. } => {
+                    if *selected {
+                        round_rect(hdc, r, 8, ACCENT, None);
+                    } else if hovered {
+                        round_rect(hdc, r, 8, SURFACE_3, None);
+                    }
+                    let color = if *selected { rgb(0xFF, 0xFF, 0xFF) } else { MUTED };
+                    text_in(hdc, r, text, color, 12, true, TextAlign::Center);
+                }
+                ItemKind::Toggle { on, .. } => {
+                    let fill = if *on {
+                        ACCENT
+                    } else if hovered {
+                        BORDER
+                    } else {
+                        SURFACE_3
+                    };
+                    round_rect(hdc, r, r.height(), fill, Some(if *on { ACCENT } else { BORDER }));
+                    let d = r.height() - 6;
+                    let x = if *on { r.right - 3 - d } else { r.left + 3 };
+                    round_rect(hdc, Rect::new(x, r.top + 3, d, d), d, rgb(0xFF, 0xFF, 0xFF), None);
+                }
+                ItemKind::Row { text, hint, .. } => {
+                    if hovered {
+                        round_rect(hdc, r, 8, SURFACE_2, None);
+                    }
+                    let inner = Rect::new(r.left + 6, r.top, r.width() - 12, r.height());
+                    text_in(hdc, inner, text, DANGER, 13, true, TextAlign::Left);
+                    text_in(hdc, inner, hint, MUTED, 12, false, TextAlign::Right);
+                }
+                ItemKind::Line => {
+                    let brush = CreateSolidBrush(BORDER);
+                    FillRect(hdc, &RECT { left: r.left, top: r.top, right: r.right, bottom: r.bottom }, brush);
+                    let _ = DeleteObject(HGDIOBJ(brush.0));
+                }
+            }
+        }
+    }
+}
+
+/// Carries out a click in the panel.
+fn panel_click(v: &mut LaneWindow, hwnd: HWND, action: PanelAction) {
+    match action {
+        PanelAction::Choice(c) => {
+            v.panel = None; // the session reconnects with the new choice
+            v.shared.choices.lock().expect("lock").push(c);
+            (v.shared.wake)();
+        }
+        PanelAction::Stats => {
+            let on = !v.shared.show_stats.load(Ordering::Relaxed);
+            v.shared.show_stats.store(on, Ordering::Relaxed);
+            v.shared.invalidate_all();
+        }
+        PanelAction::Disconnect => {
+            v.panel = None;
+            v.shared.disconnect.store(true, Ordering::Relaxed);
+            (v.shared.wake)();
+        }
+    }
+    invalidate(hwnd, client_rect(hwnd));
 }
