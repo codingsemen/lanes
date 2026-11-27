@@ -83,10 +83,16 @@ push to `main` puts `lanes.exe` and `Lanes-macOS.zip` on the pre-release
      see the Mac but can't connect (**Allow Lanes…** asks for an administrator password)
 4. On the Windows PC, the Mac appears under Nearby PCs. Set lanes to 1 for a single-screen Mac.
 
-On a Mac, Lanes pins its network traffic to the Wi-Fi/Ethernet adapter, so a VPN that routes
-the home network into its tunnel doesn't swallow the replies to your PCs. A VPN that *filters*
-local traffic (e.g. Citrix Secure Access with "Local LAN Access" off) still blocks Lanes; **Check
-this Mac** shows the route and compares asking with and without pinning.
+**Behind a company VPN** (e.g. Citrix Secure Access), a Mac often receives nothing it didn't ask
+for, while its own outgoing connections work. Lanes handles that from the Mac's side:
+- The Mac remembers the PC it was installed from (the Terminal installer runs
+  `lanes remember <PC address>`; also by hand) and asks it directly, so the PC's answers come back
+  as replies and the PC shows up on the Mac.
+- A Mac that's shared keeps a connection open to every PC it sees (a *standby connection*). When
+  you click Connect on the PC, the session runs over that connection instead of the PC dialing
+  the Mac. Pairing, encryption and the "allow this PC" prompt are the same.
+- If the VPN takes the route to your home network, Lanes pins its traffic to the Wi-Fi/Ethernet
+  adapter. **Check this Mac** shows the route, what's asked directly, and who answers.
 
 Keys go by position (your Mac's layout decides the character). Shortcuts work the PC way:
 **Ctrl → ⌘**, **Alt → ⌥**, **Windows key → ⌃**. Closing the window minimizes Lanes to the Dock

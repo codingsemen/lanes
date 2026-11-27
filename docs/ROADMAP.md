@@ -38,6 +38,9 @@ New ideas go to **Backlog**.
 - [x] Several installed copies ("Lanes 2.app") detected, others moved to the Bin
 - [x] Sockets pinned to the LAN adapter on macOS (VPN routes can't take Lanes' replies);
       Check this Mac shows the route and compares pinned vs. unpinned
+- [x] Behind a company VPN: remembered PCs asked directly (installer remembers the PC it came
+      from), standby connections from the Mac so the PC can start sessions over them; pinning
+      only when a VPN took the route; Copy works (clipboard), buttons react to hover/press
 - [ ] **Validate on the M2 Pro**: discovery both ways (Local Network prompt, firewall), pairing,
       picture, mouse, keyboard (German layout: ^ and < keys may be swapped on ISO Macs), 1 lane
 - [ ] Fix whatever that run shows
