@@ -58,6 +58,10 @@ pub fn report(checks: Checks, out: &mut dyn FnMut(&str)) -> bool {
         }
     }
     network_check(&mut say);
+    #[cfg(windows)]
+    for line in crate::win::viewer::video_report() {
+        say(line);
+    }
     if !checks.capture {
         say("screen capture: skipped (someone is viewing this PC right now)".into());
         return true;

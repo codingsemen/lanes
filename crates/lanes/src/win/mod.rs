@@ -2,7 +2,9 @@
 
 pub mod audio;
 pub mod capture;
+pub mod decode;
 pub mod input;
+pub mod render;
 pub mod tray;
 pub mod viewer;
 

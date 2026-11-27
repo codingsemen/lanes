@@ -11,6 +11,7 @@
 //! Clicking it opens a menu: lanes, resolution and frame rate for this PC, the other PC's
 //! pointer, stats, disconnect. Choices go to the controller, which saves them and reconnects.
 
+use super::{decode, render};
 use crate::controller::{ClientSession, OverlayChoice, SessionUpdate, Viewer, Wake};
 use crate::win;
 use anyhow::Result;
@@ -19,6 +20,7 @@ use lanes_core::geometry::{self, Rect};
 use lanes_core::logging;
 use lanes_core::settings::{CodecPref, DecoderPref, EncoderPref, FRAME_RATES, Pacing, RESOLUTIONS, Settings};
 use lanes_engine::client::{self, ClientConfig, Ended};
+use lanes_engine::codec::{DecoderFactory, VideoDecoder, software_decoder};
 use lanes_engine::media::{BgraFrame, FrameSink, SessionStats};
 use lanes_engine::{InputEvent, MouseButton, Welcome};
 use std::cell::RefCell;
@@ -34,6 +36,7 @@ use windows::Win32::Graphics::Gdi::{
     ExcludeClipRect, FW_SEMIBOLD, FillRect, GetStockObject, GetTextExtentPoint32W, HALFTONE, HBRUSH, HDC, HGDIOBJ,
     InvalidateRect, LineTo, MoveToEx, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, RoundRect, SRCCOPY, SelectClipRgn,
     SelectObject, SetBkMode, SetBrushOrgEx, SetStretchBltMode, SetTextColor, StretchDIBits, TRANSPARENT, TextOutW,
+    ValidateRect,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -172,6 +175,9 @@ struct LaneWindow {
     panel: Option<Option<usize>>,
     /// The press that closed or used the panel: its release isn't sent to the other PC.
     swallow_up: bool,
+    /// Direct3D presentation; `None`: GDI (no device, or it failed).
+    surface: Option<render::Surface>,
+    present: render::Present,
 }
 
 thread_local! {
@@ -190,6 +196,58 @@ impl Viewer for WinViewer {
     ) -> Box<dyn ClientSession> {
         Box::new(LaneSession::start(rt, settings, cfg, wake))
     }
+
+    fn can_decode(&self, codec: lanes_engine::Codec) -> bool {
+        codec == lanes_engine::Codec::H264 || (gpu().is_some_and(|g| g.hardware) && decode::available(codec))
+    }
+}
+
+/// The Direct3D device for lane windows and hardware decoding, made once (`None`: GDI only).
+fn gpu() -> Option<Arc<render::Gpu>> {
+    static GPU: std::sync::OnceLock<Option<Arc<render::Gpu>>> = std::sync::OnceLock::new();
+    GPU.get_or_init(|| match render::Gpu::new() {
+        Ok(g) => Some(g),
+        Err(e) => {
+            logging::warn(format!("Direct3D unavailable, drawing with GDI: {e:#}"));
+            None
+        }
+    })
+    .clone()
+}
+
+/// What this PC can do for viewing (for Check this PC).
+pub fn video_report() -> Vec<String> {
+    let Some(g) = gpu() else { return vec!["drawing: GDI (Direct3D unavailable)".into()] };
+    let mut out = vec![format!(
+        "drawing: Direct3D 11 on {}, tearing {}",
+        if g.hardware { "the graphics card" } else { "WARP (software)" },
+        if g.tearing() { "allowed (lowest latency pacing)" } else { "not supported" }
+    )];
+    for codec in [lanes_engine::Codec::H264, lanes_engine::Codec::Hevc] {
+        let hw = g.hardware && decode::available(codec);
+        out.push(format!(
+            "decoder {}: {}",
+            codec.name(),
+            if hw { "graphics card (Media Foundation)" } else { "software only" }
+        ));
+    }
+    out
+}
+
+/// The decoders for a session: the graphics card's (Media Foundation) unless the settings say
+/// software or there's no graphics card; openh264 if it can't start.
+fn decoder_factory(settings: &Settings) -> Option<DecoderFactory> {
+    if settings.client.decoder == DecoderPref::Software {
+        return None;
+    }
+    let gpu = gpu().filter(|g| g.hardware)?;
+    Some(Arc::new(move |codec| match decode::MfDecoder::new(&gpu, codec) {
+        Ok(d) => Ok(Box::new(d) as Box<dyn VideoDecoder>),
+        Err(e) => {
+            logging::warn(format!("hardware decoder unavailable, using openh264: {e:#}"));
+            software_decoder(codec)
+        }
+    }))
 }
 
 pub struct LaneSession {
@@ -202,8 +260,9 @@ pub struct LaneSession {
 }
 
 impl LaneSession {
-    fn start(rt: &tokio::runtime::Handle, settings: &Settings, cfg: ClientConfig, wake: Wake) -> Self {
+    fn start(rt: &tokio::runtime::Handle, settings: &Settings, mut cfg: ClientConfig, wake: Wake) -> Self {
         register_class();
+        cfg.decoders = decoder_factory(settings);
         let host = cfg.expected_host.map(|fp| lanes_engine::trust::hex(&fp));
         let prefs = host.as_deref().map(|h| settings.host_prefs(h)).unwrap_or_default();
         let menu = MenuState {
@@ -327,6 +386,18 @@ impl LaneSession {
                                 tracking: false,
                                 panel: None,
                                 swallow_up: false,
+                                surface: gpu().and_then(|g| {
+                                    let a = client_rect(hwnd);
+                                    render::Surface::new(g, hwnd, a.width() as u32, a.height() as u32)
+                                        .map_err(|e| {
+                                            logging::warn(format!("lane {}: drawing with GDI: {e:#}", d.desktop))
+                                        })
+                                        .ok()
+                                }),
+                                present: match self.settings.client.pacing {
+                                    Pacing::LowestLatency => render::Present::Immediate,
+                                    Pacing::Smooth => render::Present::VSync,
+                                },
                             },
                         )
                     });
@@ -601,6 +672,15 @@ fn handle(v: &mut LaneWindow, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
 }
 
 fn paint(v: &mut LaneWindow, hwnd: HWND) {
+    if v.surface.is_some() {
+        match paint_d3d(v, hwnd) {
+            Ok(()) => return,
+            Err(e) => {
+                logging::warn(format!("lane {}: Direct3D drawing failed, using GDI: {e:#}", v.desktop));
+                v.surface = None;
+            }
+        }
+    }
     let started = Instant::now();
     let mut ps = PAINTSTRUCT::default();
     // SAFETY: BeginPaint/EndPaint are paired; the frame buffer stays locked while drawing.
@@ -621,7 +701,7 @@ fn paint(v: &mut LaneWindow, hwnd: HWND) {
         let frames = v.shared.frames.lock().expect("lock");
         let black = HBRUSH(GetStockObject(BLACK_BRUSH).0);
         match frames.get(&v.desktop).and_then(|s| s.1.as_ref()) {
-            Some(f) => {
+            Some(f) if f.data.len() >= (f.width * f.height * 4) as usize => {
                 v.frame_size = (f.width, f.height);
                 let dst = geometry::fit(f.width, f.height, area);
                 for bar in bars(area, dst) {
@@ -658,7 +738,7 @@ fn paint(v: &mut LaneWindow, hwnd: HWND) {
                     SRCCOPY,
                 );
             }
-            None => {
+            _ => {
                 FillRect(hdc, &RECT { left: area.left, top: area.top, right: area.right, bottom: area.bottom }, black);
             }
         }
@@ -683,6 +763,50 @@ fn paint(v: &mut LaneWindow, hwnd: HWND) {
             p.2 = sizes;
         }
     }
+}
+
+/// Draws the lane with Direct3D: the picture (scaled by the GPU), then the overlay with GDI on
+/// the back buffer, then presents.
+fn paint_d3d(v: &mut LaneWindow, hwnd: HWND) -> Result<()> {
+    let started = Instant::now();
+    let area = client_rect(hwnd);
+    let stats = v.shared.show_stats.load(Ordering::Relaxed).then(|| stats_box(&v.shared, v.button, area));
+    let panel = v.panel.map(|hover| (panel_layout(&v.shared, v.button, area), hover));
+    let (button, lit) = (v.button, v.hover || v.drag.is_some());
+    let shared = v.shared.clone();
+    let frames = shared.frames.lock().expect("lock");
+    let frame = frames.get(&v.desktop).and_then(|s| s.1.as_ref());
+    // A GPU picture may be padded (e.g. 1088 lines for 1080): the lane's size is the picture.
+    if let Some(f) = frame.filter(|f| f.native.is_none()) {
+        v.frame_size = (f.width, f.height);
+    }
+    let source = v.frame_size;
+    let dst = geometry::fit(source.0, source.1, area);
+    let present = v.present;
+    let surface = v.surface.as_mut().expect("checked by the caller");
+    surface.draw(area, frame, source, dst, present, |hdc| {
+        // SAFETY: a valid DC on the back buffer for the duration of the closure.
+        unsafe {
+            draw_button(hdc, button, lit);
+            if let Some((r, text)) = &stats {
+                draw_stats(hdc, *r, text);
+            }
+            if let Some(((r, items), hover)) = &panel {
+                draw_panel(hdc, *r, items, *hover);
+            }
+        }
+    })?;
+    let sizes = frame.map(|_| format!("{}x{} → {}x{}, Direct3D", source.0, source.1, area.width(), area.height()));
+    drop(frames);
+    // SAFETY: this thread's window; the frame was presented, nothing left to paint.
+    let _ = unsafe { ValidateRect(Some(hwnd), None) };
+    if let Some(sizes) = sizes {
+        let mut p = v.shared.paint.lock().expect("lock");
+        p.0 += started.elapsed().as_micros() as u64;
+        p.1 += 1;
+        p.2 = sizes;
+    }
+    Ok(())
 }
 
 /// Areas of `area` not covered by `video` (letterbox bars).
