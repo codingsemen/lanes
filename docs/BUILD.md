@@ -52,6 +52,13 @@ with a self-signed code-signing certificate ("Lanes Code Signing") from two repo
 those secrets and in a local backup outside the repo, never in git. Without the secrets the build is
 ad-hoc signed and macOS asks again after every update. Locally: `MACOS_SIGN_IDENTITY=<name or SHA-1>`.
 
+Building on the Mac you use Lanes on (no CI): `scripts/mac-build-local.sh` installs Rust if
+needed, builds, signs with the "Lanes Code Signing" certificate from the login keychain and puts
+the result into the Lanes.app in use, then starts it. The first time, pass the .p12 from the
+local backup (`scripts/mac-build-local.sh path/to/lanes.p12`): it's imported into the login
+keychain, never copied into the checkout. Local builds carry a `-local` version: they are never
+offered as updates, and a Mac running one isn't updated from the PC (run the script again instead).
+
 Without a Mac, the Mac code can still be type-checked from Linux: `cargo check -Zbuild-std
 --target aarch64-apple-darwin` with the C/C++ compiler replaced by a stub (nothing gets linked).
 
