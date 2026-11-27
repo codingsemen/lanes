@@ -25,6 +25,10 @@ const ELEMENT_MAIN: u32 = 0;
 const DEVICE_UID: u32 = fourcc(b"uid ");
 const DEVICE_STREAMS: u32 = fourcc(b"stm#");
 const PIXEL_BGRA: u32 = fourcc(b"BGRA");
+/// The device runs in some process (any app, or Lanes' own feed).
+const RUNNING_SOMEWHERE: u32 = fourcc(b"gone");
+/// The device runs in this process.
+const RUNNING_HERE: u32 = fourcc(b"goin");
 const UTF8: u32 = 0x0800_0100;
 
 #[repr(C)]
@@ -207,9 +211,17 @@ pub fn find() -> Option<(u32, u32)> {
 
 unsafe extern "C" fn queue_altered(_stream: u32, _token: *mut c_void, _refcon: *mut c_void) {}
 
+/// Whether the camera device runs somewhere / here (for finding out when apps use it).
+pub fn running(device: u32) -> (bool, bool) {
+    let get = |sel| property::<u32>(device, sel).first().copied().unwrap_or(0) != 0;
+    (get(RUNNING_SOMEWHERE), get(RUNNING_HERE))
+}
+
 pub struct ObsCamera {
     device: u32,
     stream: u32,
+    /// When the device's state was logged last.
+    logged: std::time::Instant,
     queue: Ref,
     format: Ref,
     pool: Ref,
@@ -247,7 +259,11 @@ impl ObsCamera {
                 &mut format,
             );
             let pool = pixel_buffer_pool();
-            let camera = Self { device, stream, queue, format, pool };
+            let (somewhere, here) = running(device);
+            lanes_core::logging::info(format!(
+                "camera: OBS Virtual Camera before feeding: running somewhere {somewhere}, here {here}"
+            ));
+            let camera = Self { device, stream, logged: std::time::Instant::now(), queue, format, pool };
             if format.is_null() || pool.is_null() {
                 bail!("can't make pictures for it");
             }
@@ -310,6 +326,16 @@ impl VideoSink for ObsCamera {
         let (w, h) = (frame.width as usize, frame.height as usize);
         if frame.data.len() < w * h * 4 {
             return;
+        }
+        if self.logged.elapsed() > std::time::Duration::from_secs(10) {
+            self.logged = std::time::Instant::now();
+            let (somewhere, here) = running(self.device);
+            // SAFETY: plain queue reads.
+            let (count, capacity) =
+                unsafe { (CMSimpleQueueGetCount(self.queue), CMSimpleQueueGetCapacity(self.queue)) };
+            lanes_core::logging::info(format!(
+                "camera: OBS Virtual Camera running somewhere {somewhere}, here {here}, queue {count}/{capacity}"
+            ));
         }
         // SAFETY: the pixel buffer is locked while written; the scale reads `frame.data`
         // (w×h BGRA) and writes inside the buffer; the sample buffer is handed to the queue (its

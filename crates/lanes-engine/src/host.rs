@@ -215,10 +215,10 @@ async fn standby_dialer(
                 let conn = match link {
                     Ok(c) => c,
                     Err(e) => {
-                        // Not reachable or not listening: next round. Logged once a minute at most.
+                        // Not reachable or not listening: next round. Logged every 10 s at most.
                         static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
                         let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
-                        if last.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
+                        if last.is_none_or(|t| t.elapsed() > Duration::from_secs(10)) {
                             *last = Some(std::time::Instant::now());
                             logging::info(format!("standby connection to {addr} failed: {e:#}"));
                         }
