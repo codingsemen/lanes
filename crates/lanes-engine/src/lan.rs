@@ -172,6 +172,10 @@ pub fn udp_socket(bind: SocketAddr, pin: bool) -> std::io::Result<socket2::Socke
     if pin {
         pin_to_lan(&s, &bind);
     }
+    // A keyframe arrives as a burst of hundreds of datagrams; the default buffers (64 KB on
+    // Windows) overflow and lose part of it. The system may grant less; that's fine.
+    let _ = s.set_recv_buffer_size(8 * 1024 * 1024);
+    let _ = s.set_send_buffer_size(8 * 1024 * 1024);
     Ok(s)
 }
 

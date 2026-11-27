@@ -8,7 +8,7 @@ use quinn::{IdleTimeout, RecvStream, SendStream, TransportConfig};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const ALPN: &[u8] = b"lanes/2";
 /// A connection a host opens to a PC that wants to view it but can't reach it (the host is
@@ -28,8 +28,43 @@ fn transport() -> Arc<TransportConfig> {
         // LAN: start with near-Ethernet packets instead of the internet-safe 1200 bytes.
         .initial_mtu(1400)
         .datagram_receive_buffer_size(Some(16 * 1024 * 1024))
-        .datagram_send_buffer_size(16 * 1024 * 1024);
+        .datagram_send_buffer_size(16 * 1024 * 1024)
+        .congestion_controller_factory(Arc::new(LanWindow));
     Arc::new(t)
+}
+
+/// Congestion control for a local network: a fixed, generous window.
+///
+/// Internet-style controllers start small and grow (slow start), shrink again after an idle
+/// pause or a burst loss, and start over after "persistent congestion". For a video stream on a
+/// LAN that shows up as a laggy picture after connecting that slowly gets better. The encoder's
+/// bitrate already bounds what is sent, and Lanes only talks to the local network.
+#[derive(Clone, Copy)]
+struct LanWindow;
+
+const LAN_WINDOW: u64 = 32 * 1024 * 1024;
+
+impl quinn::congestion::Controller for LanWindow {
+    fn on_congestion_event(&mut self, _now: Instant, _sent: Instant, _persistent: bool, _lost_bytes: u64) {}
+    fn on_mtu_update(&mut self, _new_mtu: u16) {}
+    fn window(&self) -> u64 {
+        LAN_WINDOW
+    }
+    fn clone_box(&self) -> Box<dyn quinn::congestion::Controller> {
+        Box::new(*self)
+    }
+    fn initial_window(&self) -> u64 {
+        LAN_WINDOW
+    }
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
+        self
+    }
+}
+
+impl quinn::congestion::ControllerFactory for LanWindow {
+    fn build(self: Arc<Self>, _now: Instant, _mtu: u16) -> Box<dyn quinn::congestion::Controller> {
+        Box::new(LanWindow)
+    }
 }
 
 pub fn server_config(identity: &Identity) -> Result<quinn::ServerConfig> {
