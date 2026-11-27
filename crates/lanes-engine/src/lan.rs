@@ -82,25 +82,55 @@ pub fn preferred_lan_ip() -> Option<Ipv4Addr> {
     }
 }
 
-/// The adapter Lanes talks to the local network through: a Wi-Fi/Ethernet card with a LAN
-/// address, never a VPN tunnel (utun/ipsec/ppp…). `(name, index, address)`.
-pub fn lan_interface() -> Option<(String, u32, Ipv4Addr)> {
-    const TUNNELS: [&str; 10] = ["utun", "ipsec", "ppp", "gif", "stf", "tun", "tap", "awdl", "llw", "bridge"];
+const TUNNELS: [&str; 10] = ["utun", "ipsec", "ppp", "gif", "stf", "tun", "tap", "awdl", "llw", "bridge"];
+
+fn is_tunnel(name: &str) -> bool {
+    TUNNELS.iter().any(|t| name.starts_with(t))
+}
+
+/// Network cards with a LAN address (no VPN tunnels), en0 first.
+fn lan_cards() -> Vec<(String, Ipv4Addr)> {
     let mut found: Vec<(String, Ipv4Addr)> = if_addrs::get_if_addrs()
         .unwrap_or_default()
         .into_iter()
         .filter_map(|i| match i.addr {
-            if_addrs::IfAddr::V4(v4) if v4.ip.is_private() && !TUNNELS.iter().any(|t| i.name.starts_with(t)) => {
-                Some((i.name, v4.ip))
-            }
+            if_addrs::IfAddr::V4(v4) if v4.ip.is_private() && !is_tunnel(&i.name) => Some((i.name, v4.ip)),
             _ => None,
         })
         .collect();
-    // en0 (built-in Wi-Fi / Ethernet) first.
     found.sort_by_key(|(name, _)| (!name.starts_with("en"), name.len(), name.clone()));
-    let (name, ip) = found.into_iter().next()?;
-    let index = interface_index(&name)?;
-    Some((name, index, ip))
+    found
+}
+
+/// The adapter the system uses for the local network (`route get`), macOS only.
+#[cfg(target_os = "macos")]
+pub fn route_interface(to: Ipv4Addr) -> Option<String> {
+    let out = std::process::Command::new("/sbin/route").args(["-n", "get", &to.to_string()]).output().ok()?;
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("interface:").map(|v| v.trim().to_string()))
+}
+
+/// The adapter Lanes uses for the local network, `(name, index, address)`: the one the system
+/// routes it through, or (if a VPN tunnel took that route) a Wi-Fi/Ethernet card on it.
+/// The flag says whether sockets have to be pinned to it (only when a tunnel took the route).
+pub fn lan_interface() -> Option<(String, u32, Ipv4Addr, bool)> {
+    let cards = lan_cards();
+    let (first_name, first_ip) = cards.first().cloned()?;
+    #[cfg(target_os = "macos")]
+    {
+        // A host on the first card's /24 stands for "the local network".
+        let probe = Ipv4Addr::from(u32::from(first_ip) & 0xFFFF_FF00 | 1);
+        if let Some(route) = route_interface(probe) {
+            if is_tunnel(&route) {
+                return Some((first_name.clone(), interface_index(&first_name)?, first_ip, true));
+            }
+            if let Some((name, ip)) = cards.iter().find(|(n, _)| *n == route) {
+                return Some((name.clone(), interface_index(name)?, *ip, false));
+            }
+        }
+    }
+    Some((first_name.clone(), interface_index(&first_name)?, first_ip, false))
 }
 
 #[cfg(unix)]
@@ -116,15 +146,16 @@ fn interface_index(_name: &str) -> Option<u32> {
     None
 }
 
-/// macOS: pins a socket on a wildcard address to the LAN adapter (`IP_BOUND_IF`). A VPN that
-/// routes the local network into its tunnel would otherwise send Lanes' replies there, so other
-/// PCs see this Mac but get no answer. Other systems: nothing to do.
+/// macOS: when a VPN tunnel took the route to the local network, pins a socket on a wildcard
+/// address to a Wi-Fi/Ethernet card on it (`IP_BOUND_IF`), so Lanes' replies don't vanish into
+/// the tunnel. With a normal route (or on other systems) nothing changes: pinning to one card
+/// would make the socket deaf to the others.
 pub fn pin_to_lan(socket: &socket2::Socket, bind: &SocketAddr) {
     if !bind.ip().is_unspecified() || !bind.is_ipv4() {
         return;
     }
     #[cfg(target_os = "macos")]
-    if let Some((name, index, _)) = lan_interface() {
+    if let Some((name, index, _, true)) = lan_interface() {
         match socket.bind_device_by_index_v4(std::num::NonZeroU32::new(index)) {
             Ok(()) => lanes_core::logging::info(format!("socket {bind} pinned to {name}")),
             Err(e) => lanes_core::logging::warn(format!("can't pin socket {bind} to {name}: {e}")),

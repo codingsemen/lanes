@@ -137,11 +137,14 @@ fn network_check(say: &mut dyn FnMut(String)) {
     let me = lanes_engine::trust::Identity::load_or_create(&lanes_core::store::data_dir()).ok().map(|i| i.fingerprint);
     let lan = lanes_engine::lan::lan_interface();
     match &lan {
-        Some((name, _, ip)) => say(format!("LAN adapter: {name} ({ip})")),
+        Some((name, _, ip, pinned)) => say(format!(
+            "LAN adapter: {name} ({ip}){}",
+            if *pinned { ", sockets pinned to it (a VPN took the route)" } else { "" }
+        )),
         None => say("LAN adapter: none found (no Wi-Fi/Ethernet with a local address)".to_string()),
     }
     #[cfg(target_os = "macos")]
-    if let Some((_, _, ip)) = &lan {
+    if let Some((_, _, ip, _)) = &lan {
         // Where the system sends traffic for the home network (a VPN may take it).
         let probe_ip = std::net::Ipv4Addr::from(u32::from(*ip) & 0xFFFF_FF00 | 1);
         let out = std::process::Command::new("/sbin/route").args(["-n", "get", &probe_ip.to_string()]).output();
@@ -167,11 +170,9 @@ fn network_check(say: &mut dyn FnMut(String)) {
     let name = format!("{} (network check)", controller::machine_name());
     let targets = Targets::Broadcast { port: DISCOVERY_PORT };
     // On a Mac, ask twice: as the system routes it, and pinned to the LAN adapter like Lanes does.
-    let runs: &[(bool, &str)] = if cfg!(target_os = "macos") {
-        &[(false, " (system route)"), (true, " (pinned to LAN adapter)")]
-    } else {
-        &[(true, "")]
-    };
+    let pinned = lan.as_ref().is_some_and(|l| l.3);
+    let runs: &[(bool, &str)] =
+        if pinned { &[(false, " (system route)"), (true, " (pinned to LAN adapter)")] } else { &[(true, "")] };
     for (pin, label) in runs {
         // Its own port: other PCs answer a query directly to whoever asked.
         let socket = match discovery::bind_with(std::net::SocketAddr::from(([0, 0, 0, 0], 0)), *pin) {
