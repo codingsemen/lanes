@@ -121,11 +121,15 @@ New ideas go to **Backlog**.
 - [ ] Test on the Mac: microphone without BlackHole through a Core Audio process tap (macOS
       14.2+) on Lanes' own (muted) playback, in a public aggregate device "Lanes Microphone"
       (built: Settings → Use "Lanes Microphone", Test tone). Unknown whether other apps may
-      record from a tap-backed device; needs the System Audio Recording permission
+      record from a tap-backed device; needs the System Audio Recording permission.
+      First result: worked in the first call (after macOS asked for the permission), silent from
+      the second call on; the Mac's log (now fetched during sessions too) should say why
 - [ ] Option: an Apple Developer account ($99/yr) would let Lanes ship its own signed mic and
       camera drivers in one install
 
 ## Backlog
+- Builds without GitHub's runners: `scripts/mac-build-local.sh` on the Mac; the Windows exe
+  cross-built from Linux. Local (`-local`) builds aren't offered as updates
 - Mac as viewer (lane windows on the Mac's displays); Mac menu bar item instead of the Dock
 - Mac: stable code-signing identity so macOS keeps the permissions across updates (ad-hoc
   signatures change with every build); Developer ID + notarization if it gets shared wider
