@@ -128,6 +128,8 @@ pub async fn run(
     let mut last_key_request: HashMap<u8, Instant> = HashMap::new();
     let mut ping = tokio::time::interval(Duration::from_secs(1));
     let (mut rx_bytes, mut rx_frames, mut window, mut rtt_ms) = (0usize, 0u32, Instant::now(), 0f32);
+    // The same numbers in the log every few seconds (the viewing side's view of the session).
+    let (mut log_bytes, mut log_frames, mut log_window, mut decoder_behind) = (0usize, 0u32, Instant::now(), 0u32);
 
     let ended = loop {
         tokio::select! {
@@ -148,6 +150,7 @@ pub async fn run(
                 if let Ok(Some(frame)) = r.push(&dg) {
                     rx_frames += 1;
                     if decoders[&desktop].try_send(frame).is_err() {
+                        decoder_behind += 1;
                         r.resync(); // decoder is behind: skip to the next keyframe
                     }
                 }
@@ -186,7 +189,20 @@ pub async fn run(
                     chunks_recovered: recovered,
                     decode_ms: decode_us.load(Ordering::Relaxed) as f32 / 1000.0,
                 });
+                (log_bytes, log_frames) = (log_bytes + rx_bytes, log_frames + rx_frames);
                 (rx_bytes, rx_frames, window) = (0, 0, Instant::now());
+                if log_window.elapsed() >= Duration::from_secs(5) {
+                    let secs = log_window.elapsed().as_secs_f32();
+                    logging::info(format!(
+                        "viewing: {:.0} fps per lane, {:.1} Mbit/s, decode {:.1} ms, round trip {:.1} ms, \
+                         frames lost {lost}, decoder behind {decoder_behind}",
+                        log_frames as f32 / secs / reassemblers.len().max(1) as f32,
+                        log_bytes as f32 * 8.0 / secs / 1e6,
+                        decode_us.load(Ordering::Relaxed) as f32 / 1000.0,
+                        rtt_ms,
+                    ));
+                    (log_bytes, log_frames, log_window, decoder_behind) = (0, 0, Instant::now(), 0);
+                }
             }
             _ = shutdown.changed() => if *shutdown.borrow() { break Ended::Local },
         }
