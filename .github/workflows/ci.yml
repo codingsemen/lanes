@@ -69,6 +69,26 @@ jobs:
       - name: Version
         run: ./scripts/ci-version.sh >> "$GITHUB_ENV"
 
+      # Proves the signing path works before the real certificate is involved: a throwaway
+      # certificate of the same kind signs a copy of a small binary, and its designated
+      # requirement must name the certificate (not a per-build cdhash).
+      - name: Signing self-test (throwaway certificate)
+        run: |
+          ossl="$(brew --prefix openssl@3)/bin/openssl" # same OpenSSL 3 kind of .p12 as the real one
+          d="$RUNNER_TEMP/selftest"; mkdir -p "$d"
+          $ossl req -x509 -newkey rsa:2048 -keyout "$d/key.pem" -out "$d/cert.pem" -days 2 -nodes \
+            -subj "/CN=Lanes Code Signing" -addext "keyUsage=critical,digitalSignature" \
+            -addext "extendedKeyUsage=critical,codeSigning" -addext "basicConstraints=critical,CA:false"
+          $ossl pkcs12 -export -legacy -inkey "$d/key.pem" -in "$d/cert.pem" -name "Lanes Code Signing" \
+            -out "$d/test.p12" -passout pass:selftest
+          eval "$(./scripts/macos-signing-keychain.sh "$d/test.p12" selftest "$d/test.keychain-db" | sed 's/^/export /')"
+          cp /bin/echo "$d/probe"
+          codesign --force --sign "$MACOS_SIGN_IDENTITY" --keychain "$MACOS_SIGN_KEYCHAIN" --identifier io.github.codingsemen.lanes "$d/probe"
+          codesign --display --requirements - "$d/probe" 2>&1 | tee "$d/req.txt"
+          grep -q 'certificate leaf' "$d/req.txt"
+          security delete-keychain "$MACOS_SIGN_KEYCHAIN"
+          sudo security remove-trusted-cert -d "$d/test.keychain-db.pem" || true
+
       # One fixed certificate (repo secrets) keeps macOS's permissions for Lanes across builds;
       # an ad-hoc signature is new with every build, and macOS asks again each time.
       - name: Signing certificate
@@ -80,22 +100,9 @@ jobs:
             echo "::warning::No MACOS_CERT_P12 secret: ad-hoc signature, macOS will ask for its permissions again"
             exit 0
           fi
-          kc="$RUNNER_TEMP/lanes.keychain-db"
-          security create-keychain -p ci "$kc"
-          security set-keychain-settings -lut 3600 "$kc"
-          security unlock-keychain -p ci "$kc"
           echo "$MACOS_CERT_P12" | base64 --decode > "$RUNNER_TEMP/lanes.p12"
-          security import "$RUNNER_TEMP/lanes.p12" -k "$kc" -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
+          ./scripts/macos-signing-keychain.sh "$RUNNER_TEMP/lanes.p12" "$MACOS_CERT_PASSWORD" "$RUNNER_TEMP/lanes.keychain-db" >> "$GITHUB_ENV"
           rm "$RUNNER_TEMP/lanes.p12"
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k ci "$kc" >/dev/null
-          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
-          security find-certificate -c "Lanes Code Signing" -p "$kc" > "$RUNNER_TEMP/lanes.pem"
-          sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "$RUNNER_TEMP/lanes.pem" \
-            || echo "::warning::couldn't mark the certificate as trusted on the runner"
-          security find-identity -p codesigning "$kc"
-          id="$(security find-identity -p codesigning "$kc" | awk '/"Lanes Code Signing"/ {print $2; exit}')"
-          echo "MACOS_SIGN_IDENTITY=$id" >> "$GITHUB_ENV"
-          echo "MACOS_SIGN_KEYCHAIN=$kc" >> "$GITHUB_ENV"
 
       - run: ./scripts/build-macos-app.sh
       - name: Smoke test
