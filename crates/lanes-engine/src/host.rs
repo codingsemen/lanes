@@ -157,11 +157,14 @@ async fn keep_standby(
     let remote = conn.remote_address();
     logging::info(format!("standby connection from {} ({remote})", trust::short_fingerprint(&peer)));
     registry.lock().expect("lock").insert(peer, conn.clone());
+    // Each stream is served on its own: an update or log request isn't held up by a session.
     while let Ok((send, recv)) = conn.accept_bi().await {
-        let (cfg, platform, current) = (cfg.clone(), platform.clone(), current.clone());
-        if let Err(e) = serve_stream(conn.clone(), send, recv, cfg, platform, current).await {
-            logging::warn(format!("session over standby connection from {remote} ended: {e:#}"));
-        }
+        let (conn, cfg, platform, current) = (conn.clone(), cfg.clone(), platform.clone(), current.clone());
+        tokio::spawn(async move {
+            if let Err(e) = serve_stream(conn, send, recv, cfg, platform, current).await {
+                logging::warn(format!("session over standby connection from {remote} ended: {e:#}"));
+            }
+        });
     }
     let mut r = registry.lock().expect("lock");
     if r.get(&peer).is_some_and(|c| c.stable_id() == conn.stable_id()) {
@@ -246,11 +249,14 @@ async fn standby_dialer(
                 logging::info(format!("standby connection open to {} ({addr})", trust::short_fingerprint(&fp)));
                 links.lock().expect("lock").insert(fp, conn.clone());
                 // Each session the PC starts arrives as a new stream on this connection.
+                // Served on their own, like `keep_standby`.
                 while let Ok((send, recv)) = conn.accept_bi().await {
-                    let (cfg, platform, current) = (cfg.clone(), platform.clone(), current.clone());
-                    if let Err(e) = serve_stream(conn.clone(), send, recv, cfg, platform, current).await {
-                        logging::warn(format!("session over standby connection to {addr} ended: {e:#}"));
-                    }
+                    let (conn, cfg, platform, current) = (conn.clone(), cfg.clone(), platform.clone(), current.clone());
+                    tokio::spawn(async move {
+                        if let Err(e) = serve_stream(conn, send, recv, cfg, platform, current).await {
+                            logging::warn(format!("session over standby connection to {addr} ended: {e:#}"));
+                        }
+                    });
                 }
             });
         }

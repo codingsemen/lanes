@@ -1,7 +1,7 @@
-//! Installs a newer Lanes.app a paired PC handed over (see `lanes_engine::update`): unpacks it
-//! next to the running app, checks it's newer and signed by the same certificate as this one
-//! (macOS keeps Lanes' permissions only for that signature, and nothing else gets installed),
-//! moves the running app to the Bin and puts the new one in its place. The caller restarts.
+//! Installs a newer Lanes.app a paired PC handed over (see `lanes_engine::update`): unpacks it,
+//! checks it's newer and signed by the same certificate as this one (macOS keeps Lanes'
+//! permissions only for that signature, and nothing else gets installed), moves the running
+//! app's insides to the Bin and puts the new ones in their place. The caller restarts.
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use lanes_engine::update::is_newer;
@@ -31,13 +31,17 @@ fn bundle_version(app: &Path) -> Result<String> {
 }
 
 /// Installs `zip` (a zipped Lanes.app) over the running app. Returns the installed version.
+///
+/// Unpacked in Lanes' cache folder; then only the inside of the running bundle (`Contents`) is
+/// swapped: macOS lets an app change itself, while making or replacing other entries in
+/// /Applications needs a permission Lanes doesn't have ("App Management").
 pub fn install(zip: &Path) -> Result<String> {
     let running = super::firewall::app_path().filter(|p| p.extension().is_some_and(|e| e == "app"));
     let running = running.ok_or_else(|| anyhow!("Lanes isn't running from Lanes.app"))?;
-    let parent = running.parent().ok_or_else(|| anyhow!("no folder around {}", running.display()))?;
-    let work = parent.join(".Lanes-update");
+    let home = PathBuf::from(std::env::var_os("HOME").ok_or_else(|| anyhow!("no home folder"))?);
+    let work = home.join("Library/Caches/Lanes/update");
     let _ = std::fs::remove_dir_all(&work);
-    std::fs::create_dir_all(&work).with_context(|| format!("can't write to {}", parent.display()))?;
+    std::fs::create_dir_all(&work).with_context(|| format!("can't write to {}", work.display()))?;
     let result = (|| {
         run("/usr/bin/ditto", &["-x", "-k", &zip.to_string_lossy(), &work.to_string_lossy()])?;
         let new = work.join("Lanes.app");
@@ -54,10 +58,13 @@ pub fn install(zip: &Path) -> Result<String> {
             bail!("the download is signed differently ({theirs}) than this Lanes ({mine})");
         }
         let trash = trash_path(&running, current)?;
-        std::fs::rename(&running, &trash).with_context(|| format!("can't move {} to the Bin", running.display()))?;
-        if let Err(e) = std::fs::rename(&new, &running) {
-            let _ = std::fs::rename(&trash, &running); // put the old one back
-            return Err(e).with_context(|| format!("can't put the new Lanes at {}", running.display()));
+        std::fs::create_dir_all(&trash)?;
+        let (old_contents, new_contents) = (running.join("Contents"), new.join("Contents"));
+        std::fs::rename(&old_contents, trash.join("Contents"))
+            .with_context(|| format!("can't move {} to the Bin", old_contents.display()))?;
+        if let Err(e) = std::fs::rename(&new_contents, &old_contents) {
+            let _ = std::fs::rename(trash.join("Contents"), &old_contents); // put the old one back
+            return Err(e).with_context(|| format!("can't put the new Lanes into {}", running.display()));
         }
         lanes_core::logging::info(format!("update: installed {version} (the old one is in the Bin)"));
         Ok(version)

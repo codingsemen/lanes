@@ -229,7 +229,13 @@ fn stream_running(stream: u32) -> Option<(bool, bool)> {
     Some((get(RUNNING_SOMEWHERE)?, get(RUNNING_HERE).unwrap_or(false)))
 }
 
+/// The newest feed: an older one (a session ending while the next starts) doesn't stop the
+/// stream the newer one runs on.
+static NEWEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub struct ObsCamera {
+    /// This feed's number (see `NEWEST`).
+    feed: u64,
     device: u32,
     stream: u32,
     /// The stream apps read (for finding out whether one does).
@@ -278,12 +284,14 @@ impl ObsCamera {
                 "camera: OBS Virtual Camera before feeding: running somewhere {somewhere}, here {here}"
             ));
             let source = property::<u32>(device, DEVICE_STREAMS).first().copied();
-            let camera = Self { device, stream, source, logged: std::time::Instant::now(), queue, format, pool };
+            let feed = NEWEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            let camera = Self { feed, device, stream, source, logged: std::time::Instant::now(), queue, format, pool };
             if format.is_null() || pool.is_null() {
                 bail!("can't make pictures for it");
             }
             let err = CMIODeviceStartStream(device, stream);
-            if err != 0 {
+            // Already running from this process (the previous session's feed): carry on with it.
+            if err != 0 && !running(device).1 {
                 bail!("didn't start ({err})");
             }
             lanes_core::logging::info("camera: feeding OBS Virtual Camera");
@@ -406,7 +414,9 @@ impl Drop for ObsCamera {
     fn drop(&mut self) {
         // SAFETY: stops the stream started in `open` and releases what it made.
         unsafe {
-            CMIODeviceStopStream(self.device, self.stream);
+            if NEWEST.load(std::sync::atomic::Ordering::Relaxed) == self.feed {
+                CMIODeviceStopStream(self.device, self.stream);
+            }
             for r in [self.format, self.pool, self.queue] {
                 if !r.is_null() {
                     CFRelease(r);

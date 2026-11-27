@@ -130,21 +130,28 @@ pub async fn run(
                 Err(e) => return sink.on_notice(&format!("desktop {desktop}: {e:#}")),
             };
             logging::info(format!("lane {desktop}: decoding {} with {}", codec.name(), dec.name()));
-            let mut failures = 0;
+            // Failures in the last 10 s: a decoder that fails again and again (even with good
+            // pictures in between, e.g. every frame after each keyframe) is replaced by openh264.
+            let (mut failures, mut since, mut switched) = (0u32, Instant::now(), false);
             for unit in rx {
                 let t = Instant::now();
                 match dec.decode(&unit.data) {
                     Ok(Some(frame)) => {
-                        failures = 0;
                         decode_us.store(t.elapsed().as_micros() as u64, Ordering::Relaxed);
                         sink.on_frame(desktop, frame);
                     }
                     Ok(None) => {}
                     Err(e) => {
                         flag.store(true, Ordering::Relaxed);
+                        if since.elapsed() > Duration::from_secs(10) {
+                            (failures, since) = (0, Instant::now());
+                        }
                         failures += 1;
-                        // A hardware decoder that keeps failing: openh264 instead (H.264 only).
-                        if failures == 5
+                        if failures == 1 {
+                            logging::warn(format!("lane {desktop}: {} failed: {e:#}", dec.name()));
+                        }
+                        if failures >= 5
+                            && !switched
                             && factory.is_some()
                             && let Ok(soft) = software_decoder(codec)
                         {
@@ -152,7 +159,7 @@ pub async fn run(
                                 "lane {desktop}: {} keeps failing ({e:#}); using openh264",
                                 dec.name()
                             ));
-                            dec = soft;
+                            (dec, switched) = (soft, true);
                         }
                     }
                 }
@@ -170,11 +177,28 @@ pub async fn run(
     }
     if let Some(make) = cfg.camera.clone() {
         let (conn, stop, sink) = (conn.clone(), mic_stop.clone(), sink.clone());
+        // A camera that fails or is taken by another app (or by the previous session, still
+        // letting go of it) is tried again every 2 s for as long as the session runs.
         threads.push(std::thread::Builder::new().name("camera-send".into()).spawn(move || {
-            let sent = make().and_then(|camera| send_camera(&conn, camera, stream_tag, &stop));
-            if let Err(e) = sent {
-                logging::warn(format!("camera: {e:#}"));
-                sink.on_notice(&format!("Camera: {e:#}"));
+            let mut told: Option<String> = None;
+            while !stop.load(Ordering::Relaxed) && conn.close_reason().is_none() {
+                match make().and_then(|camera| send_camera(&conn, camera, stream_tag, &stop)) {
+                    Ok(()) => break,
+                    Err(e) => {
+                        let text = format!("{e:#}");
+                        if told.as_ref() != Some(&text) {
+                            logging::warn(format!("camera: {text} (trying again)"));
+                            sink.on_notice(&format!("Camera: {text} (trying again)"));
+                            told = Some(text);
+                        }
+                        for _ in 0..20 {
+                            if stop.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                    }
+                }
             }
         })?);
     }
@@ -199,6 +223,7 @@ pub async fn run(
     let (mut rx_bytes, mut rx_frames, mut window, mut rtt_ms) = (0usize, 0u32, Instant::now(), 0f32);
     // The same numbers in the log every few seconds (the viewing side's view of the session).
     let (mut log_bytes, mut log_window, mut decoder_behind) = (0usize, Instant::now(), 0u32);
+    let mut key_requests = 0u32;
     let mut lane_frames: HashMap<u8, u32> = HashMap::new();
     let mut host_stats: HashMap<u8, lanes_proto::msg::StreamStats> = HashMap::new();
 
@@ -239,6 +264,7 @@ pub async fn run(
                     if due {
                         last_key_request.insert(desktop, Instant::now());
                         write_msg(&mut send, &ClientMsg::RequestKeyframe { desktop }).await?;
+                        key_requests += 1;
                     } else {
                         r.resync(); // keep the request pending until it may be sent
                     }
@@ -299,13 +325,13 @@ pub async fn run(
                         })
                         .collect();
                     logging::info(format!(
-                        "viewing: {}; {:.1} Mbit/s, decode {:.1} ms, round trip {:.1} ms, frames lost {lost}, decoder behind {decoder_behind}",
+                        "viewing: {}; {:.1} Mbit/s, decode {:.1} ms, round trip {:.1} ms, frames lost {lost}, decoder behind {decoder_behind}, keyframes asked {key_requests}",
                         per_lane.join("; "),
                         log_bytes as f32 * 8.0 / secs / 1e6,
                         decode_us.load(Ordering::Relaxed) as f32 / 1000.0,
                         rtt_ms,
                     ));
-                    (log_bytes, log_window, decoder_behind) = (0, Instant::now(), 0);
+                    (log_bytes, log_window, decoder_behind, key_requests) = (0, Instant::now(), 0, 0);
                     lane_frames.clear();
                 }
             }
