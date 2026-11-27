@@ -26,6 +26,8 @@ pub struct LanesApp {
     quitting: bool,
     /// "Check this PC": report lines so far and whether it's finished.
     check: Option<CheckState>,
+    /// Newest pairing request the window was brought forward for.
+    surfaced_request: Option<u64>,
     #[cfg(target_os = "macos")]
     mac_status: Option<(
         std::time::Instant,
@@ -52,6 +54,7 @@ impl LanesApp {
             hidden: false,
             quitting: false,
             check: None,
+            surfaced_request: None,
             #[cfg(target_os = "macos")]
             mac_status: None,
             #[cfg(target_os = "macos")]
@@ -88,9 +91,13 @@ impl eframe::App for LanesApp {
                 tray.set_status(&name, sharing);
             }
         }
-        // Someone wants to connect while we're in the tray: come forward.
-        if self.hidden && !self.ctl.incoming().is_empty() {
+        // Someone wants to connect: come forward (from the tray, the Dock or behind other
+        // windows), once per request, so the Allow prompt is seen.
+        let newest = self.ctl.incoming().iter().map(|r| r.id).max();
+        if newest.is_some_and(|id| self.surfaced_request.is_none_or(|seen| id > seen)) {
+            self.surfaced_request = newest;
             self.show_window(ctx);
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical));
         }
         ctx.request_repaint_after(Duration::from_millis(500));
     }
