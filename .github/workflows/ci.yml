@@ -73,6 +73,7 @@ jobs:
       # certificate of the same kind signs a copy of a small binary, and its designated
       # requirement must name the certificate (not a per-build cdhash).
       - name: Signing self-test (throwaway certificate)
+        timeout-minutes: 3
         run: |
           ossl="$(brew --prefix openssl@3)/bin/openssl" # same OpenSSL 3 kind of .p12 as the real one
           d="$RUNNER_TEMP/selftest"; mkdir -p "$d"
@@ -86,12 +87,13 @@ jobs:
           codesign --force --sign "$MACOS_SIGN_IDENTITY" --keychain "$MACOS_SIGN_KEYCHAIN" --identifier io.github.codingsemen.lanes "$d/probe"
           codesign --display --requirements - "$d/probe" 2>&1 | tee "$d/req.txt"
           grep -q 'certificate leaf' "$d/req.txt"
+          codesign --verify --verbose "$d/probe"
           security delete-keychain "$MACOS_SIGN_KEYCHAIN"
-          sudo security remove-trusted-cert -d "$d/test.keychain-db.pem" || true
 
       # One fixed certificate (repo secrets) keeps macOS's permissions for Lanes across builds;
       # an ad-hoc signature is new with every build, and macOS asks again each time.
       - name: Signing certificate
+        timeout-minutes: 3
         env:
           MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
           MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
