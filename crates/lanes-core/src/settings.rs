@@ -197,7 +197,7 @@ pub struct ClientSettings {
     pub sound: bool,
     /// Send this PC's microphone to the PC being viewed (it plays it into a virtual microphone).
     pub mic: bool,
-    /// Send this PC's camera to the PC being viewed (a Mac offers it to NDI Virtual Input).
+    /// Send this PC's camera to the PC being viewed (a Mac shows it as OBS Virtual Camera).
     pub camera: bool,
     /// Which microphone to send (its name; empty: the system's default).
     pub mic_device: String,

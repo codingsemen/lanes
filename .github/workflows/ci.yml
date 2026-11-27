@@ -66,23 +66,6 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
 
-      # The camera goes to NDI Virtual Input through the NDI runtime, which users install (Lanes
-      # loads it at run time). Here: install it and check that a source made by Lanes is found.
-      - name: NDI runtime and camera source (informational)
-        continue-on-error: true
-        timeout-minutes: 6
-        run: |
-          d="$RUNNER_TEMP/ndi"; mkdir -p "$d"
-          curl -fsSL -o "$d/download" https://ndi.link/NDIRedistV6Apple
-          file "$d/download"
-          case "$(file -b "$d/download")" in
-            *xar*) mv "$d/download" "$d/ndi.pkg"; sudo installer -pkg "$d/ndi.pkg" -target / ;;
-            *) hdiutil attach -nobrowse -mountpoint "$d/mnt" "$d/download"
-               pkg="$(find "$d/mnt" -name '*.pkg' | head -1)"; sudo installer -pkg "$pkg" -target / ;;
-          esac
-          ls -la /usr/local/lib/libndi* "/Library/NDI SDK for Apple/lib/macOS" 2>/dev/null || true
-          LANES_REQUIRE_NDI=1 cargo test -p lanes ndi -- --nocapture
-
       # "Lanes Microphone" (an audio tap on Lanes' own sound, no driver): made and recorded from
       # here if the runner allows it (System Audio Recording); informational.
       - name: Lanes Microphone (informational)

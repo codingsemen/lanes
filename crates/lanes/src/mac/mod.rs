@@ -3,12 +3,12 @@
 
 pub mod audio;
 pub mod blackhole;
-pub mod camera;
 pub mod capture;
 pub mod encode;
 pub mod firewall;
 pub mod input;
 pub mod obs_camera;
+pub mod obs_install;
 pub mod permissions;
 pub mod screens;
 pub mod tap_mic;

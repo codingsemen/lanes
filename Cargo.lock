@@ -1683,7 +1683,6 @@ dependencies = [
  "if-addrs",
  "lanes-core",
  "lanes-engine",
- "libloading 0.8.9",
  "objc2 0.6.5",
  "objc2-core-audio-types",
  "objc2-core-foundation",

@@ -95,23 +95,12 @@ impl HostPlatform for MacPlatform {
         Ok(Box::new(super::blackhole::BlackHoleMic::open()?))
     }
 
-    /// OBS Virtual Camera if it's there, else NDI (for NDI Virtual Input); why OBS didn't take
-    /// it is passed on to the viewer.
-    fn camera(&self, from: &str) -> Result<Box<dyn lanes_engine::media::VideoSink>> {
-        let obs_error = match super::obs_camera::ObsCamera::open() {
-            Ok(c) => return Ok(Box::new(c)),
-            Err(e) => {
-                lanes_core::logging::warn(format!("camera: {e:#}; trying NDI"));
-                e
-            }
-        };
-        match super::camera::NdiCamera::open(from) {
-            Ok(mut c) => {
-                c.note = Some(format!("OBS Virtual Camera: {obs_error:#}"));
-                Ok(Box::new(c))
-            }
-            Err(e) => Err(anyhow::anyhow!("OBS Virtual Camera: {obs_error:#}; NDI: {e:#}")),
-        }
+    /// Into OBS Virtual Camera; why it can't is passed on to the viewer.
+    fn camera(&self, _from: &str) -> Result<Box<dyn lanes_engine::media::VideoSink>> {
+        let camera = super::obs_camera::ObsCamera::open().map_err(|e| {
+            anyhow::anyhow!("OBS Virtual Camera {e:#}. On the Mac: Lanes → Settings → Camera from your PC")
+        })?;
+        Ok(Box::new(camera))
     }
 
     /// VideoToolbox (the Mac's media engine) unless software is asked for; if it can't do the

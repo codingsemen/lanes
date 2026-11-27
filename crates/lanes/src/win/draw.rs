@@ -24,7 +24,11 @@ fn startup() {
 }
 
 fn argb(c: COLORREF) -> u32 {
-    0xFF00_0000 | (c.0 & 0xFF) << 16 | (c.0 >> 8 & 0xFF) << 8 | (c.0 >> 16 & 0xFF)
+    argb_alpha(c, 0xFF)
+}
+
+fn argb_alpha(c: COLORREF, alpha: u8) -> u32 {
+    (alpha as u32) << 24 | (c.0 & 0xFF) << 16 | (c.0 >> 8 & 0xFF) << 8 | (c.0 >> 16 & 0xFF)
 }
 
 /// GDI+ drawing on a device context, anti-aliased.
@@ -51,6 +55,11 @@ impl Canvas {
     /// A rectangle with rounded corners (`radius` up to half the shorter side: a pill), filled and
     /// optionally outlined.
     pub fn rounded(&self, r: Rect, radius: i32, fill: COLORREF, border: Option<COLORREF>) {
+        self.rounded_alpha(r, radius, fill, 0xFF, border);
+    }
+
+    /// Like `rounded`, the fill see-through by `alpha` (0 clear … 255 solid).
+    pub fn rounded_alpha(&self, r: Rect, radius: i32, fill: COLORREF, alpha: u8, border: Option<COLORREF>) {
         let (x, y, w, h) = (r.left as f32, r.top as f32, r.width() as f32, r.height() as f32);
         if w <= 0.0 || h <= 0.0 {
             return;
@@ -69,7 +78,7 @@ impl Canvas {
             GdipAddPathArc(path, x, y + h - d, d, d, 90.0, 90.0);
             GdipClosePathFigure(path);
             let mut brush = std::ptr::null_mut();
-            GdipCreateSolidFill(argb(fill), &mut brush);
+            GdipCreateSolidFill(argb_alpha(fill, alpha), &mut brush);
             GdipFillPath(self.0, brush as *mut GpBrush, path);
             GdipDeleteBrush(brush as *mut GpBrush);
             if let Some(b) = border {

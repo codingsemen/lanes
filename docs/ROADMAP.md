@@ -108,14 +108,15 @@ New ideas go to **Backlog**.
       package through Homebrew with one password prompt, or links their page). An own Audio
       Server plug-in would need an Apple Developer ID (current macOS rejects ad-hoc HAL plug-ins)
 - [ ] Echo cancellation for the microphone (today: use a headset)
-- [x] Camera from the viewing PC to a Mac: Media Foundation capture (up to 720p), H.264 over the
-      session (keyframe every second), decoded on the Mac, then
-      - into "OBS Virtual Camera" when OBS is installed: its camera extension's sink stream takes
-        pictures from any app (as OBS feeds it); OBS needn't run. Not an official OBS interface
-      - else the NDI® source "Lanes Camera" for NDI Virtual Input (free NDI Tools). Lanes loads
-        the NDI runtime the user installed (nothing bundled)
-      An own Camera Extension would need an Apple Developer ID
-- [ ] Camera choice (several cameras), resolution choice; send the camera without viewing
+- [x] Camera from the viewing PC to a Mac: Media Foundation capture (720p/1080p/4K), H.264 over
+      the session (keyframe every second), decoded on the Mac and fed into "OBS Virtual Camera"
+      (OBS's camera extension takes pictures from any app, as OBS feeds it; OBS needn't run).
+      Lanes installs OBS with Homebrew and starts its virtual camera once. Not an official OBS
+      interface. NDI was tried and dropped (big install, restart, more than needed)
+- [ ] Camera only while a Mac app uses it (the Mac's log now notes OBS camera use; then a
+      "camera wanted" message tells the PC to start or stop it)
+- [x] Camera and microphone choice, camera size, microphone level and camera preview in Settings
+- [ ] Send the camera without viewing
 - [ ] Microphone clock drift: adjust the playback rate slowly instead of trimming the buffer
 - [ ] Test on the Mac: microphone without BlackHole through a Core Audio process tap (macOS
       14.2+) on Lanes' own (muted) playback, in a public aggregate device "Lanes Microphone"

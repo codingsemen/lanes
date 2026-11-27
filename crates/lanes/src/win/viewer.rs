@@ -35,10 +35,10 @@ use tokio::sync::{mpsc, watch};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLACK_BRUSH, BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
-    COLORONCOLOR, CreateFontW, CreatePen, CreateSolidBrush, DEFAULT_CHARSET, DIB_RGB_COLORS, DeleteObject, EndPaint,
+    COLORONCOLOR, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET, DIB_RGB_COLORS, DeleteObject, EndPaint,
     ExcludeClipRect, FW_SEMIBOLD, FillRect, GetStockObject, GetTextExtentPoint32W, HALFTONE, HBRUSH, HDC, HGDIOBJ,
-    InvalidateRect, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, RoundRect, SRCCOPY, SelectClipRgn, SelectObject,
-    SetBkMode, SetBrushOrgEx, SetStretchBltMode, SetTextColor, StretchDIBits, TRANSPARENT, TextOutW, ValidateRect,
+    InvalidateRect, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY, SelectClipRgn, SelectObject, SetBkMode, SetBrushOrgEx,
+    SetStretchBltMode, SetTextColor, StretchDIBits, TRANSPARENT, TextOutW, ValidateRect,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -178,6 +178,8 @@ struct LaneWindow {
     /// The overlay button, in client coordinates.
     button: Rect,
     hover: bool,
+    /// The pointer touched the top edge: the stats bar shows until it moves away.
+    top_hover: bool,
     drag: Option<Drag>,
     /// Asked Windows for WM_MOUSELEAVE.
     tracking: bool,
@@ -440,6 +442,7 @@ impl LaneSession {
                                 frame_size: (d.width, d.height),
                                 button: Rect::new(BUTTON_MARGIN, BUTTON_MARGIN, BUTTON, BUTTON),
                                 hover: false,
+                                top_hover: false,
                                 drag: None,
                                 tracking: false,
                                 panel: None,
@@ -738,6 +741,12 @@ fn handle(v: &mut LaneWindow, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                     return Some(LRESULT(0));
                 }
             }
+            // The stats bar: shown while the pointer is at the top edge (and a little below).
+            let top = if v.top_hover { y < STATS_BAR_LEAVE } else { y <= 1 };
+            if top != v.top_hover {
+                v.top_hover = top;
+                invalidate(hwnd, Rect::new(0, 0, client_rect(hwnd).width(), STATS_BAR_LEAVE));
+            }
             if !over {
                 send(move_to(x, y));
             }
@@ -748,6 +757,10 @@ fn handle(v: &mut LaneWindow, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
             if v.hover {
                 v.hover = false;
                 invalidate(hwnd, v.button);
+            }
+            if v.top_hover {
+                v.top_hover = false;
+                invalidate(hwnd, Rect::new(0, 0, client_rect(hwnd).width(), STATS_BAR_LEAVE));
             }
             Some(LRESULT(0))
         }
@@ -864,7 +877,8 @@ fn paint(v: &mut LaneWindow, hwnd: HWND) {
         let hdc = BeginPaint(hwnd, &mut ps);
         let area = client_rect(hwnd);
         // The overlay is drawn last; keep the picture out of its area so it doesn't flicker.
-        let stats = v.shared.show_stats.load(Ordering::Relaxed).then(|| stats_box(&v.shared, v.button, area));
+        let stats = (v.shared.show_stats.load(Ordering::Relaxed) || v.top_hover)
+            .then(|| stats_box(&v.shared, v.desktop, v.frame_size, area));
         let panel = v.panel.map(|hover| (panel_layout(&v.shared, v.button, area, v.fullscreen), hover));
         let b = v.button;
         ExcludeClipRect(hdc, b.left, b.top, b.right, b.bottom);
@@ -946,7 +960,8 @@ fn paint(v: &mut LaneWindow, hwnd: HWND) {
 fn paint_d3d(v: &mut LaneWindow, hwnd: HWND) -> Result<()> {
     let started = Instant::now();
     let area = client_rect(hwnd);
-    let stats = v.shared.show_stats.load(Ordering::Relaxed).then(|| stats_box(&v.shared, v.button, area));
+    let stats = (v.shared.show_stats.load(Ordering::Relaxed) || v.top_hover)
+        .then(|| stats_box(&v.shared, v.desktop, v.frame_size, area));
     let panel = v.panel.map(|hover| (panel_layout(&v.shared, v.button, area, v.fullscreen), hover));
     let (button, lit) = (v.button, v.hover || v.drag.is_some());
     let shared = v.shared.clone();
@@ -1036,31 +1051,35 @@ unsafe fn draw_button(hdc: HDC, r: Rect, lit: bool) {
 }
 
 /// Where the stats line goes (next to the button, inside the window) and what it says.
-fn stats_box(shared: &Shared, button: Rect, area: Rect) -> (Rect, String) {
+/// The stats bar goes away once the pointer is this far below the top edge.
+const STATS_BAR_LEAVE: i32 = 56;
+
+/// The stats bar: centred at the top of the lane.
+fn stats_box(shared: &Shared, desktop: u8, frame: (u32, u32), area: Rect) -> (Rect, String) {
     let s = *shared.stats.lock().expect("lock");
-    let mut text = format!("{:.0} fps · {:.1} ms · decode {:.1} ms", s.fps, s.rtt_ms, s.decode_ms);
+    let mut text =
+        format!("Lane {desktop} · {}×{} · {:.0} fps · round trip {:.1} ms", frame.0, frame.1, s.fps, s.rtt_ms);
     if s.encode_ms > 0.0 {
         text += &format!(" · encode {:.1} ms", s.encode_ms);
     }
-    text += &format!(" · {:.1} Mbit/s", s.kbps / 1000.0);
-    let width = text.chars().count() as i32 * 7 + 24;
-    let mut left = button.right + 8;
-    if left + width > area.right {
-        left = (button.left - 8 - width).max(0);
+    text += &format!(" · decode {:.1} ms · {:.1} Mbit/s", s.decode_ms, s.kbps / 1000.0);
+    if s.frames_lost > 0 {
+        text += &format!(" · {} lost", s.frames_lost);
     }
-    (Rect::new(left, button.top + 4, width, BUTTON - 8), text)
+    let width = (text.chars().count() as i32 * 7 + 32).min(area.width());
+    (Rect::new(area.left + (area.width() - width) / 2, area.top + 8, width, 30), text)
 }
 
+/// A see-through dark pill with the numbers.
+///
 /// # Safety
 /// `hdc` must be a valid device context.
 unsafe fn draw_stats(hdc: HDC, r: Rect, text: &str) {
-    // SAFETY: objects are selected, used and deleted within this function.
+    // SAFETY: the canvas lives within this call; GDI objects are selected, used and deleted here.
     unsafe {
-        let brush = CreateSolidBrush(rgb(0x12, 0x17, 0x22));
-        let pen = CreatePen(PS_SOLID, 1, rgb(0x27, 0x30, 0x43));
-        let old_brush = SelectObject(hdc, HGDIOBJ(brush.0));
-        let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
-        let _ = RoundRect(hdc, r.left, r.top, r.right, r.bottom, 10, 10);
+        if let Some(c) = draw::Canvas::new(hdc) {
+            c.rounded_alpha(r, r.height() / 2, rgb(0x0B, 0x0F, 0x17), 0xC8, Some(rgb(0x27, 0x30, 0x43)));
+        }
         let font = CreateFontW(
             -13,
             0,
@@ -1081,13 +1100,9 @@ unsafe fn draw_stats(hdc: HDC, r: Rect, text: &str) {
         SetBkMode(hdc, TRANSPARENT);
         SetTextColor(hdc, rgb(0xE8, 0xEC, 0xF3));
         let wide: Vec<u16> = text.encode_utf16().collect();
-        let _ = TextOutW(hdc, r.left + 12, r.top + (r.height() - 16) / 2, &wide);
+        let _ = TextOutW(hdc, r.left + 16, r.top + (r.height() - 16) / 2, &wide);
         SelectObject(hdc, old_font);
-        SelectObject(hdc, old_pen);
-        SelectObject(hdc, old_brush);
         let _ = DeleteObject(HGDIOBJ(font.0));
-        let _ = DeleteObject(HGDIOBJ(pen.0));
-        let _ = DeleteObject(HGDIOBJ(brush.0));
     }
 }
 
@@ -1260,7 +1275,7 @@ fn panel_layout(shared: &Shared, button: Rect, area: Rect, fullscreen: bool) -> 
         ("Send my microphone", m.mic, choice(OverlayChoice::Mic(!m.mic))),
         ("Send my camera", m.camera, choice(OverlayChoice::Camera(!m.camera))),
         ("Show the other PC's pointer", m.show_cursor, choice(OverlayChoice::ShowHostCursor(!m.show_cursor))),
-        ("Show stats", showing, PanelAction::Stats),
+        ("Show stats (or point at the top edge)", showing, PanelAction::Stats),
         ("Full screen  (Ctrl+Alt+Shift+F)", fullscreen, PanelAction::Fullscreen),
     ] {
         items.push(PanelItem { rect: Rect::new(x0, y, inner - 50, ROW), kind: text(label, TEXT, 13, false) });

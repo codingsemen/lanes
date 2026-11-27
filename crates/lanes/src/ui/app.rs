@@ -50,6 +50,12 @@ pub struct LanesApp {
     /// Installing BlackHole: None while running, then the outcome.
     #[cfg(target_os = "macos")]
     blackhole: Option<InstallState>,
+    /// Installing OBS: None while running, then the outcome.
+    #[cfg(target_os = "macos")]
+    obs_install: Option<InstallState>,
+    /// Whether OBS Virtual Camera was there when last looked for.
+    #[cfg(target_os = "macos")]
+    obs_seen: Option<(std::time::Instant, bool)>,
     #[cfg(windows)]
     tray: Option<crate::win::tray::Tray>,
 }
@@ -121,6 +127,10 @@ impl LanesApp {
             mac_note: None,
             #[cfg(target_os = "macos")]
             blackhole: None,
+            #[cfg(target_os = "macos")]
+            obs_install: None,
+            #[cfg(target_os = "macos")]
+            obs_seen: None,
             #[cfg(windows)]
             devices: DeviceLists::default(),
             #[cfg(windows)]
@@ -762,55 +772,65 @@ impl LanesApp {
                 });
             });
             ui.add_space(10.0);
-            let runtime = crate::ndi::runtime_path().is_some();
-            let virtual_input = crate::mac::camera::virtual_input().is_some();
+            // OBS Virtual Camera (looked for every few seconds: it touches the camera system).
+            if self.obs_seen.is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(3)) {
+                self.obs_seen = Some((std::time::Instant::now(), crate::mac::obs_camera::find().is_some()));
+            }
+            let camera_there = self.obs_seen.is_some_and(|(_, seen)| seen);
             let obs = crate::mac::obs_camera::obs_installed();
-            let (help, color) = match (runtime, virtual_input) {
+            let installing = self.obs_install.as_ref().map(|s| s.lock().expect("lock").clone());
+            let (help, color) = match &installing {
+                _ if camera_there => {
+                    ("Ready: choose \"OBS Virtual Camera\" in your apps (OBS needn't run)".to_string(), SUCCESS)
+                }
+                Some(None) => ("Installing OBS…".to_string(), MUTED),
+                Some(Some(Err(e))) => (format!("OBS: {e}"), DANGER),
                 _ if obs => (
-                    "Ready: choose \"OBS Virtual Camera\" in your apps (start OBS's virtual camera once so \
-                     macOS installs it; OBS needn't run afterwards)"
+                    "Start OBS's virtual camera once: macOS then asks to allow its camera extension (System \
+                     Settings → General → Login Items & Extensions)"
                         .to_string(),
-                    SUCCESS,
+                    WARNING,
                 ),
-                (true, true) => (
-                    format!(
-                        "Ready: in NDI Virtual Input (menu bar) pick \"{}\", then \"NDI Video\" as the camera in \
-                         your apps",
-                        crate::mac::camera::SOURCE
-                    ),
-                    SUCCESS,
-                ),
-                _ => (
-                    "Needs OBS (its virtual camera, free) or NDI® Tools (free, by NDI: its Virtual Input)".to_string(),
-                    MUTED,
-                ),
+                _ => ("Needs OBS (free, open source) for its virtual camera, installed once".to_string(), MUTED),
             };
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.set_width(ui.available_width() - 150.0);
                     ui.label(strong("Camera from your PC", 13.5));
                     ui.label(RichText::new(&help).size(12.5).color(color));
-                    ui.label(
-                        RichText::new("NDI® is a registered trademark of Vizrt NDI AB · ndi.video")
-                            .size(11.0)
-                            .color(FAINT),
-                    );
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if obs {
+                    if camera_there || matches!(installing, Some(None)) {
                         return;
                     }
-                    if secondary_button(ui, "Get OBS").on_hover_text("https://obsproject.com").clicked() {
-                        open_path(std::path::Path::new("https://obsproject.com"));
-                    }
-                    if !virtual_input {
-                        if secondary_button(ui, "Get NDI Tools").on_hover_text(crate::ndi::TOOLS_URL).clicked() {
-                            open_path(std::path::Path::new(crate::ndi::TOOLS_URL));
+                    if obs {
+                        if secondary_button(ui, "Start virtual camera").clicked()
+                            && let Err(e) = crate::mac::obs_install::start_virtual_camera()
+                        {
+                            self.ctl.toast(Level::Error, e);
                         }
-                    } else if !runtime
-                        && secondary_button(ui, "Get NDI runtime").on_hover_text(crate::ndi::RUNTIME_URL).clicked()
-                    {
-                        open_path(std::path::Path::new(crate::ndi::RUNTIME_URL));
+                        return;
+                    }
+                    match crate::mac::blackhole::brew() {
+                        Some(brew) => {
+                            if secondary_button(ui, "Install OBS").on_hover_text("With Homebrew, no password").clicked()
+                            {
+                                let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+                                let (s, ctx) = (slot.clone(), ui.ctx().clone());
+                                std::thread::spawn(move || {
+                                    let r = crate::mac::obs_install::install_with_brew(&brew);
+                                    *s.lock().expect("lock") = Some(r);
+                                    ctx.request_repaint();
+                                });
+                                self.obs_install = Some(slot);
+                            }
+                        }
+                        None => {
+                            let url = crate::mac::obs_install::HOMEPAGE;
+                            if secondary_button(ui, "Get OBS").on_hover_text(url).clicked() {
+                                open_path(std::path::Path::new(url));
+                            }
+                        }
                     }
                 });
             });
@@ -1148,9 +1168,7 @@ impl LanesApp {
                 setting_row(
                     ui,
                     "Send my camera",
-                    "The Mac you view shows it as \"OBS Virtual Camera\" (with OBS installed there) or as the \
-                     NDI® source \"Lanes Camera\" for NDI Virtual Input (ndi.video). NDI® is a registered trademark \
-                     of Vizrt NDI AB",
+                    "The Mac you view shows it as \"OBS Virtual Camera\" (its Lanes installs OBS for that)",
                     |ui| {
                         let mut on = self.ctl.settings().client.camera;
                         if toggle(ui, &mut on).changed() {

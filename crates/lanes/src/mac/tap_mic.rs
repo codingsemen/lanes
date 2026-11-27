@@ -251,7 +251,7 @@ pub fn remove() {
 }
 
 /// Plays the viewer's microphone (muted by the tap) so "Lanes Microphone" carries it.
-pub struct TapMic(AudioOut);
+pub struct TapMic(AudioOut, std::sync::Arc<std::sync::atomic::AtomicBool>);
 
 impl TapMic {
     pub fn open() -> Result<Self> {
@@ -259,7 +259,15 @@ impl TapMic {
         let made = ensure_device();
         *STATUS.lock().expect("lock") = Some(made.as_ref().map(|_| ()).map_err(|e| format!("{e:#}")));
         made?;
-        Ok(Self(out))
+        let running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        monitor(running.clone());
+        Ok(Self(out, running))
+    }
+}
+
+impl Drop for TapMic {
+    fn drop(&mut self) {
+        self.1.store(false, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -295,70 +303,106 @@ pub fn test_tone(via_tap: bool) -> Result<()> {
     Ok(())
 }
 
+#[repr(C)]
+struct AudioBuffer {
+    channels: u32,
+    size: u32,
+    data: *mut c_void,
+}
+
+#[repr(C)]
+struct AudioBufferList {
+    count: u32,
+    buffers: [AudioBuffer; 4],
+}
+
+type IoProc = unsafe extern "C" fn(
+    u32,
+    *const c_void,
+    *const AudioBufferList,
+    *const c_void,
+    *mut c_void,
+    *const c_void,
+    *mut c_void,
+) -> i32;
+
+#[link(name = "CoreAudio", kind = "framework")]
+unsafe extern "C" {
+    fn AudioDeviceCreateIOProcID(device: u32, proc_: IoProc, client: *mut c_void, id: *mut *mut c_void) -> i32;
+    fn AudioDeviceStart(device: u32, id: *mut c_void) -> i32;
+    fn AudioDeviceStop(device: u32, id: *mut c_void) -> i32;
+    fn AudioDeviceDestroyIOProcID(device: u32, id: *mut c_void) -> i32;
+}
+
+/// Peak of what "Lanes Microphone" delivers to Lanes itself (f32 samples), in thousandths.
+static PEAK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+unsafe extern "C" fn record(
+    _device: u32,
+    _now: *const c_void,
+    input: *const AudioBufferList,
+    _input_time: *const c_void,
+    _output: *mut c_void,
+    _output_time: *const c_void,
+    _client: *mut c_void,
+) -> i32 {
+    use std::sync::atomic::Ordering;
+    CALLS.fetch_add(1, Ordering::Relaxed);
+    // SAFETY: Core Audio's buffer list for this call (at most 4 buffers read).
+    unsafe {
+        let Some(list) = input.as_ref() else { return 0 };
+        for b in &list.buffers[..(list.count as usize).min(4)] {
+            if b.data.is_null() {
+                continue;
+            }
+            let samples = std::slice::from_raw_parts(b.data as *const f32, b.size as usize / 4);
+            let peak = samples.iter().fold(0f32, |m, v| m.max(v.abs()));
+            PEAK.fetch_max((peak * 1000.0) as u32, Ordering::Relaxed);
+        }
+    }
+    0
+}
+
+/// Reads "Lanes Microphone" in Lanes itself and logs what arrives every 5 s while `running`:
+/// tells whether the tap carries the sound at all (if it does here but not in an app, that app
+/// isn't allowed to record it). Starting may wait for macOS's permission prompt: own thread.
+fn monitor(running: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    use std::sync::atomic::Ordering;
+    std::thread::spawn(move || {
+        let Some(device) = DEVICE.lock().expect("lock").as_ref().map(|d| d.device) else { return };
+        let mut id: *mut c_void = std::ptr::null_mut();
+        // SAFETY: our device; the IOProc only reads the buffers it's given.
+        let err = unsafe { AudioDeviceCreateIOProcID(device, record, std::ptr::null_mut(), &mut id) };
+        if err != 0 {
+            return lanes_core::logging::warn(format!("microphone: can't read \"{NAME}\" here ({err})"));
+        }
+        let started = Instant::now();
+        // SAFETY: the IOProc made above.
+        let err = unsafe { AudioDeviceStart(device, id) };
+        lanes_core::logging::info(format!(
+            "microphone: reading \"{NAME}\" here: start {err} after {} ms",
+            started.elapsed().as_millis()
+        ));
+        while running.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_secs(5));
+            let (peak, calls) = (PEAK.swap(0, Ordering::Relaxed), CALLS.swap(0, Ordering::Relaxed));
+            lanes_core::logging::info(format!(
+                "microphone: \"{NAME}\" gives {calls} buffers, peak {:.3}",
+                peak as f32 / 1000.0
+            ));
+        }
+        // SAFETY: stops and removes the IOProc made above.
+        unsafe {
+            AudioDeviceStop(device, id);
+            AudioDeviceDestroyIOProcID(device, id);
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[repr(C)]
-    struct AudioBuffer {
-        channels: u32,
-        size: u32,
-        data: *mut c_void,
-    }
-
-    #[repr(C)]
-    struct AudioBufferList {
-        count: u32,
-        buffers: [AudioBuffer; 4],
-    }
-
-    type IoProc = unsafe extern "C" fn(
-        u32,
-        *const c_void,
-        *const AudioBufferList,
-        *const c_void,
-        *mut c_void,
-        *const c_void,
-        *mut c_void,
-    ) -> i32;
-
-    #[link(name = "CoreAudio", kind = "framework")]
-    unsafe extern "C" {
-        fn AudioDeviceCreateIOProcID(device: u32, proc_: IoProc, client: *mut c_void, id: *mut *mut c_void) -> i32;
-        fn AudioDeviceStart(device: u32, id: *mut c_void) -> i32;
-        fn AudioDeviceStop(device: u32, id: *mut c_void) -> i32;
-        fn AudioDeviceDestroyIOProcID(device: u32, id: *mut c_void) -> i32;
-    }
-
-    /// Peak of what the device delivers (f32 samples), in thousandths.
-    static PEAK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-    unsafe extern "C" fn record(
-        _device: u32,
-        _now: *const c_void,
-        input: *const AudioBufferList,
-        _input_time: *const c_void,
-        _output: *mut c_void,
-        _output_time: *const c_void,
-        _client: *mut c_void,
-    ) -> i32 {
-        use std::sync::atomic::Ordering;
-        CALLS.fetch_add(1, Ordering::Relaxed);
-        // SAFETY: Core Audio's buffer list for this call (at most 4 buffers read).
-        unsafe {
-            let Some(list) = input.as_ref() else { return 0 };
-            for b in &list.buffers[..(list.count as usize).min(4)] {
-                if b.data.is_null() {
-                    continue;
-                }
-                let samples = std::slice::from_raw_parts(b.data as *const f32, b.size as usize / 4);
-                let peak = samples.iter().fold(0f32, |m, v| m.max(v.abs()));
-                PEAK.fetch_max((peak * 1000.0) as u32, Ordering::Relaxed);
-            }
-        }
-        0
-    }
 
     /// On a Mac that allows Lanes "System Audio Recording": a tone played into the tap comes
     /// out of "Lanes Microphone" when its input is read (here by this process, with an IOProc as
@@ -371,14 +415,7 @@ mod tests {
             Ok(m) => m,
             Err(e) => return eprintln!("Lanes Microphone not made: {e:#}"),
         };
-        let device = DEVICE.lock().unwrap().as_ref().expect("made").device;
         eprintln!("input streams: {:?}", input_streams());
-        let mut id: *mut c_void = std::ptr::null_mut();
-        // SAFETY: our device; the IOProc only reads the buffers it's given.
-        unsafe {
-            assert_eq!(AudioDeviceCreateIOProcID(device, record, std::ptr::null_mut(), &mut id), 0, "IOProc");
-            assert_eq!(AudioDeviceStart(device, id), 0, "start");
-        }
         let mut phase = 0u32;
         for _ in 0..200 {
             let piece: Vec<i16> = (0..480)
@@ -390,11 +427,6 @@ mod tests {
                 .collect();
             mic.play(&piece);
             std::thread::sleep(Duration::from_millis(10));
-        }
-        // SAFETY: stops and removes the IOProc made above.
-        unsafe {
-            AudioDeviceStop(device, id);
-            AudioDeviceDestroyIOProcID(device, id);
         }
         let (peak, calls) = (PEAK.load(Ordering::Relaxed), CALLS.load(Ordering::Relaxed));
         eprintln!("Lanes Microphone: {calls} input callbacks, peak {:.3}", peak as f32 / 1000.0);

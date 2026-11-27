@@ -3,7 +3,7 @@
 //! from any app, the way OBS itself feeds it. OBS doesn't have to run. Apps on the Mac pick
 //! "OBS Virtual Camera".
 //!
-//! Not an official OBS interface: if OBS changes its extension, NDI (`camera.rs`) remains. The
+//! Not an official OBS interface: if OBS changes its extension, this needs adjusting. The
 //! extension's picture is 1920×1080 BGRA; the camera picture is scaled into it (letterboxed if
 //! its shape differs).
 
@@ -197,7 +197,12 @@ fn device_uid(device: u32) -> Option<String> {
 /// OBS is in /Applications (its camera extension comes with it; checked without touching the
 /// camera system, which would ask for the camera permission).
 pub fn obs_installed() -> bool {
-    ["/Applications/OBS.app", "/Applications/OBS Studio.app"].iter().any(|p| std::path::Path::new(p).exists())
+    obs_app().is_some()
+}
+
+/// Where OBS is.
+pub fn obs_app() -> Option<std::path::PathBuf> {
+    ["/Applications/OBS.app", "/Applications/OBS Studio.app"].iter().map(std::path::PathBuf::from).find(|p| p.exists())
 }
 
 /// OBS's camera and its sink stream (the second stream, as OBS uses it), if installed.
