@@ -76,7 +76,7 @@ jobs:
           curl -fsSL -o "$d/download" https://ndi.link/NDIRedistV6Apple
           file "$d/download"
           case "$(file -b "$d/download")" in
-            *xar*) sudo installer -pkg "$d/download" -target / ;;
+            *xar*) mv "$d/download" "$d/ndi.pkg"; sudo installer -pkg "$d/ndi.pkg" -target / ;;
             *) hdiutil attach -nobrowse -mountpoint "$d/mnt" "$d/download"
                pkg="$(find "$d/mnt" -name '*.pkg' | head -1)"; sudo installer -pkg "$pkg" -target / ;;
           esac

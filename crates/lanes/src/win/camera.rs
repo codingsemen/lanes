@@ -124,7 +124,7 @@ impl Capturer for Camera {
                 buffer.Unlock()?;
             }
             // RGB32 leaves the fourth byte undefined: opaque.
-            data.chunks_exact_mut(4).for_each(|px| px[3] = 255);
+            data.as_chunks_mut::<4>().0.iter_mut().for_each(|px| px[3] = 255);
             Ok(Some(BgraFrame::new(w as u32, h as u32, data)))
         }
     }
