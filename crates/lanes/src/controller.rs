@@ -7,13 +7,13 @@
 use crate::download::{self, PageInfo};
 use anyhow::{Context, Result};
 use lanes_core::logging;
-use lanes_core::settings::{DISCOVERY_PORT, Settings};
+use lanes_core::settings::{DISCOVERY_PORT, HostPrefs, Settings};
 use lanes_core::store::{SettingsStore, data_dir, migrate_legacy_data_dir};
 use lanes_engine::client::{self, ClientConfig, Ended};
 use lanes_engine::discovery::{self, Announcement, Discovery, PeerTable, Targets};
 use lanes_engine::host::{self, HostConfig, HostEvent, PairingRequest, StandbyRegistry};
 use lanes_engine::media::{BgraFrame, FrameSink, HostPlatform, SessionStats};
-use lanes_engine::trust::{Fingerprint, Identity, TrustStore, TrustedDevice};
+use lanes_engine::trust::{self, Fingerprint, Identity, TrustStore, TrustedDevice};
 use lanes_engine::{DesktopRequest, Welcome};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -37,6 +37,20 @@ pub enum SessionUpdate {
     /// The user closed a lane window or pressed the disconnect hotkey.
     #[cfg_attr(not(windows), allow(dead_code))]
     DisconnectRequested,
+    /// A choice from a lane window's overlay menu.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Overlay(OverlayChoice),
+}
+
+/// What the overlay menu in a lane window changes (for the PC being viewed).
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlayChoice {
+    Lanes(u8),
+    MaxHeight(u32),
+    /// `None`: each desktop's own setting.
+    Fps(Option<u32>),
+    ShowHostCursor(bool),
 }
 
 pub trait ClientSession {
@@ -160,6 +174,8 @@ pub struct PeerView {
     pub sharing: bool,
     pub paired: bool,
     pub version: String,
+    /// "windows", "macos", … (empty if its Lanes is older).
+    pub os: String,
 }
 
 /// Someone wants to connect to this PC.
@@ -380,6 +396,7 @@ impl Controller {
                 address: p.address,
                 sharing: p.sharing,
                 version: p.version,
+                os: p.os,
             })
             .collect()
     }
@@ -428,6 +445,26 @@ impl Controller {
         });
     }
 
+    /// What this PC asks of that PC when viewing it (lanes, resolution, frame rate).
+    pub fn host_prefs(&self, host: &Fingerprint) -> HostPrefs {
+        self.settings.host_prefs(&trust::hex(host))
+    }
+
+    /// Changes the choices for viewing that PC; an open session to it reconnects.
+    pub fn set_host_prefs(&mut self, host: &Fingerprint, f: impl FnOnce(&mut HostPrefs)) {
+        let key = trust::hex(host);
+        self.update_settings(|s| f(s.hosts.entry(key).or_default()));
+    }
+
+    /// The PC this one is viewing (or connecting to), if any.
+    pub fn viewing(&self) -> Option<Fingerprint> {
+        self.client_target.as_ref().and_then(|(_, fp, _)| *fp)
+    }
+
+    pub fn set_show_host_cursor(&mut self, on: bool) {
+        self.update_settings(|s| s.client.show_host_cursor = on);
+    }
+
     /// Changes settings, saves them and applies what changed.
     pub fn update_settings(&mut self, f: impl FnOnce(&mut Settings)) {
         let mut next = self.settings.clone();
@@ -458,8 +495,9 @@ impl Controller {
             *a = next;
             changed
         });
-        let session_relevant =
-            (&old.client, old.active_desktops()) != (&self.settings.client, self.settings.active_desktops());
+        let host = self.viewing().map(|fp| trust::hex(&fp));
+        let session_relevant = (&old.client, desktop_requests(old, host.as_deref()))
+            != (&self.settings.client, desktop_requests(&self.settings, host.as_deref()));
         if session_relevant && self.client.is_some() {
             self.reconnect();
         }
@@ -484,7 +522,7 @@ impl Controller {
             target: target.clone(),
             expected_host: expected,
             client_name: self.name(),
-            desktops: desktop_requests(&self.settings),
+            desktops: desktop_requests(&self.settings, expected.map(|fp| trust::hex(&fp)).as_deref()),
             identity: self.identity.clone(),
             trust: self.trust.clone(),
             // A standby connection between the two (that PC may be unreachable otherwise, e.g. behind
@@ -649,6 +687,17 @@ impl Controller {
                     self.disconnect();
                     return;
                 }
+                SessionUpdate::Overlay(choice) => {
+                    // Saved for that PC; the session reconnects with it (returns: a new session).
+                    match (choice, self.viewing()) {
+                        (OverlayChoice::ShowHostCursor(on), _) => self.set_show_host_cursor(on),
+                        (OverlayChoice::Lanes(n), Some(fp)) => self.set_host_prefs(&fp, |p| p.lanes = Some(n)),
+                        (OverlayChoice::MaxHeight(h), Some(fp)) => self.set_host_prefs(&fp, |p| p.max_height = h),
+                        (OverlayChoice::Fps(f), Some(fp)) => self.set_host_prefs(&fp, |p| p.fps = f),
+                        (_, None) => {} // typed address: nothing to save it for
+                    }
+                    return;
+                }
                 SessionUpdate::Ended(why) => {
                     // No direct answer and no connection from that PC either: say which half is missing.
                     let hint = self
@@ -785,16 +834,21 @@ fn direct_addresses(settings: &Settings) -> Vec<SocketAddr> {
         .collect()
 }
 
-pub fn desktop_requests(settings: &Settings) -> Vec<DesktopRequest> {
+/// What to ask the host for: its lane count, resolution and frame rate (`host` = its
+/// fingerprint in hex; `None` for an address typed in), the pointer choice.
+pub fn desktop_requests(settings: &Settings, host: Option<&str>) -> Vec<DesktopRequest> {
+    let prefs = host.map(|h| settings.host_prefs(h)).unwrap_or_default();
     settings
-        .active_desktops()
+        .desktops_for(host)
         .iter()
         .enumerate()
         .map(|(i, d)| DesktopRequest {
             desktop: i as u8 + 1,
             source_display: d.source_display_for(i),
-            fps: d.fps,
+            fps: prefs.fps.unwrap_or(d.fps),
             bitrate_kbps: d.bitrate_kbps,
+            max_height: prefs.max_height,
+            show_cursor: settings.client.show_host_cursor,
         })
         .collect()
 }
@@ -892,6 +946,21 @@ pub fn test_pattern_platform() -> Arc<dyn HostPlatform> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn requests_follow_the_choices_for_that_pc() {
+        let mut s = Settings::default();
+        s.set_desktop_count(1);
+        s.client.show_host_cursor = true;
+        s.hosts.insert("mac".into(), HostPrefs { lanes: Some(2), max_height: 720, fps: Some(30) });
+        let mac = desktop_requests(&s, Some("mac"));
+        assert_eq!(mac.len(), 2);
+        assert!(mac.iter().all(|d| d.max_height == 720 && d.fps == 30 && d.show_cursor));
+        let other = desktop_requests(&s, Some("pc"));
+        assert_eq!(other.len(), 1);
+        assert_eq!((other[0].max_height, other[0].fps), (0, s.desktops[0].fps));
+    }
+
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 

@@ -4,6 +4,7 @@
 //! always stored so lowering and raising the count never loses a profile's configuration.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 pub const MIN_DESKTOPS: u8 = 1;
 pub const MAX_DESKTOPS: u8 = 3;
@@ -25,7 +26,26 @@ pub struct Settings {
     pub download_page: DownloadPageSettings,
     pub discovery: DiscoverySettings,
     pub ui: UiSettings,
+    /// What to ask of each PC this one views, by its certificate fingerprint (hex).
+    pub hosts: BTreeMap<String, HostPrefs>,
 }
+
+/// Choices for viewing one particular PC (set from its card or the lane window's overlay).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HostPrefs {
+    /// Screens to open (None: the general lane count).
+    pub lanes: Option<u8>,
+    /// Largest picture height (the other PC scales down); 0 = full size.
+    pub max_height: u32,
+    /// Frames per second (None: each desktop's own setting).
+    pub fps: Option<u32>,
+}
+
+/// Picture heights offered for `HostPrefs::max_height` (0 = full size).
+pub const RESOLUTIONS: [u32; 4] = [0, 1440, 1080, 720];
+/// Frame rates offered for `HostPrefs::fps`.
+pub const FRAME_RATES: [u32; 3] = [30, 60, 120];
 
 /// Finding other PCs beyond broadcasts.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,6 +117,9 @@ pub struct ClientSettings {
     pub last_address: String,
     /// `true`: borderless fullscreen on the lane's monitor. `false`: normal window.
     pub fullscreen: bool,
+    /// Show the other PC's mouse pointer in the picture. Off: only this PC's own pointer,
+    /// which moves without delay.
+    pub show_host_cursor: bool,
 }
 
 impl DesktopProfile {
@@ -129,7 +152,7 @@ impl Default for HostSettings {
 
 impl Default for ClientSettings {
     fn default() -> Self {
-        Self { last_address: String::new(), fullscreen: true }
+        Self { last_address: String::new(), fullscreen: true, show_host_cursor: false }
     }
 }
 
@@ -144,6 +167,7 @@ impl Default for Settings {
             download_page: DownloadPageSettings::default(),
             discovery: DiscoverySettings::default(),
             ui: UiSettings::default(),
+            hosts: BTreeMap::new(),
         }
     }
 }
@@ -152,6 +176,22 @@ impl Settings {
     /// The profiles of the active desktops, in order.
     pub fn active_desktops(&self) -> &[DesktopProfile] {
         let n = (self.desktop_count as usize).min(self.desktops.len());
+        &self.desktops[..n]
+    }
+
+    /// The choices for viewing the PC with this fingerprint (defaults if none were made).
+    pub fn host_prefs(&self, host: &str) -> HostPrefs {
+        self.hosts.get(host).cloned().unwrap_or_default()
+    }
+
+    /// Screens to open when viewing that PC.
+    pub fn lanes_for(&self, host: Option<&str>) -> u8 {
+        host.and_then(|h| self.hosts.get(h)?.lanes).unwrap_or(self.desktop_count).clamp(MIN_DESKTOPS, MAX_DESKTOPS)
+    }
+
+    /// The desktop profiles used when viewing that PC (its lane count).
+    pub fn desktops_for(&self, host: Option<&str>) -> &[DesktopProfile] {
+        let n = (self.lanes_for(host) as usize).min(self.desktops.len());
         &self.desktops[..n]
     }
 
@@ -193,6 +233,13 @@ impl Settings {
             }
             self.schema = SCHEMA_VERSION;
         }
+
+        for prefs in self.hosts.values_mut() {
+            prefs.lanes = prefs.lanes.map(|n| n.clamp(MIN_DESKTOPS, MAX_DESKTOPS));
+            prefs.fps = prefs.fps.map(|f| f.clamp(5, 240));
+            prefs.max_height = prefs.max_height.min(4320);
+        }
+        self.hosts.retain(|_, p| *p != HostPrefs::default());
 
         let mut seen = std::collections::BTreeSet::new();
         self.discovery.addresses.retain(|a| !a.trim().is_empty() && seen.insert(a.trim().to_lowercase()));
@@ -324,5 +371,22 @@ mod tests {
         assert!(s.host.enabled, "sharing switched on by the v3 migration");
         assert!(s.desktops.iter().all(|d| d.fps == 60), "the old 30 fps default became 60");
         assert_eq!(w.len(), 1);
+    }
+
+    #[test]
+    fn each_pc_keeps_its_own_lanes_and_quality() {
+        let mut s = Settings::default();
+        s.set_desktop_count(2);
+        s.hosts.insert("mac".into(), HostPrefs { lanes: Some(3), max_height: 1080, fps: Some(120) });
+        s.hosts.insert("plain".into(), HostPrefs::default());
+        s.hosts.insert("wild".into(), HostPrefs { lanes: Some(9), max_height: 99_999, fps: Some(1) });
+        s.normalize();
+        assert_eq!(s.lanes_for(Some("mac")), 3);
+        assert_eq!(s.desktops_for(Some("mac")).len(), 3);
+        assert_eq!(s.lanes_for(Some("unknown")), 2, "others use the general count");
+        assert_eq!(s.lanes_for(None), 2);
+        assert!(!s.hosts.contains_key("plain"), "entries without a choice aren't kept");
+        assert_eq!(s.hosts["wild"], HostPrefs { lanes: Some(3), max_height: 4320, fps: Some(5) });
+        assert!(!s.client.show_host_cursor, "the other PC's pointer is hidden by default");
     }
 }
