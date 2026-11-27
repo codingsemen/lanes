@@ -44,13 +44,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_MENU, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_STYLE, GetClientRect, GetWindowRect,
-    HWND_TOP, IDC_ARROW, LoadCursorW, LoadIconW, RegisterClassExW, SW_SHOW, SWP_FRAMECHANGED, SWP_SHOWWINDOW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
-    WM_DESTROY, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_APPWINDOW,
-    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_STYLE, GetClientRect,
+    GetWindowPlacement, HWND_TOP, IDC_ARROW, LoadCursorW, LoadIconW, RegisterClassExW, SIZE_MAXIMIZED, SIZE_RESTORED,
+    SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WINDOWPLACEMENT, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_KEYUP,
+    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -96,8 +97,8 @@ struct Shared {
     host_name: Mutex<String>,
     /// Choices made in the overlay menu, for the controller.
     choices: Mutex<Vec<OverlayChoice>>,
-    /// Lane windows moved or resized, for the settings.
-    placed: Mutex<Vec<(u8, Rect)>>,
+    /// Lane windows moved, resized, maximized or restored, for the settings.
+    placed: Mutex<Vec<(u8, Place)>>,
     show_stats: AtomicBool,
     /// Plays the other PC's sound; opened when the first sound arrives.
     audio: Mutex<Option<super::audio::AudioOut>>,
@@ -184,13 +185,25 @@ struct LaneWindow {
     fullscreen: bool,
     /// The monitor the lane is on (for switching full screen).
     monitor: Rect,
-    /// Where the window was as a normal window (restored when leaving full screen).
-    windowed: Option<Rect>,
+    /// Where the window is as a normal window (restored when leaving full screen).
+    place: Place,
     present: render::Present,
 }
 
 thread_local! {
     static VIEWERS: RefCell<HashMap<isize, LaneWindow>> = RefCell::new(HashMap::new());
+    /// Each lane window's place while Lanes runs: a reconnect (e.g. after changing the encoder)
+    /// opens the new window exactly where the old one was.
+    static PLACES: RefCell<HashMap<u8, Place>> = RefCell::new(HashMap::new());
+}
+
+/// Where a lane window is: its normal rectangle (Windows' "restored" position), whether it's
+/// maximized, whether it's full screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Place {
+    normal: Rect,
+    maximized: bool,
+    fullscreen: bool,
 }
 
 pub struct WinViewer;
@@ -335,8 +348,13 @@ impl ClientSession for LaneSession {
         out.extend(
             std::mem::take(&mut *self.shared.choices.lock().expect("lock")).into_iter().map(SessionUpdate::Overlay),
         );
-        for (lane, r) in std::mem::take(&mut *self.shared.placed.lock().expect("lock")) {
-            out.push(SessionUpdate::WindowPlaced { lane, rect: [r.left, r.top, r.width(), r.height()] });
+        for (lane, p) in std::mem::take(&mut *self.shared.placed.lock().expect("lock")) {
+            let r = p.normal;
+            out.push(SessionUpdate::WindowPlaced {
+                lane,
+                rect: [r.left, r.top, r.width(), r.height()],
+                maximized: p.maximized,
+            });
         }
         let events = std::mem::take(&mut *self.shared.events.lock().expect("lock"));
         for e in events {
@@ -382,14 +400,26 @@ impl LaneSession {
                 .unwrap_or_else(|| format!("Desktop {}", d.desktop));
             let Some(mon) = geometry::target_monitor(&monitors, idx, wanted) else { continue };
             let title = format!("{name} · {} · {}", w.host_name, brand::NAME);
-            // Where this lane's window was last, if that's still on a monitor.
-            let saved = self
-                .settings
-                .lane_windows
-                .get(&d.desktop)
-                .map(|r| Rect::new(r[0], r[1], r[2], r[3]))
-                .filter(|r| r.width() >= 200 && r.height() >= 150 && monitors.iter().any(|m| overlaps(m.rect, *r)));
-            match create_window(&title, mon.rect, self.settings.client.fullscreen, saved) {
+            // Where this lane's window was (this run, else the settings), if that's still on a
+            // monitor; else maximized on the lane's monitor.
+            let saved = self.settings.lane_windows.get(&d.desktop).map(|r| Place {
+                normal: Rect::new(r[0], r[1], r[2], r[3]),
+                maximized: self.settings.lane_maximized.contains(&d.desktop),
+                fullscreen: self.settings.client.fullscreen,
+            });
+            let place = PLACES
+                .with(|p| p.borrow().get(&d.desktop).copied())
+                .or(saved)
+                .filter(|p| {
+                    let r = p.normal;
+                    r.width() >= 200 && r.height() >= 150 && monitors.iter().any(|m| overlaps(m.rect, r))
+                })
+                .unwrap_or_else(|| Place {
+                    normal: placement(mon.rect, false, None).1,
+                    maximized: true,
+                    fullscreen: self.settings.client.fullscreen,
+                });
+            match create_window(&title, mon.rect, place.fullscreen, Some(place.normal)) {
                 Ok(hwnd) => {
                     self.shared.frames.lock().expect("lock").entry(d.desktop).or_insert((0, None)).0 = hwnd.0 as isize;
                     VIEWERS.with(|v| {
@@ -414,9 +444,9 @@ impl LaneSession {
                                         })
                                         .ok()
                                 }),
-                                fullscreen: self.settings.client.fullscreen,
+                                fullscreen: place.fullscreen,
                                 monitor: mon.rect,
-                                windowed: saved,
+                                place,
                                 present: match self.settings.client.pacing {
                                     Pacing::LowestLatency => render::Present::Immediate,
                                     Pacing::Smooth => render::Present::VSync,
@@ -426,7 +456,11 @@ impl LaneSession {
                     });
                     // SAFETY: freshly created window on this thread.
                     unsafe {
-                        let _ = ShowWindow(hwnd, SW_SHOW);
+                        if place.fullscreen {
+                            let _ = ShowWindow(hwnd, SW_SHOW);
+                        } else {
+                            apply_place(hwnd, place);
+                        }
                         if i == 0 {
                             let _ = SetForegroundWindow(hwnd);
                             let _ = SetFocus(Some(hwnd));
@@ -442,7 +476,10 @@ impl LaneSession {
     fn close_windows(&mut self) {
         self.shared.audio.lock().expect("lock").take(); // stops the sound with the windows
         for hwnd in self.windows.drain(..) {
-            VIEWERS.with(|v| v.borrow_mut().remove(&(hwnd.0 as isize)));
+            if let Some(v) = VIEWERS.with(|v| v.borrow_mut().remove(&(hwnd.0 as isize))) {
+                let place = current_place(&v, hwnd);
+                PLACES.with(|p| p.borrow_mut().insert(v.desktop, place));
+            }
             // SAFETY: window owned by this thread.
             let _ = unsafe { DestroyWindow(hwnd) };
         }
@@ -501,18 +538,77 @@ fn placement(monitor: Rect, fullscreen: bool, windowed: Option<Rect>) -> (WINDOW
 /// Switches a lane window between full screen and a normal window (Ctrl+Alt+Shift+F, overlay).
 fn set_fullscreen(v: &mut LaneWindow, hwnd: HWND, on: bool) {
     if on && !v.fullscreen {
-        v.windowed = Some(window_rect(hwnd));
+        v.place = current_place(v, hwnd);
     }
     v.fullscreen = on;
-    let (style, r) = placement(v.monitor, on, v.windowed);
+    v.place.fullscreen = on;
+    let (style, r) = placement(v.monitor, on, Some(v.place.normal));
     // SAFETY: this thread's window; plain style and position changes.
     unsafe {
         SetWindowLongPtrW(hwnd, GWL_STYLE, style.0 as isize);
-        let _ =
-            SetWindowPos(hwnd, Some(HWND_TOP), r.left, r.top, r.width(), r.height(), SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+        if on {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOP),
+                r.left,
+                r.top,
+                r.width(),
+                r.height(),
+                SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+            );
+        } else {
+            let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
+            apply_place(hwnd, v.place);
+        }
     }
+    PLACES.with(|p| p.borrow_mut().insert(v.desktop, v.place));
     v.button = Rect::new(BUTTON_MARGIN, BUTTON_MARGIN, BUTTON, BUTTON); // keep it inside
     invalidate(hwnd, client_rect(hwnd));
+}
+
+/// The window's place now (its normal rectangle stays the last one while full screen).
+fn current_place(v: &LaneWindow, hwnd: HWND) -> Place {
+    if v.fullscreen {
+        return Place { fullscreen: true, ..v.place };
+    }
+    let mut wp = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+    // SAFETY: valid struct with its length set.
+    if unsafe { GetWindowPlacement(hwnd, &mut wp) }.is_err() {
+        return v.place;
+    }
+    let r = wp.rcNormalPosition;
+    Place {
+        normal: Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom },
+        maximized: wp.showCmd == SW_SHOWMAXIMIZED.0 as u32,
+        fullscreen: false,
+    }
+}
+
+/// Shows a normal (not full-screen) window at `place`, maximized or not.
+///
+/// # Safety
+/// `hwnd` must be this thread's window.
+unsafe fn apply_place(hwnd: HWND, place: Place) {
+    let r = place.normal;
+    let wp = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        showCmd: if place.maximized { SW_SHOWMAXIMIZED.0 as u32 } else { SW_SHOWNORMAL.0 as u32 },
+        rcNormalPosition: RECT { left: r.left, top: r.top, right: r.right, bottom: r.bottom },
+        ..Default::default()
+    };
+    // SAFETY: valid struct; the caller's window.
+    let _ = unsafe { SetWindowPlacement(hwnd, &wp) };
+}
+
+/// Notes the window's place (this run and, if it changed, the settings).
+fn remember_place(v: &mut LaneWindow, hwnd: HWND) {
+    let now = current_place(v, hwnd);
+    PLACES.with(|p| p.borrow_mut().insert(v.desktop, now));
+    if now != v.place {
+        v.place = now;
+        v.shared.placed.lock().expect("lock").push((v.desktop, now));
+        (v.shared.wake)();
+    }
 }
 
 fn create_window(title: &str, monitor: Rect, fullscreen: bool, windowed: Option<Rect>) -> Result<HWND> {
@@ -535,13 +631,6 @@ fn create_window(title: &str, monitor: Rect, fullscreen: bool, windowed: Option<
         )?
     };
     Ok(hwnd)
-}
-
-fn window_rect(hwnd: HWND) -> Rect {
-    let mut r = RECT::default();
-    // SAFETY: valid out pointer.
-    let _ = unsafe { GetWindowRect(hwnd, &mut r) };
-    Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom }
 }
 
 fn overlaps(a: Rect, b: Rect) -> bool {
@@ -729,11 +818,15 @@ fn handle(v: &mut LaneWindow, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
             None
         }
         WM_EXITSIZEMOVE if !v.fullscreen => {
-            // Moved or resized by hand: remember it for this lane.
-            let r = window_rect(hwnd);
-            v.windowed = Some(r);
-            v.shared.placed.lock().expect("lock").push((v.desktop, r));
-            (v.shared.wake)();
+            remember_place(v, hwnd); // moved or resized by hand
+            None
+        }
+        WM_SIZE
+            if !v.fullscreen
+                && (wparam.0 as u32 == SIZE_MAXIMIZED || wparam.0 as u32 == SIZE_RESTORED)
+                && (wparam.0 as u32 == SIZE_MAXIMIZED) != v.place.maximized =>
+        {
+            remember_place(v, hwnd); // maximized or restored (no move loop for those)
             None
         }
         WM_CLOSE => {

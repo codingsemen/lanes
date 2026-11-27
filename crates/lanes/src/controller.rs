@@ -46,6 +46,7 @@ pub enum SessionUpdate {
     WindowPlaced {
         lane: u8,
         rect: [i32; 4],
+        maximized: bool,
     },
 }
 
@@ -713,9 +714,14 @@ impl Controller {
                     self.disconnect();
                     return;
                 }
-                SessionUpdate::WindowPlaced { lane, rect } => {
+                SessionUpdate::WindowPlaced { lane, rect, maximized } => {
                     self.update_settings(|s| {
                         s.lane_windows.insert(lane, rect);
+                        if maximized {
+                            s.lane_maximized.insert(lane);
+                        } else {
+                            s.lane_maximized.remove(&lane);
+                        }
                     });
                 }
                 SessionUpdate::Overlay(choice) => {

@@ -31,6 +31,8 @@ pub struct Settings {
     /// Where each lane's window was last (left, top, width, height in screen pixels), when it
     /// wasn't full screen.
     pub lane_windows: BTreeMap<u8, [i32; 4]>,
+    /// Lanes whose window was maximized (a lane without a saved place opens maximized too).
+    pub lane_maximized: std::collections::BTreeSet<u8>,
 }
 
 /// Choices for viewing one particular PC (set from its card or the lane window's overlay).
@@ -226,6 +228,7 @@ impl Default for Settings {
             ui: UiSettings::default(),
             hosts: BTreeMap::new(),
             lane_windows: BTreeMap::new(),
+            lane_maximized: Default::default(),
         }
     }
 }

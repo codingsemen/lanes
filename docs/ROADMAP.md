@@ -102,16 +102,21 @@ New ideas go to **Backlog**.
 
 ## Milestone 4 — Devices
 - [ ] Microphone from the viewing PC to the host: capture (WASAPI/cpal), send like the host's
-      sound (PCM datagrams), play into a virtual microphone on the host. The host needs a
-      virtual audio device so apps can pick it: on a Mac an Audio Server plug-in (installed once
-      with an admin prompt, like BlackHole), on Windows a virtual audio driver (signed); echo
-      cancellation
+      sound (PCM datagrams), play into a virtual audio device on the host that apps pick as
+      their microphone. Mac: BlackHole 2ch (free, signed and notarized by its makers; GPLv3, so
+      Lanes installs the official package on request instead of bundling it). An own Audio
+      Server plug-in would need the same Apple signature as a camera (current macOS rejects
+      ad-hoc signed HAL plug-ins). Echo cancellation
 - [ ] Camera from the viewing PC to the host as a virtual camera: frames from the local camera
-      (Media Foundation), encoded like the screen, decoded on the host into a camera device.
-      Mac: a CoreMediaIO Camera Extension (system extension: needs Apple's Developer ID
-      signing and the user's approval); Windows: MFCreateVirtualCamera (Windows 11)
-- [ ] Generic USB forwarding (USB/IP) only where a driver is possible; cameras and microphones
-      go the device-class way above (works with the system's own permissions and drivers)
+      (Media Foundation), encoded like the screen. Mac: an own CoreMediaIO Camera Extension
+      needs a paid Apple Developer account (restricted system-extension entitlement +
+      notarization); instead publish the camera as an NDI source and let NDI Virtual Input
+      (free NDI Tools, signed camera extension) turn it into a webcam
+- [ ] USB forwarding: only via VirtualHere/FlexiHub-style tools; on Apple silicon their kernel
+      extensions need Reduced Security (Recovery mode), unlikely on a managed Mac. Cameras and
+      microphones go the device-class way above
+- [ ] Option: an Apple Developer account ($99/yr) would let Lanes ship its own signed mic and
+      camera drivers in one install
 
 ## Backlog
 - Mac as viewer (lane windows on the Mac's displays); Mac menu bar item instead of the Dock
