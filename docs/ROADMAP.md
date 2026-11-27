@@ -63,7 +63,14 @@ New ideas go to **Backlog**.
       like Parsec: the pointer looks like the Mac's and still moves without delay
 - [ ] Decode on the GPU (Media Foundation / D3D11) and draw with Direct3D; overlay menu in the
       Lanes style instead of the Windows menu
-- [ ] Sound (stream the host's audio; the overlay gets Sound on/off)
+- [x] Sound from the Mac: ScreenCaptureKit audio, 48 kHz stereo PCM in 5 ms datagrams, WASAPI
+      playback on the PC with a 30–100 ms jitter buffer; Sound on/off in the overlay and Settings
+- [x] Fixed: a lane stayed black after reconnecting over the same connection (stream tags);
+      laggy start (QUIC slow start → fixed LAN window, 8 MB socket buffers); overlay panel in
+      the Lanes style; VideoToolbox reads the capture's GPU buffer (no CPU copies)
+- [ ] Sound from a Windows PC (WASAPI loopback) for when a Mac or another PC views it
+- [ ] Settings for the video path: encoder (hardware/software), decoder (hardware/software),
+      codec (H.264/HEVC), and a "lowest latency" vs "smoothest" frame pacing choice
 - [ ] Mac as viewer: lane windows for other PCs' screens on the Mac (today the session connects
       but there's nothing to draw into); PC keys from the Mac keyboard (⌘→Ctrl)
 - [ ] **Validate on the M2 Pro**: discovery both ways (Local Network prompt, firewall), pairing,
