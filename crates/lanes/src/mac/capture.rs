@@ -47,6 +47,10 @@ impl HostPlatform for MacPlatform {
         Box::new(MacInjector::new(displays().into_iter().map(|(_, r)| r).collect()))
     }
 
+    fn audio(&self) -> Result<Box<dyn lanes_engine::media::AudioSource>> {
+        Ok(Box::new(super::audio::SckAudio::open()?))
+    }
+
     /// The Mac's hardware encoder; openh264 if VideoToolbox can't give one.
     fn encoder(&self, width: u32, height: u32, fps: u32, bitrate_kbps: u32) -> Result<Box<dyn VideoEncoder>> {
         match super::encode::VtEncoder::new(width, height, fps, bitrate_kbps) {
@@ -185,18 +189,21 @@ fn copy_frame(sample: &CMSampleBuffer, cpu: bool) -> Option<BgraFrame> {
     }
 }
 
-fn describe(e: &NSError) -> String {
+pub(super) fn describe(e: &NSError) -> String {
     format!("{} (code {})", e.localizedDescription(), e.code())
 }
 
 /// Objective-C objects handed between threads. ScreenCaptureKit's objects may be used from any
 /// thread (Apple's sample code does exactly this).
-struct Sendable<T>(T);
+pub(super) struct Sendable<T>(pub(super) T);
 // SAFETY: see above; only ScreenCaptureKit objects are wrapped.
 unsafe impl<T> Send for Sendable<T> {}
 
 /// Runs an API that reports through a completion block and waits for it.
-fn wait<T: 'static>(what: &str, start: impl FnOnce(std::sync::mpsc::SyncSender<Result<T, String>>)) -> Result<T> {
+pub(super) fn wait<T: 'static>(
+    what: &str,
+    start: impl FnOnce(std::sync::mpsc::SyncSender<Result<T, String>>),
+) -> Result<T> {
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     start(tx);
     match rx.recv_timeout(Duration::from_secs(8)) {
@@ -205,7 +212,7 @@ fn wait<T: 'static>(what: &str, start: impl FnOnce(std::sync::mpsc::SyncSender<R
     }
 }
 
-fn shareable_content() -> Result<Retained<SCShareableContent>> {
+pub(super) fn shareable_content() -> Result<Retained<SCShareableContent>> {
     let content = wait("listing screens", |tx| {
         let block = RcBlock::new(move |content: *mut SCShareableContent, error: *mut NSError| {
             // SAFETY: both pointers are valid or null for the duration of the callback.

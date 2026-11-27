@@ -1,5 +1,6 @@
 //! Windows-only pieces: screen capture, input injection, lane windows, tray, small Win32 helpers.
 
+pub mod audio;
 pub mod capture;
 pub mod input;
 pub mod tray;

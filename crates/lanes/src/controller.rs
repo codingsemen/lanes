@@ -51,6 +51,7 @@ pub enum OverlayChoice {
     /// `None`: each desktop's own setting.
     Fps(Option<u32>),
     ShowHostCursor(bool),
+    Sound(bool),
 }
 
 pub trait ClientSession {
@@ -527,6 +528,7 @@ impl Controller {
             trust: self.trust.clone(),
             // A standby connection between the two (that PC may be unreachable otherwise, e.g. behind
             // a VPN): the one it opened, else the one this PC opened; also if one opens meanwhile.
+            audio: self.settings.client.sound,
             via: expected.map(|fp| {
                 let (from, out) = (self.standby.clone(), self.standby_out.clone());
                 Arc::new(move || host::standby_connection(&from, &fp).or_else(|| host::standby_connection(&out, &fp)))
@@ -691,6 +693,7 @@ impl Controller {
                     // Saved for that PC; the session reconnects with it (returns: a new session).
                     match (choice, self.viewing()) {
                         (OverlayChoice::ShowHostCursor(on), _) => self.set_show_host_cursor(on),
+                        (OverlayChoice::Sound(on), _) => self.update_settings(|s| s.client.sound = on),
                         (OverlayChoice::Lanes(n), Some(fp)) => self.set_host_prefs(&fp, |p| p.lanes = Some(n)),
                         (OverlayChoice::MaxHeight(h), Some(fp)) => self.set_host_prefs(&fp, |p| p.max_height = h),
                         (OverlayChoice::Fps(f), Some(fp)) => self.set_host_prefs(&fp, |p| p.fps = f),

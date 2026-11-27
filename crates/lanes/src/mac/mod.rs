@@ -1,5 +1,6 @@
 //! macOS pieces: ScreenCaptureKit capture, VideoToolbox encoding, CGEvent input, privacy permissions.
 
+pub mod audio;
 pub mod capture;
 pub mod encode;
 pub mod firewall;

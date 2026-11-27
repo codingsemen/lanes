@@ -120,6 +120,8 @@ pub struct ClientSettings {
     /// Show the other PC's mouse pointer in the picture. Off: only this PC's own pointer,
     /// which moves without delay.
     pub show_host_cursor: bool,
+    /// Play the other PC's sound.
+    pub sound: bool,
 }
 
 impl DesktopProfile {
@@ -152,7 +154,7 @@ impl Default for HostSettings {
 
 impl Default for ClientSettings {
     fn default() -> Self {
-        Self { last_address: String::new(), fullscreen: true, show_host_cursor: false }
+        Self { last_address: String::new(), fullscreen: true, show_host_cursor: false, sound: true }
     }
 }
 

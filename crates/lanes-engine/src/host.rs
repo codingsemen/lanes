@@ -337,6 +337,12 @@ async fn session_on(
         })?);
     }
     drop(stats_tx);
+    if hello.audio {
+        let (conn, stop, platform, tag) = (conn.clone(), stop.clone(), platform.clone(), hello.stream_tag);
+        threads.push(
+            std::thread::Builder::new().name("audio".into()).spawn(move || stream_audio(conn, platform, tag, stop))?,
+        );
+    }
 
     // Client messages arrive through a channel: reading a message isn't safe to interrupt, and
     // the loop also sends the streams' stats.
@@ -434,6 +440,33 @@ async fn pair(
     cfg.trust.lock().expect("lock").trust_client(&client, client_name)?;
     logging::info(format!("paired with {client_name}"));
     Ok(None)
+}
+
+/// Sends the host's sound in 5 ms packets until the session stops.
+fn stream_audio(conn: quinn::Connection, platform: Arc<dyn HostPlatform>, tag: u16, stop: Arc<AtomicBool>) {
+    use lanes_proto::audio::{SAMPLES_PER_PACKET, packet};
+    let mut source = match platform.audio() {
+        Ok(s) => s,
+        Err(e) => return logging::info(format!("sound: {e:#}")),
+    };
+    logging::info("sound: streaming");
+    let (mut pending, mut seq) = (Vec::<i16>::new(), 0u32);
+    while !stop.load(Ordering::Relaxed) && conn.close_reason().is_none() {
+        match source.read(Duration::from_millis(100)) {
+            Ok(Some(samples)) => pending.extend(samples),
+            Ok(None) => continue,
+            Err(e) => return logging::warn(format!("sound stopped: {e:#}")),
+        }
+        let mut sent = 0;
+        while pending.len() - sent >= SAMPLES_PER_PACKET {
+            let p = packet(tag, seq, &pending[sent..sent + SAMPLES_PER_PACKET]);
+            if conn.send_datagram(Bytes::from(p)).is_err() {
+                return;
+            }
+            (seq, sent) = (seq.wrapping_add(1), sent + SAMPLES_PER_PACKET);
+        }
+        pending.drain(..sent);
+    }
 }
 
 /// What one streaming thread works with.

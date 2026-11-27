@@ -759,6 +759,12 @@ impl LanesApp {
                     self.ctl.update_settings(|s| s.client.fullscreen = on);
                 }
             });
+            setting_row(ui, "Sound", "Play the other PC's sound here (a Mac sends it; Windows PCs can't yet)", |ui| {
+                let mut on = self.ctl.settings().client.sound;
+                if toggle(ui, &mut on).changed() {
+                    self.ctl.update_settings(|s| s.client.sound = on);
+                }
+            });
             setting_row(
                 ui,
                 "Show the other PC's pointer",

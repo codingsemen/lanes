@@ -62,6 +62,7 @@ struct MenuState {
     max_height: u32,
     fps: Option<u32>,
     show_cursor: bool,
+    sound: bool,
     /// Viewing a PC from the list (choices are saved for it); `false` for a typed address.
     known_host: bool,
 }
@@ -87,6 +88,8 @@ struct Shared {
     /// Choices made in the overlay menu, for the controller.
     choices: Mutex<Vec<OverlayChoice>>,
     show_stats: AtomicBool,
+    /// Plays the other PC's sound; opened when the first sound arrives.
+    audio: Mutex<Option<super::audio::AudioOut>>,
 }
 
 impl Shared {
@@ -129,6 +132,9 @@ impl FrameSink for Sink {
     }
     fn on_pairing(&self, code: u32) {
         self.0.push(UiEvent::Pairing(code));
+    }
+    fn on_audio(&self, samples: &[i16]) {
+        self.0.audio.lock().expect("lock").get_or_insert_with(super::audio::AudioOut::start).push(samples);
     }
     fn on_stats(&self, s: &SessionStats) {
         *self.0.stats.lock().expect("lock") = *s;
@@ -201,6 +207,7 @@ impl LaneSession {
             max_height: prefs.max_height,
             fps: prefs.fps,
             show_cursor: settings.client.show_host_cursor,
+            sound: settings.client.sound,
             known_host: host.is_some(),
         };
         let shared = Arc::new(Shared {
@@ -214,6 +221,7 @@ impl LaneSession {
             host_name: Mutex::default(),
             choices: Mutex::default(),
             show_stats: AtomicBool::new(false),
+            audio: Mutex::default(),
         });
         let (input, input_rx) = mpsc::unbounded_channel();
         let (stop, stop_rx) = watch::channel(false);
@@ -330,6 +338,7 @@ impl LaneSession {
     }
 
     fn close_windows(&mut self) {
+        self.shared.audio.lock().expect("lock").take(); // stops the sound with the windows
         for hwnd in self.windows.drain(..) {
             VIEWERS.with(|v| v.borrow_mut().remove(&(hwnd.0 as isize)));
             // SAFETY: window owned by this thread.
@@ -905,6 +914,7 @@ fn panel_layout(shared: &Shared, button: Rect, area: Rect) -> (Rect, Vec<PanelIt
     }
     let showing = shared.show_stats.load(Ordering::Relaxed);
     for (label, on, action) in [
+        ("Sound", m.sound, choice(OverlayChoice::Sound(!m.sound))),
         ("Show the other PC's pointer", m.show_cursor, choice(OverlayChoice::ShowHostCursor(!m.show_cursor))),
         ("Show stats", showing, PanelAction::Stats),
     ] {

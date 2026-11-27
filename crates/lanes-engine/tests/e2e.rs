@@ -19,6 +19,7 @@ struct Collect {
     frames: Mutex<HashMap<u8, Vec<(u32, u32)>>>,
     notices: Mutex<Vec<String>>,
     pairing_codes: Mutex<Vec<u32>>,
+    audio_samples: Mutex<usize>,
 }
 
 impl FrameSink for Collect {
@@ -33,6 +34,9 @@ impl FrameSink for Collect {
     }
     fn on_pairing(&self, code: u32) {
         self.pairing_codes.lock().unwrap().push(code);
+    }
+    fn on_audio(&self, samples: &[i16]) {
+        *self.audio_samples.lock().unwrap() += samples.len();
     }
 }
 
@@ -129,6 +133,7 @@ fn client_cfg(host: &Host, name: &str, desktops: &[(u8, u32)]) -> ClientConfig {
         identity: Identity::load_or_create(&dir).unwrap(),
         trust: TrustStore::shared(dir.join("trusted.json")).unwrap(),
         via: None,
+        audio: false,
     }
 }
 
@@ -189,6 +194,34 @@ async fn streams_two_desktops_and_forwards_input() {
     stop2.send(true).unwrap();
     again.await.unwrap().unwrap();
 
+    host.stop.send(true).unwrap();
+    host.task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sound_arrives_only_when_asked_for() {
+    let host = start_host("sound", vec![(320, 180)]).await;
+    for wanted in [true, false] {
+        let sink = Arc::new(Collect::default());
+        let (_input_tx, input_rx) = mpsc::unbounded_channel();
+        let (stop, stop_rx) = watch::channel(false);
+        let mut cfg = client_cfg(&host, "laptop", &[(1, 0)]);
+        cfg.audio = wanted;
+        let client = tokio::spawn(client::run(cfg, sink.clone(), input_rx, stop_rx));
+        wait_for("frames", Duration::from_secs(30), || {
+            sink.frames.lock().unwrap().get(&1).is_some_and(|v| v.len() >= 3)
+        })
+        .await;
+        if wanted {
+            // A quarter second of 48 kHz stereo.
+            wait_for("sound", Duration::from_secs(10), || *sink.audio_samples.lock().unwrap() >= 24_000).await;
+        } else {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(*sink.audio_samples.lock().unwrap(), 0);
+        }
+        stop.send(true).unwrap();
+        assert_eq!(client.await.unwrap().unwrap(), Ended::Local);
+    }
     host.stop.send(true).unwrap();
     host.task.await.unwrap().unwrap();
 }

@@ -78,10 +78,20 @@ pub trait InputInjector: Send {
     fn inject(&mut self, event: &InputEvent, display: Option<u32>);
 }
 
+/// The host's sound: 48 kHz stereo, interleaved 16-bit samples (`lanes_proto::audio`).
+pub trait AudioSource: Send {
+    /// Waits up to `timeout` for more samples; `None` if none came.
+    fn read(&mut self, timeout: Duration) -> Result<Option<Vec<i16>>>;
+}
+
 /// What the host needs from the operating system.
 pub trait HostPlatform: Send + Sync + 'static {
     fn open_display(&self, index: u32, options: CaptureOptions) -> Result<Box<dyn Capturer>>;
     fn input(&self) -> Box<dyn InputInjector>;
+    /// The system's sound output, for streaming it.
+    fn audio(&self) -> Result<Box<dyn AudioSource>> {
+        anyhow::bail!("this system can't capture its sound yet")
+    }
     /// The video encoder: openh264 (software) unless the platform has a hardware one.
     fn encoder(&self, width: u32, height: u32, fps: u32, bitrate_kbps: u32) -> Result<Box<dyn VideoEncoder>> {
         Ok(Box::new(H264Encoder::new(width, height, fps, bitrate_kbps)?))
@@ -108,6 +118,8 @@ pub trait FrameSink: Send + Sync + 'static {
     /// The host asks its user to allow this PC; show `code` so they can compare.
     fn on_pairing(&self, _code: u32) {}
     fn on_stats(&self, _stats: &SessionStats) {}
+    /// Sound from the host: 48 kHz stereo, interleaved (`lanes_proto::audio`).
+    fn on_audio(&self, _samples: &[i16]) {}
 }
 
 /// Animated test pattern: works on any OS (CLI `host --synthetic`, tests).
@@ -162,6 +174,29 @@ impl HostPlatform for SyntheticPlatform {
 
     fn input(&self) -> Box<dyn InputInjector> {
         Box::new(CallbackInjector(self.on_input.clone()))
+    }
+
+    fn audio(&self) -> Result<Box<dyn AudioSource>> {
+        Ok(Box::new(SyntheticTone { phase: 0 }))
+    }
+}
+
+/// A 440 Hz tone, delivered in 10 ms pieces at real-time pace.
+struct SyntheticTone {
+    phase: u32,
+}
+
+impl AudioSource for SyntheticTone {
+    fn read(&mut self, _timeout: Duration) -> Result<Option<Vec<i16>>> {
+        std::thread::sleep(Duration::from_millis(10));
+        let mut out = Vec::with_capacity(960);
+        for _ in 0..480 {
+            let t = self.phase as f32 / 48_000.0;
+            let v = ((t * 440.0 * std::f32::consts::TAU).sin() * 8000.0) as i16;
+            out.extend([v, v]);
+            self.phase = self.phase.wrapping_add(1);
+        }
+        Ok(Some(out))
     }
 }
 

@@ -25,8 +25,10 @@ pub struct Hello {
     pub protocol: u16,
     pub client_name: String,
     pub desktops: Vec<DesktopRequest>,
-    /// Tags this session's video datagrams (`video::Packetizer::with_stream`).
+    /// Tags this session's video and audio datagrams (`video::Packetizer::with_stream`).
     pub stream_tag: u16,
+    /// Send the host's sound (`audio` datagrams).
+    pub audio: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,6 +195,7 @@ mod tests {
                 show_cursor: false,
             }],
             stream_tag: 7,
+            audio: true,
         }));
         round_trip(ClientMsg::Input(InputEvent::MouseMove { desktop: 2, x: 65535, y: 0 }));
         round_trip(ClientMsg::Input(InputEvent::Key { scancode: 0x1D, extended: true, down: false }));

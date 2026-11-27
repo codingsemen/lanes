@@ -29,6 +29,8 @@ pub struct ClientConfig {
     /// The session runs over it when there is one, or when one comes up while connecting
     /// directly: the host may be unreachable directly (a VPN that lets in only replies).
     pub via: Option<StandbyLookup>,
+    /// Ask for the host's sound.
+    pub audio: bool,
 }
 
 pub type StandbyLookup = Arc<dyn Fn() -> Option<quinn::Connection> + Send + Sync>;
@@ -68,6 +70,7 @@ pub async fn run(
             client_name: cfg.client_name.clone(),
             desktops: cfg.desktops.clone(),
             stream_tag,
+            audio: cfg.audio,
         }),
     )
     .await?;
@@ -148,6 +151,14 @@ pub async fn run(
                     Err(e) => break Ended::Remote(e.to_string()),
                 };
                 rx_bytes += dg.len();
+                if lanes_proto::audio::is_audio(&dg) {
+                    if let Some((tag, _, samples)) = lanes_proto::audio::parse(&dg)
+                        && tag == stream_tag
+                    {
+                        sink.on_audio(&samples);
+                    }
+                    continue;
+                }
                 let Some(desktop) = peek_desktop(&dg) else { continue };
                 let Some(r) = reassemblers.get_mut(&desktop) else { continue };
                 if resync.get(&desktop).is_some_and(|f| f.swap(false, Ordering::Relaxed)) {
