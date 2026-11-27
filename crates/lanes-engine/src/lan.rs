@@ -143,7 +143,7 @@ fn interface_index(name: &str) -> Option<u32> {
 
 #[cfg(not(unix))]
 fn interface_index(_name: &str) -> Option<u32> {
-    None
+    Some(0) // only used for pinning, which only a Mac needs
 }
 
 /// macOS: when a VPN tunnel took the route to the local network, pins a socket on a wildcard

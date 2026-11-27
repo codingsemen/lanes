@@ -118,7 +118,9 @@ pub async fn serve(
                 tokio::spawn(async move {
                     let remote = incoming.remote_address();
                     match incoming.await {
-                        Ok(conn) if net::alpn(&conn).as_deref() == Some(net::ALPN_STANDBY) => keep_standby(conn, &cfg),
+                        Ok(conn) if net::alpn(&conn).as_deref() == Some(net::ALPN_STANDBY) => {
+                            keep_standby(conn, cfg, platform, current).await
+                        }
                         Ok(conn) => {
                             if let Err(e) = session(conn, cfg, platform, current).await {
                                 logging::warn(format!("session with {remote} ended: {e:#}"));
@@ -140,22 +142,33 @@ pub async fn serve(
     Ok(())
 }
 
-/// Another PC opened a standby connection to this one: keep it for `client::run` until it closes.
-fn keep_standby(conn: quinn::Connection, cfg: &HostConfig) {
+/// Another PC opened a standby connection to this one: keep it for `client::run` until it closes,
+/// and serve the sessions that PC starts over it. Either side can view the other over it: a VPN
+/// that only lets in replies to what its Mac sent (Citrix does) lets nothing else through.
+async fn keep_standby(
+    conn: quinn::Connection,
+    cfg: Arc<HostConfig>,
+    platform: Arc<dyn HostPlatform>,
+    current: Arc<Mutex<Option<quinn::Connection>>>,
+) {
     let Some(registry) = cfg.standby_from.clone() else {
         conn.close(2u32.into(), b"no standby here");
         return;
     };
     let Ok(peer) = trust::peer_fingerprint(&conn) else { return };
-    logging::info(format!("standby connection from {} ({})", trust::short_fingerprint(&peer), conn.remote_address()));
+    let remote = conn.remote_address();
+    logging::info(format!("standby connection from {} ({remote})", trust::short_fingerprint(&peer)));
     registry.lock().expect("lock").insert(peer, conn.clone());
-    tokio::spawn(async move {
-        conn.closed().await;
-        let mut r = registry.lock().expect("lock");
-        if r.get(&peer).is_some_and(|c| c.stable_id() == conn.stable_id()) {
-            r.remove(&peer);
+    while let Ok((send, recv)) = conn.accept_bi().await {
+        let (cfg, platform, current) = (cfg.clone(), platform.clone(), current.clone());
+        if let Err(e) = session_on(conn.clone(), send, recv, cfg, platform, current).await {
+            logging::warn(format!("session over standby connection from {remote} ended: {e:#}"));
         }
-    });
+    }
+    let mut r = registry.lock().expect("lock");
+    if r.get(&peer).is_some_and(|c| c.stable_id() == conn.stable_id()) {
+        r.remove(&peer);
+    }
 }
 
 /// Keeps a standby connection open to every PC in `standby_to` and serves the sessions they

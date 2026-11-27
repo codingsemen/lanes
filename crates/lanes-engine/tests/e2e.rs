@@ -266,12 +266,14 @@ async fn host_that_cannot_be_reached_dials_out_and_streams_over_standby() {
     let (targets_tx, targets_rx) = watch::channel(vec![(pc.addr, pc.fingerprint)]);
     let mac =
         start_host_with("standby-mac", vec![(320, 180)], Answer::Allow, move |c| c.standby_to = Some(targets_rx)).await;
+    let mac_fp = mac.fingerprint;
 
     wait_for("the Mac's standby connection on the PC", Duration::from_secs(15), || {
         host::standby_connection(&registry, &mac.fingerprint).is_some()
     })
     .await;
-    let via = host::standby_connection(&registry, &mac.fingerprint).unwrap();
+    let reg = registry.clone();
+    let via: client::StandbyLookup = Arc::new(move || host::standby_connection(&reg, &mac_fp));
 
     let sink = Arc::new(Collect::default());
     let (_input_tx, input_rx) = mpsc::unbounded_channel();
@@ -279,7 +281,7 @@ async fn host_that_cannot_be_reached_dials_out_and_streams_over_standby() {
     let mut cfg = client_cfg(&mac, "pc", &[(1, 0)]);
     cfg.target = "127.0.0.1:9".into(); // nothing listens there: only the standby connection works
     cfg.expected_host = Some(mac.fingerprint);
-    cfg.via = Some(via);
+    cfg.via = Some(via.clone());
     let client = tokio::spawn(client::run(cfg, sink.clone(), input_rx, stop_rx));
     wait_for("frames over the standby connection", Duration::from_secs(30), || {
         sink.frames.lock().unwrap().get(&1).is_some_and(|v| v.len() >= 3)
@@ -292,7 +294,7 @@ async fn host_that_cannot_be_reached_dials_out_and_streams_over_standby() {
     assert_eq!(client.await.unwrap().unwrap(), Ended::Local);
 
     // The connection stays for the next session (e.g. after changing the number of lanes).
-    let via = host::standby_connection(&registry, &mac.fingerprint).expect("still open");
+    assert!(host::standby_connection(&registry, &mac.fingerprint).is_some(), "still open");
     let sink = Arc::new(Collect::default());
     let (_input_tx, input_rx) = mpsc::unbounded_channel();
     let (stop, stop_rx) = watch::channel(false);
@@ -308,6 +310,50 @@ async fn host_that_cannot_be_reached_dials_out_and_streams_over_standby() {
     assert_eq!(mac.requests.lock().unwrap().len(), 1, "paired already: no second prompt");
     stop.send(true).unwrap();
     assert_eq!(client.await.unwrap().unwrap(), Ended::Local);
+    drop(targets_tx);
+    for h in [mac, pc] {
+        h.stop.send(true).unwrap();
+        h.task.await.unwrap().unwrap();
+    }
+}
+
+/// The other way round (Citrix on the Mac lets in only replies to what the Mac sent): the PC's
+/// own standby connection to the Mac carries the PC's session, and connecting waits for it to
+/// come up instead of failing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn viewer_streams_over_the_connection_it_opened_and_waits_for_it() {
+    let mac_reg: StandbyRegistry = Arc::default();
+    let r = mac_reg.clone();
+    let mac = start_host_with("reverse-mac", vec![(320, 180)], Answer::Allow, move |c| c.standby_from = Some(r)).await;
+    let out: StandbyRegistry = Arc::default();
+    let o = out.clone();
+    let (targets_tx, targets_rx) = watch::channel(vec![(mac.addr, mac.fingerprint)]);
+    let mac_fp = mac.fingerprint;
+
+    // Started before the standby connection exists: the client waits for it.
+    let pc = start_host_with("reverse-pc", vec![], Answer::Allow, move |c| {
+        c.standby_to = Some(targets_rx);
+        c.standby_out = Some(o);
+    })
+    .await;
+    let reg = out.clone();
+    let sink = Arc::new(Collect::default());
+    let (_input_tx, input_rx) = mpsc::unbounded_channel();
+    let (stop, stop_rx) = watch::channel(false);
+    let mut cfg = client_cfg(&mac, "pc", &[(1, 0)]);
+    cfg.identity = Identity::load_or_create(&pc.dir.join("host")).unwrap(); // as in the app: one identity
+    cfg.target = "127.0.0.1:9".into(); // nothing listens there
+    cfg.expected_host = Some(mac_fp);
+    cfg.via = Some(Arc::new(move || host::standby_connection(&reg, &mac_fp)));
+    let client = tokio::spawn(client::run(cfg, sink.clone(), input_rx, stop_rx));
+    wait_for("frames over the PC's own standby connection", Duration::from_secs(30), || {
+        sink.frames.lock().unwrap().get(&1).is_some_and(|v| v.len() >= 3)
+    })
+    .await;
+    assert_eq!(mac.requests.lock().unwrap().len(), 1, "the Mac asked its user once");
+    stop.send(true).unwrap();
+    assert_eq!(client.await.unwrap().unwrap(), Ended::Local);
+    assert!(host::standby_connection(&out, &mac_fp).is_some(), "still open for the next session");
     drop(targets_tx);
     for h in [mac, pc] {
         h.stop.send(true).unwrap();

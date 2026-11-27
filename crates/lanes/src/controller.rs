@@ -487,13 +487,22 @@ impl Controller {
             desktops: desktop_requests(&self.settings),
             identity: self.identity.clone(),
             trust: self.trust.clone(),
-            // That PC dialed this one (it can't be reached, e.g. behind a VPN): use its connection.
-            via: expected.and_then(|fp| host::standby_connection(&self.standby, &fp)),
+            // A standby connection between the two (that PC may be unreachable otherwise, e.g. behind
+            // a VPN): the one it opened, else the one this PC opened; also if one opens meanwhile.
+            via: expected.map(|fp| {
+                let (from, out) = (self.standby.clone(), self.standby_out.clone());
+                Arc::new(move || host::standby_connection(&from, &fp).or_else(|| host::standby_connection(&out, &fp)))
+                    as client::StandbyLookup
+            }),
         };
         logging::info(format!(
             "connecting to {label} ({target}), {} lane(s){}",
             cfg.desktops.len(),
-            if cfg.via.is_some() { ", over the connection it opened" } else { "" }
+            match expected {
+                Some(fp) if self.has_standby_from(&fp) => ", over the connection it opened",
+                Some(fp) if self.has_standby_to(&fp) => ", over the connection this PC opened",
+                _ => "",
+            }
         ));
         self.client = Some(self.opts_viewer.start(self.rt.handle(), &self.settings, cfg, self.wake.clone()));
         self.client_state = ClientState::Connecting { to: label.clone() };

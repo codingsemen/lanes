@@ -25,10 +25,16 @@ pub struct ClientConfig {
     pub desktops: Vec<DesktopRequest>,
     pub identity: Identity,
     pub trust: Arc<Mutex<TrustStore>>,
-    /// A standby connection the host opened to this PC (it can't be reached directly, e.g.
-    /// behind a VPN). The session runs over it instead of connecting to `target`.
-    pub via: Option<quinn::Connection>,
+    /// Finds a standby connection between this PC and the host (either side may have opened it).
+    /// The session runs over it when there is one, or when one comes up while connecting
+    /// directly: the host may be unreachable directly (a VPN that lets in only replies).
+    pub via: Option<StandbyLookup>,
 }
+
+pub type StandbyLookup = Arc<dyn Fn() -> Option<quinn::Connection> + Send + Sync>;
+
+/// How long to keep waiting for a standby connection after connecting directly failed.
+const STANDBY_GRACE: Duration = Duration::from_secs(4);
 
 /// Why a session ended without an error.
 #[derive(Debug, PartialEq, Eq)]
@@ -47,21 +53,8 @@ pub async fn run(
     mut input: mpsc::UnboundedReceiver<InputEvent>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<Ended> {
-    let over_standby = cfg.via.is_some();
-    let (conn, endpoint) = match cfg.via.clone() {
-        Some(conn) => {
-            let fp = trust::peer_fingerprint(&conn)?;
-            if cfg.expected_host.is_some_and(|want| want != fp) {
-                bail!("the standby connection belongs to another PC");
-            }
-            logging::info(format!("session over the standby connection from {}", conn.remote_address()));
-            (conn, None)
-        }
-        None => {
-            let (conn, endpoint) = connect(&cfg).await?;
-            (conn, Some(endpoint))
-        }
-    };
+    let (conn, endpoint) = open(&cfg).await?;
+    let over_standby = endpoint.is_none();
     let host_fp = trust::peer_fingerprint(&conn)?;
 
     let (mut send, mut recv) = conn.open_bi().await?;
@@ -215,6 +208,47 @@ pub async fn run(
         endpoint.wait_idle().await;
     }
     Ok(ended)
+}
+
+/// A connection to the host: a standby connection if there is one, else directly, while also
+/// watching for a standby connection to come up (the endpoint is `None` for those).
+async fn open(cfg: &ClientConfig) -> Result<(quinn::Connection, Option<quinn::Endpoint>)> {
+    let standby = |conn: quinn::Connection| -> Result<(quinn::Connection, Option<quinn::Endpoint>)> {
+        let fp = trust::peer_fingerprint(&conn)?;
+        if cfg.expected_host.is_some_and(|want| want != fp) {
+            bail!("the standby connection belongs to another PC");
+        }
+        logging::info(format!("session over the standby connection with {}", conn.remote_address()));
+        Ok((conn, None))
+    };
+    let Some(lookup) = cfg.via.clone() else {
+        let (conn, endpoint) = connect(cfg).await?;
+        return Ok((conn, Some(endpoint)));
+    };
+    if let Some(conn) = lookup() {
+        return standby(conn);
+    }
+    let appears = || {
+        let lookup = lookup.clone();
+        async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                if let Some(c) = lookup() {
+                    break c;
+                }
+            }
+        }
+    };
+    tokio::select! {
+        direct = connect(cfg) => match direct {
+            Ok((conn, endpoint)) => Ok((conn, Some(endpoint))),
+            Err(e) => match tokio::time::timeout(STANDBY_GRACE, appears()).await {
+                Ok(conn) => standby(conn),
+                Err(_) => Err(e),
+            },
+        },
+        conn = appears() => standby(conn),
+    }
 }
 
 /// Connects to `cfg.target` directly.
