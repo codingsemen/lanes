@@ -305,19 +305,10 @@ impl LanesApp {
                     } else {
                         "Pair & connect"
                     };
-                    let r = ui.add_sized(
-                        vec2(ui.available_width(), 36.0),
-                        egui::Button::new(RichText::new(label).font(semibold(14.0)).color(if p.sharing && !active {
-                            Color32::WHITE
-                        } else {
-                            FAINT
-                        }))
-                        .fill(if p.sharing && !active { ACCENT } else { SURFACE_2 })
-                        .stroke(Stroke::NONE)
-                        .corner_radius(CornerRadius::same(RADIUS_SM)),
-                    );
+                    let style = if p.sharing && !active { PRIMARY } else { MUTED_STYLE };
+                    let r = styled_button(ui, label, style, vec2(ui.available_width(), 36.0), 14.0);
                     if p.sharing && !active {
-                        clicked = r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+                        clicked = r.clicked();
                     }
                 });
             });
@@ -858,6 +849,15 @@ impl LanesApp {
             ));
         }
         lines.push(format!("sharing: {:?}, viewers: {}", self.ctl.host_state(), self.ctl.guests().len()));
+        let remembered = &self.ctl.settings().discovery.addresses;
+        lines.push(format!(
+            "asked directly: {}",
+            if remembered.is_empty() {
+                "none (installing from a PC's download page adds that PC)".into()
+            } else {
+                remembered.join(", ")
+            }
+        ));
         let state = std::sync::Arc::new(std::sync::Mutex::new((lines, false)));
         let (shared, ctx) = (state.clone(), ctx.clone());
         let capture = self.ctl.guests().is_empty();
@@ -974,30 +974,10 @@ impl LanesApp {
                 ui.add_space(18.0);
                 ui.horizontal(|ui| {
                     let w = (ui.available_width() - 10.0) / 2.0;
-                    ui.scope(|ui| {
-                        if ui
-                            .add_sized(
-                                vec2(w, 40.0),
-                                egui::Button::new(RichText::new("Deny").font(semibold(14.5)).color(TEXT))
-                                    .fill(SURFACE_2)
-                                    .stroke(Stroke::new(1.0, BORDER))
-                                    .corner_radius(CornerRadius::same(RADIUS_SM)),
-                            )
-                            .clicked()
-                        {
-                            answer = Some(false);
-                        }
-                    });
-                    if ui
-                        .add_sized(
-                            vec2(w, 40.0),
-                            egui::Button::new(RichText::new("Allow").font(semibold(14.5)).color(Color32::WHITE))
-                                .fill(ACCENT)
-                                .stroke(Stroke::NONE)
-                                .corner_radius(CornerRadius::same(RADIUS_SM)),
-                        )
-                        .clicked()
-                    {
+                    if styled_button(ui, "Deny", SECONDARY, vec2(w, 40.0), 14.5).clicked() {
+                        answer = Some(false);
+                    }
+                    if styled_button(ui, "Allow", PRIMARY, vec2(w, 40.0), 14.5).clicked() {
                         answer = Some(true);
                     }
                 });

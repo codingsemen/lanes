@@ -87,24 +87,84 @@ pub fn section_title(ui: &mut Ui, title: &str, subtitle: &str) {
     }
 }
 
+/// The look of a button; hover and press states are derived from it.
+#[derive(Clone, Copy)]
+pub struct ButtonStyle {
+    pub fill: Color32,
+    pub border: Color32,
+    pub text: Color32,
+}
+
+pub const SECONDARY: ButtonStyle = ButtonStyle { fill: SURFACE_2, border: BORDER, text: TEXT };
+pub const PRIMARY: ButtonStyle = ButtonStyle { fill: ACCENT, border: ACCENT, text: Color32::WHITE };
+pub const DANGER_STYLE: ButtonStyle = ButtonStyle {
+    fill: Color32::from_rgb(0x2A, 0x17, 0x1B),
+    border: Color32::from_rgb(0x7A, 0x37, 0x3B),
+    text: DANGER,
+};
+/// Looks disabled and doesn't react.
+pub const MUTED_STYLE: ButtonStyle = ButtonStyle { fill: SURFACE_2, border: SURFACE_2, text: FAINT };
+
+/// A button that lights up on hover and darkens while pressed (with a hand cursor).
+pub fn styled_button(ui: &mut Ui, text: &str, style: ButtonStyle, size: egui::Vec2, font_size: f32) -> Response {
+    let interactive = style.text != FAINT;
+    ui.scope(|ui| {
+        let w = &mut ui.visuals_mut().widgets;
+        let lighter = mix(style.fill, Color32::WHITE, 0.10);
+        let darker = mix(style.fill, Color32::BLACK, 0.18);
+        for (state, fill, border) in [
+            (&mut w.inactive, style.fill, style.border),
+            (
+                &mut w.hovered,
+                if interactive { lighter } else { style.fill },
+                if interactive { mix(style.border, Color32::WHITE, 0.25) } else { style.border },
+            ),
+            (&mut w.active, if interactive { darker } else { style.fill }, style.border),
+        ] {
+            state.bg_fill = fill;
+            state.weak_bg_fill = fill;
+            state.bg_stroke = Stroke::new(1.0, border);
+            state.corner_radius = CornerRadius::same(RADIUS_SM);
+            state.expansion = 0.0;
+        }
+        let button =
+            egui::Button::new(egui::RichText::new(text).font(semibold(font_size)).color(style.text)).min_size(size);
+        let r = ui.add_sized(size.max(vec2(0.0, 0.0)), button);
+        if interactive { r.on_hover_cursor(egui::CursorIcon::PointingHand) } else { r }
+    })
+    .inner
+}
+
+/// A plain button sized to its text.
+fn text_button(ui: &mut Ui, text: &str, style: ButtonStyle) -> Response {
+    ui.scope(|ui| {
+        let w = &mut ui.visuals_mut().widgets;
+        for (state, fill, border) in [
+            (&mut w.inactive, style.fill, style.border),
+            (&mut w.hovered, mix(style.fill, Color32::WHITE, 0.10), mix(style.border, Color32::WHITE, 0.25)),
+            (&mut w.active, mix(style.fill, Color32::BLACK, 0.18), style.border),
+        ] {
+            state.bg_fill = fill;
+            state.weak_bg_fill = fill;
+            state.bg_stroke = Stroke::new(1.0, border);
+            state.corner_radius = CornerRadius::same(RADIUS_SM);
+            state.expansion = 0.0;
+        }
+        ui.add(
+            egui::Button::new(egui::RichText::new(text).font(semibold(14.0)).color(style.text))
+                .min_size(vec2(0.0, 36.0)),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+    })
+    .inner
+}
+
 pub fn secondary_button(ui: &mut Ui, text: &str) -> Response {
-    ui.add(
-        egui::Button::new(egui::RichText::new(text).font(semibold(14.0)).color(TEXT))
-            .fill(SURFACE_2)
-            .stroke(Stroke::new(1.0, BORDER))
-            .corner_radius(CornerRadius::same(RADIUS_SM))
-            .min_size(vec2(0.0, 36.0)),
-    )
+    text_button(ui, text, SECONDARY)
 }
 
 pub fn danger_button(ui: &mut Ui, text: &str) -> Response {
-    ui.add(
-        egui::Button::new(egui::RichText::new(text).font(semibold(14.0)).color(DANGER))
-            .fill(DANGER.gamma_multiply(0.10))
-            .stroke(Stroke::new(1.0, DANGER.gamma_multiply(0.45)))
-            .corner_radius(CornerRadius::same(RADIUS_SM))
-            .min_size(vec2(0.0, 36.0)),
-    )
+    text_button(ui, text, DANGER_STYLE)
 }
 
 /// iOS-style switch. Returns true if toggled.
