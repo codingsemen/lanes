@@ -35,7 +35,7 @@ pub fn parse(d: &[u8]) -> Option<(u16, u32, Vec<i16>)> {
     }
     let stream = u16::from_le_bytes([d[1], d[2]]);
     let seq = u32::from_le_bytes([d[3], d[4], d[5], d[6]]);
-    let samples = d[HEADER_LEN..].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+    let samples = d[HEADER_LEN..].as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)).collect();
     Some((stream, seq, samples))
 }
 
