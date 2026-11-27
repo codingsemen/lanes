@@ -28,6 +28,9 @@ pub struct Settings {
     pub ui: UiSettings,
     /// What to ask of each PC this one views, by its certificate fingerprint (hex).
     pub hosts: BTreeMap<String, HostPrefs>,
+    /// Where each lane's window was last (left, top, width, height in screen pixels), when it
+    /// wasn't full screen.
+    pub lane_windows: BTreeMap<u8, [i32; 4]>,
 }
 
 /// Choices for viewing one particular PC (set from its card or the lane window's overlay).
@@ -222,6 +225,7 @@ impl Default for Settings {
             discovery: DiscoverySettings::default(),
             ui: UiSettings::default(),
             hosts: BTreeMap::new(),
+            lane_windows: BTreeMap::new(),
         }
     }
 }

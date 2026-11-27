@@ -12,7 +12,7 @@
 //! Clicking it opens a menu: lanes, resolution and frame rate for this PC, the other PC's
 //! pointer, stats, disconnect. Choices go to the controller, which saves them and reconnects.
 
-use super::{decode, render};
+use super::{decode, draw, render};
 use crate::controller::{ClientSession, OverlayChoice, SessionUpdate, Viewer, Wake};
 use crate::win;
 use anyhow::Result;
@@ -33,11 +33,10 @@ use tokio::sync::{mpsc, watch};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLACK_BRUSH, BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
-    COLORONCOLOR, CreateFontW, CreatePen, CreateSolidBrush, DEFAULT_CHARSET, DIB_RGB_COLORS, DeleteObject, Ellipse,
-    EndPaint, ExcludeClipRect, FW_SEMIBOLD, FillRect, GetStockObject, GetTextExtentPoint32W, HALFTONE, HBRUSH, HDC,
-    HGDIOBJ, InvalidateRect, LineTo, MoveToEx, NULL_PEN, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, RoundRect, SRCCOPY,
-    SelectClipRgn, SelectObject, SetBkMode, SetBrushOrgEx, SetStretchBltMode, SetTextColor, StretchDIBits, TRANSPARENT,
-    TextOutW, ValidateRect,
+    COLORONCOLOR, CreateFontW, CreatePen, CreateSolidBrush, DEFAULT_CHARSET, DIB_RGB_COLORS, DeleteObject, EndPaint,
+    ExcludeClipRect, FW_SEMIBOLD, FillRect, GetStockObject, GetTextExtentPoint32W, HALFTONE, HBRUSH, HDC, HGDIOBJ,
+    InvalidateRect, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, RoundRect, SRCCOPY, SelectClipRgn, SelectObject,
+    SetBkMode, SetBrushOrgEx, SetStretchBltMode, SetTextColor, StretchDIBits, TRANSPARENT, TextOutW, ValidateRect,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -45,13 +44,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_MENU, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_STYLE, GetClientRect, HWND_TOP,
-    IDC_ARROW, LoadCursorW, LoadIconW, RegisterClassExW, SW_SHOW, SWP_FRAMECHANGED, SWP_SHOWWINDOW,
+    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_STYLE, GetClientRect, GetWindowRect,
+    HWND_TOP, IDC_ARROW, LoadCursorW, LoadIconW, RegisterClassExW, SW_SHOW, SWP_FRAMECHANGED, SWP_SHOWWINDOW,
     SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
-    WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCHAR,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
-    WS_POPUP, WS_VISIBLE,
+    WM_DESTROY, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_APPWINDOW,
+    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -97,6 +96,8 @@ struct Shared {
     host_name: Mutex<String>,
     /// Choices made in the overlay menu, for the controller.
     choices: Mutex<Vec<OverlayChoice>>,
+    /// Lane windows moved or resized, for the settings.
+    placed: Mutex<Vec<(u8, Rect)>>,
     show_stats: AtomicBool,
     /// Plays the other PC's sound; opened when the first sound arrives.
     audio: Mutex<Option<super::audio::AudioOut>>,
@@ -183,6 +184,8 @@ struct LaneWindow {
     fullscreen: bool,
     /// The monitor the lane is on (for switching full screen).
     monitor: Rect,
+    /// Where the window was as a normal window (restored when leaving full screen).
+    windowed: Option<Rect>,
     present: render::Present,
 }
 
@@ -204,7 +207,7 @@ impl Viewer for WinViewer {
     }
 
     fn can_decode(&self, codec: lanes_engine::Codec) -> bool {
-        codec == lanes_engine::Codec::H264 || (gpu().is_some_and(|g| g.hardware) && decode::available(codec))
+        codec == lanes_engine::Codec::H264 || gpu().filter(|g| g.hardware).is_some_and(|g| decode::available(&g, codec))
     }
 }
 
@@ -230,7 +233,7 @@ pub fn video_report() -> Vec<String> {
         if g.tearing() { "allowed (lowest latency pacing)" } else { "not supported" }
     )];
     for codec in [lanes_engine::Codec::H264, lanes_engine::Codec::Hevc] {
-        let hw = g.hardware && decode::available(codec);
+        let hw = g.hardware && decode::available(&g, codec);
         out.push(format!(
             "decoder {}: {}",
             codec.name(),
@@ -247,7 +250,7 @@ fn decoder_factory(settings: &Settings) -> Option<DecoderFactory> {
         return None;
     }
     let gpu = gpu().filter(|g| g.hardware)?;
-    Some(Arc::new(move |codec| match decode::MfDecoder::new(&gpu, codec) {
+    Some(Arc::new(move |codec, width, height| match decode::MfDecoder::new(&gpu, codec, width, height) {
         Ok(d) => Ok(Box::new(d) as Box<dyn VideoDecoder>),
         Err(e) => {
             logging::warn(format!("hardware decoder unavailable, using openh264: {e:#}"));
@@ -293,6 +296,7 @@ impl LaneSession {
             menu,
             host_name: Mutex::default(),
             choices: Mutex::default(),
+            placed: Mutex::default(),
             show_stats: AtomicBool::new(false),
             audio: Mutex::default(),
         });
@@ -331,6 +335,9 @@ impl ClientSession for LaneSession {
         out.extend(
             std::mem::take(&mut *self.shared.choices.lock().expect("lock")).into_iter().map(SessionUpdate::Overlay),
         );
+        for (lane, r) in std::mem::take(&mut *self.shared.placed.lock().expect("lock")) {
+            out.push(SessionUpdate::WindowPlaced { lane, rect: [r.left, r.top, r.width(), r.height()] });
+        }
         let events = std::mem::take(&mut *self.shared.events.lock().expect("lock"));
         for e in events {
             match e {
@@ -375,7 +382,14 @@ impl LaneSession {
                 .unwrap_or_else(|| format!("Desktop {}", d.desktop));
             let Some(mon) = geometry::target_monitor(&monitors, idx, wanted) else { continue };
             let title = format!("{name} · {} · {}", w.host_name, brand::NAME);
-            match create_window(&title, mon.rect, self.settings.client.fullscreen) {
+            // Where this lane's window was last, if that's still on a monitor.
+            let saved = self
+                .settings
+                .lane_windows
+                .get(&d.desktop)
+                .map(|r| Rect::new(r[0], r[1], r[2], r[3]))
+                .filter(|r| r.width() >= 200 && r.height() >= 150 && monitors.iter().any(|m| overlaps(m.rect, *r)));
+            match create_window(&title, mon.rect, self.settings.client.fullscreen, saved) {
                 Ok(hwnd) => {
                     self.shared.frames.lock().expect("lock").entry(d.desktop).or_insert((0, None)).0 = hwnd.0 as isize;
                     VIEWERS.with(|v| {
@@ -402,6 +416,7 @@ impl LaneSession {
                                 }),
                                 fullscreen: self.settings.client.fullscreen,
                                 monitor: mon.rect,
+                                windowed: saved,
                                 present: match self.settings.client.pacing {
                                     Pacing::LowestLatency => render::Present::Immediate,
                                     Pacing::Smooth => render::Present::VSync,
@@ -467,11 +482,13 @@ fn register_class() {
     });
 }
 
-/// Window style and rectangle: borderless over the whole monitor, or a normal window covering
-/// three quarters of it, centered.
-fn placement(monitor: Rect, fullscreen: bool) -> (WINDOW_STYLE, Rect) {
+/// Window style and rectangle: borderless over the whole monitor, or a normal window where it
+/// was last (else covering three quarters of the monitor, centered).
+fn placement(monitor: Rect, fullscreen: bool, windowed: Option<Rect>) -> (WINDOW_STYLE, Rect) {
     if fullscreen {
         (WS_POPUP | WS_VISIBLE, monitor)
+    } else if let Some(r) = windowed {
+        (WS_OVERLAPPEDWINDOW | WS_VISIBLE, r)
     } else {
         let (w, h) = (monitor.width() * 3 / 4, monitor.height() * 3 / 4);
         (
@@ -483,8 +500,11 @@ fn placement(monitor: Rect, fullscreen: bool) -> (WINDOW_STYLE, Rect) {
 
 /// Switches a lane window between full screen and a normal window (Ctrl+Alt+Shift+F, overlay).
 fn set_fullscreen(v: &mut LaneWindow, hwnd: HWND, on: bool) {
+    if on && !v.fullscreen {
+        v.windowed = Some(window_rect(hwnd));
+    }
     v.fullscreen = on;
-    let (style, r) = placement(v.monitor, on);
+    let (style, r) = placement(v.monitor, on, v.windowed);
     // SAFETY: this thread's window; plain style and position changes.
     unsafe {
         SetWindowLongPtrW(hwnd, GWL_STYLE, style.0 as isize);
@@ -495,8 +515,8 @@ fn set_fullscreen(v: &mut LaneWindow, hwnd: HWND, on: bool) {
     invalidate(hwnd, client_rect(hwnd));
 }
 
-fn create_window(title: &str, monitor: Rect, fullscreen: bool) -> Result<HWND> {
-    let (style, r) = placement(monitor, fullscreen);
+fn create_window(title: &str, monitor: Rect, fullscreen: bool, windowed: Option<Rect>) -> Result<HWND> {
+    let (style, r) = placement(monitor, fullscreen, windowed);
     // SAFETY: class registered above; strings outlive the call.
     let hwnd = unsafe {
         CreateWindowExW(
@@ -515,6 +535,17 @@ fn create_window(title: &str, monitor: Rect, fullscreen: bool) -> Result<HWND> {
         )?
     };
     Ok(hwnd)
+}
+
+fn window_rect(hwnd: HWND) -> Rect {
+    let mut r = RECT::default();
+    // SAFETY: valid out pointer.
+    let _ = unsafe { GetWindowRect(hwnd, &mut r) };
+    Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom }
+}
+
+fn overlaps(a: Rect, b: Rect) -> bool {
+    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
 }
 
 fn client_rect(hwnd: HWND) -> Rect {
@@ -695,6 +726,14 @@ fn handle(v: &mut LaneWindow, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
         WM_SYSCHAR => Some(LRESULT(0)),
         WM_KILLFOCUS => {
             send(InputEvent::ReleaseAll);
+            None
+        }
+        WM_EXITSIZEMOVE if !v.fullscreen => {
+            // Moved or resized by hand: remember it for this lane.
+            let r = window_rect(hwnd);
+            v.windowed = Some(r);
+            v.shared.placed.lock().expect("lock").push((v.desktop, r));
+            (v.shared.wake)();
             None
         }
         WM_CLOSE => {
@@ -882,26 +921,16 @@ unsafe fn draw_button(hdc: HDC, r: Rect, lit: bool) {
     } else {
         (rgb(0x12, 0x17, 0x22), rgb(0x3A, 0x44, 0x5A), rgb(0x8A, 0x94, 0xA7))
     };
-    // SAFETY: objects are selected, used and deleted within this function.
-    unsafe {
-        let brush = CreateSolidBrush(fill);
-        let pen = CreatePen(PS_SOLID, if lit { 2 } else { 1 }, border);
-        let old_brush = SelectObject(hdc, HGDIOBJ(brush.0));
-        let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
-        let _ = RoundRect(hdc, r.left, r.top, r.right, r.bottom, 12, 12);
-        // Three slanted lanes, like the logo.
-        let lane = CreatePen(PS_SOLID, 2, glyph);
-        SelectObject(hdc, HGDIOBJ(lane.0));
-        for i in 0..3 {
-            let x = r.left + 10 + i * 6;
-            let _ = MoveToEx(hdc, x, r.bottom - 10, None);
-            let _ = LineTo(hdc, x + 4, r.top + 10);
-        }
-        SelectObject(hdc, old_pen);
-        SelectObject(hdc, old_brush);
-        let _ = DeleteObject(HGDIOBJ(lane.0));
-        let _ = DeleteObject(HGDIOBJ(pen.0));
-        let _ = DeleteObject(HGDIOBJ(brush.0));
+    // SAFETY: the DC is valid for the duration of the call.
+    let Some(c) = (unsafe { draw::Canvas::new(hdc) }) else { return };
+    c.rounded(r, 8, fill, Some(border));
+    if lit {
+        c.rounded(Rect::new(r.left + 1, r.top + 1, r.width() - 2, r.height() - 2), 7, fill, Some(border));
+    }
+    // Three slanted lanes, like the logo.
+    for i in 0..3 {
+        let x = (r.left + 11 + i * 6) as f32;
+        c.line((x, (r.bottom - 11) as f32), (x + 4.0, (r.top + 11) as f32), 2.0, glyph);
     }
 }
 
@@ -1161,42 +1190,21 @@ const DANGER: COLORREF = rgb(0xF8, 0x71, 0x71);
 /// # Safety
 /// `hdc` must be a valid device context.
 unsafe fn round_rect(hdc: HDC, r: Rect, radius: i32, fill: COLORREF, border: Option<COLORREF>) {
-    // SAFETY: objects are selected, used and deleted here.
-    unsafe {
-        let brush = CreateSolidBrush(fill);
-        let pen = CreatePen(PS_SOLID, 1, border.unwrap_or(fill));
-        let old_brush = SelectObject(hdc, HGDIOBJ(brush.0));
-        let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
-        let _ = RoundRect(hdc, r.left, r.top, r.right, r.bottom, radius, radius);
-        SelectObject(hdc, old_pen);
-        SelectObject(hdc, old_brush);
-        let _ = DeleteObject(HGDIOBJ(pen.0));
-        let _ = DeleteObject(HGDIOBJ(brush.0));
+    // SAFETY: the DC is valid for the duration of the call.
+    if let Some(c) = unsafe { draw::Canvas::new(hdc) } {
+        // GDI's RoundRect takes the corner's diameter; the canvas its radius.
+        c.rounded(r, radius / 2, fill, border);
     }
 }
 
-/// A filled pill (or circle): two half circles and the band between, no outline. GDI's
-/// RoundRect with fully rounded ends leaves flat cuts on the sides.
+/// A filled pill (or circle), anti-aliased, no outline.
 ///
 /// # Safety
 /// `hdc` must be a valid device context.
 unsafe fn pill(hdc: HDC, r: Rect, fill: COLORREF) {
-    // SAFETY: objects are selected, used and deleted here.
-    unsafe {
-        let brush = CreateSolidBrush(fill);
-        let old_brush = SelectObject(hdc, HGDIOBJ(brush.0));
-        let old_pen = SelectObject(hdc, GetStockObject(NULL_PEN));
-        let h = r.height();
-        // With no pen, Ellipse fills one pixel short on the right and bottom.
-        let _ = Ellipse(hdc, r.left, r.top, r.left + h + 1, r.bottom + 1);
-        let _ = Ellipse(hdc, r.right - h, r.top, r.right + 1, r.bottom + 1);
-        if r.width() > h {
-            let band = RECT { left: r.left + h / 2, top: r.top, right: r.right - h / 2, bottom: r.bottom };
-            FillRect(hdc, &band, brush);
-        }
-        SelectObject(hdc, old_pen);
-        SelectObject(hdc, old_brush);
-        let _ = DeleteObject(HGDIOBJ(brush.0));
+    // SAFETY: the DC is valid for the duration of the call.
+    if let Some(c) = unsafe { draw::Canvas::new(hdc) } {
+        c.rounded(r, r.height() / 2, fill, None);
     }
 }
 
@@ -1359,6 +1367,7 @@ mod tests {
             },
             host_name: Mutex::new("Mac".into()),
             choices: Mutex::default(),
+            placed: Mutex::default(),
             show_stats: AtomicBool::new(false),
             audio: Mutex::default(),
         }

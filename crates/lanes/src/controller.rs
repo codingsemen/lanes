@@ -41,6 +41,12 @@ pub enum SessionUpdate {
     /// A choice from a lane window's overlay menu.
     #[cfg_attr(not(windows), allow(dead_code))]
     Overlay(OverlayChoice),
+    /// A lane window was moved or resized (left, top, width, height): remembered for next time.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    WindowPlaced {
+        lane: u8,
+        rect: [i32; 4],
+    },
 }
 
 /// What the overlay menu in a lane window changes (for the PC being viewed).
@@ -706,6 +712,11 @@ impl Controller {
                 SessionUpdate::DisconnectRequested => {
                     self.disconnect();
                     return;
+                }
+                SessionUpdate::WindowPlaced { lane, rect } => {
+                    self.update_settings(|s| {
+                        s.lane_windows.insert(lane, rect);
+                    });
                 }
                 SessionUpdate::Overlay(choice) => {
                     // Saved for that PC; the session reconnects with it (returns: a new session).
