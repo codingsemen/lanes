@@ -83,6 +83,13 @@ jobs:
           ls -la /usr/local/lib/libndi* "/Library/NDI SDK for Apple/lib/macOS" 2>/dev/null || true
           LANES_REQUIRE_NDI=1 cargo test -p lanes ndi -- --nocapture
 
+      # "Lanes Microphone" (an audio tap on Lanes' own sound, no driver): made and recorded from
+      # here if the runner allows it (System Audio Recording); informational.
+      - name: Lanes Microphone (informational)
+        continue-on-error: true
+        timeout-minutes: 4
+        run: cargo test -p lanes tap_mic -- --ignored --nocapture
+
       - name: Version
         run: ./scripts/ci-version.sh >> "$GITHUB_ENV"
 

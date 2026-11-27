@@ -117,9 +117,10 @@ New ideas go to **Backlog**.
       An own Camera Extension would need an Apple Developer ID
 - [ ] Camera choice (several cameras), resolution choice; send the camera without viewing
 - [ ] Microphone clock drift: adjust the playback rate slowly instead of trimming the buffer
-- [ ] Experiment: microphone without BlackHole through a Core Audio process tap (macOS 14.2+)
-      on Lanes' own playback, in a public aggregate device ("Lanes Microphone"). Unknown whether
-      other apps may record from a tap-backed device; needs the System Audio Recording permission
+- [ ] Test on the Mac: microphone without BlackHole through a Core Audio process tap (macOS
+      14.2+) on Lanes' own (muted) playback, in a public aggregate device "Lanes Microphone"
+      (built: Settings → Use "Lanes Microphone", Test tone). Unknown whether other apps may
+      record from a tap-backed device; needs the System Audio Recording permission
 - [ ] Option: an Apple Developer account ($99/yr) would let Lanes ship its own signed mic and
       camera drivers in one install
 

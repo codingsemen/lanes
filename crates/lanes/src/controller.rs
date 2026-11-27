@@ -898,6 +898,14 @@ impl Controller {
     }
 
     fn apply_host(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            use std::sync::atomic::Ordering;
+            let was = crate::mac::tap_mic::USE.swap(self.settings.host.mic_via_tap, Ordering::Relaxed);
+            if was && !self.settings.host.mic_via_tap {
+                crate::mac::tap_mic::remove(); // back to BlackHole: no second microphone left around
+            }
+        }
         let wanted = self.settings.host.enabled;
         let name = self.name();
         let port = self.settings.host.port;

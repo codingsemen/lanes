@@ -11,6 +11,7 @@ pub mod input;
 pub mod obs_camera;
 pub mod permissions;
 pub mod screens;
+pub mod tap_mic;
 pub mod update;
 
 /// Must match `CFBundleIdentifier` in packaging/macos/Info.plist and the signing identifier.
