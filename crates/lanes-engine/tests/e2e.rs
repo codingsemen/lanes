@@ -1,7 +1,7 @@
 //! Real host and client over UDP on localhost: QUIC, pairing, pinning, H.264, FEC, input.
 
 use lanes_engine::client::{self, ClientConfig, Ended};
-use lanes_engine::host::{self, HostConfig, PairingRequest};
+use lanes_engine::host::{self, HostConfig, PairingRequest, StandbyRegistry};
 use lanes_engine::media::{BgraFrame, FrameSink, SyntheticPlatform};
 use lanes_engine::trust::{Identity, TrustStore};
 use lanes_engine::{DesktopRequest, InputEvent, Welcome};
@@ -65,6 +65,15 @@ async fn start_host(tag: &str, displays: Vec<(u32, u32)>) -> Host {
 }
 
 async fn start_host_answering(tag: &str, displays: Vec<(u32, u32)>, answer: Answer) -> Host {
+    start_host_with(tag, displays, answer, |_| {}).await
+}
+
+async fn start_host_with(
+    tag: &str,
+    displays: Vec<(u32, u32)>,
+    answer: Answer,
+    tweak: impl FnOnce(&mut HostConfig),
+) -> Host {
     let dir = temp(tag);
     let inputs: Arc<Mutex<Vec<InputEvent>>> = Arc::default();
     let sink = inputs.clone();
@@ -87,8 +96,12 @@ async fn start_host_answering(tag: &str, displays: Vec<(u32, u32)>, answer: Answ
         trust: TrustStore::shared(dir.join("host/trusted.json")).unwrap(),
         pairing: Some(pair_tx),
         events: None,
+        standby_to: None,
+        standby_from: None,
         pin_to_lan: false,
     };
+    let mut cfg = cfg;
+    tweak(&mut cfg);
     let (stop, stop_rx) = watch::channel(false);
     let (ready_tx, ready_rx) = oneshot::channel();
     let task = tokio::spawn(host::serve(cfg, Arc::new(platform), stop_rx, Some(ready_tx)));
@@ -107,6 +120,7 @@ fn client_cfg(host: &Host, name: &str, desktops: &[(u8, u32)]) -> ClientConfig {
             .collect(),
         identity: Identity::load_or_create(&dir).unwrap(),
         trust: TrustStore::shared(dir.join("trusted.json")).unwrap(),
+        via: None,
     }
 }
 
@@ -239,4 +253,63 @@ async fn second_client_replaces_the_first() {
     second.await.unwrap().unwrap();
     host.stop.send(true).unwrap();
     host.task.await.unwrap().unwrap();
+}
+
+/// The Mac-behind-a-VPN case: the PC can't reach the Mac's host, but the Mac dials the PC's host
+/// (a standby connection) and the PC streams the Mac's desktop over that, pairing included.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn host_that_cannot_be_reached_dials_out_and_streams_over_standby() {
+    let registry: StandbyRegistry = Arc::default();
+    let r = registry.clone();
+    let pc = start_host_with("standby-pc", vec![], Answer::Allow, move |c| c.standby_from = Some(r)).await;
+    let (targets_tx, targets_rx) = watch::channel(vec![(pc.addr, pc.fingerprint)]);
+    let mac =
+        start_host_with("standby-mac", vec![(320, 180)], Answer::Allow, move |c| c.standby_to = Some(targets_rx)).await;
+
+    wait_for("the Mac's standby connection on the PC", Duration::from_secs(15), || {
+        host::standby_connection(&registry, &mac.fingerprint).is_some()
+    })
+    .await;
+    let via = host::standby_connection(&registry, &mac.fingerprint).unwrap();
+
+    let sink = Arc::new(Collect::default());
+    let (_input_tx, input_rx) = mpsc::unbounded_channel();
+    let (stop, stop_rx) = watch::channel(false);
+    let mut cfg = client_cfg(&mac, "pc", &[(1, 0)]);
+    cfg.target = "127.0.0.1:9".into(); // nothing listens there: only the standby connection works
+    cfg.expected_host = Some(mac.fingerprint);
+    cfg.via = Some(via);
+    let client = tokio::spawn(client::run(cfg, sink.clone(), input_rx, stop_rx));
+    wait_for("frames over the standby connection", Duration::from_secs(30), || {
+        sink.frames.lock().unwrap().get(&1).is_some_and(|v| v.len() >= 3)
+    })
+    .await;
+    assert_eq!(mac.requests.lock().unwrap().len(), 1, "the Mac asked its user once");
+    assert_eq!(sink.pairing_codes.lock().unwrap()[0], mac.requests.lock().unwrap()[0], "same code on both");
+
+    stop.send(true).unwrap();
+    assert_eq!(client.await.unwrap().unwrap(), Ended::Local);
+
+    // The connection stays for the next session (e.g. after changing the number of lanes).
+    let via = host::standby_connection(&registry, &mac.fingerprint).expect("still open");
+    let sink = Arc::new(Collect::default());
+    let (_input_tx, input_rx) = mpsc::unbounded_channel();
+    let (stop, stop_rx) = watch::channel(false);
+    let mut cfg = client_cfg(&mac, "pc", &[(1, 0)]);
+    cfg.target = "127.0.0.1:9".into();
+    cfg.expected_host = Some(mac.fingerprint);
+    cfg.via = Some(via);
+    let client = tokio::spawn(client::run(cfg, sink.clone(), input_rx, stop_rx));
+    wait_for("frames in the second session", Duration::from_secs(30), || {
+        sink.frames.lock().unwrap().get(&1).is_some_and(|v| v.len() >= 3)
+    })
+    .await;
+    assert_eq!(mac.requests.lock().unwrap().len(), 1, "paired already: no second prompt");
+    stop.send(true).unwrap();
+    assert_eq!(client.await.unwrap().unwrap(), Ended::Local);
+    drop(targets_tx);
+    for h in [mac, pc] {
+        h.stop.send(true).unwrap();
+        h.task.await.unwrap().unwrap();
+    }
 }

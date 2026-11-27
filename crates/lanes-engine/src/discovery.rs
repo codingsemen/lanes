@@ -7,8 +7,9 @@
 //!
 //! Some networks drop broadcasts in one direction (Wi-Fi access points often don't pass them on
 //! to wireless clients). So every PC we've heard from also gets our beacons directly: if either
-//! side's broadcasts get through, both see each other. Addresses in `direct` (PCs on another
-//! subnet) are asked directly from the start, with `query` set so they answer.
+//! side's broadcasts get through, both see each other. Addresses in `direct` (remembered PCs,
+//! PCs on another subnet) are asked directly all the time, with `query` set so they answer. That
+//! also works for a Mac behind a VPN that drops what it didn't ask for: the answers are replies.
 //!
 //! The beacon carries the PC's certificate fingerprint; connecting pins it, so a spoofed beacon
 //! can't impersonate a paired PC.
@@ -106,8 +107,8 @@ pub struct Discovery {
     pub targets: Targets,
     pub my_id: Fingerprint,
     pub version: String,
-    /// Always asked directly, in addition to `targets`.
-    pub direct: Vec<SocketAddr>,
+    /// Always asked directly, in addition to `targets` (can change while running).
+    pub direct: watch::Receiver<Vec<SocketAddr>>,
 }
 
 impl Discovery {
@@ -143,7 +144,7 @@ impl Discovery {
 
         let send_direct = |b: &Beacon| {
             let bytes = serde_json::to_vec(&Beacon { query: !b.bye, ..b.clone() }).expect("beacon serializes");
-            let (direct, socket) = (self.direct.clone(), &socket);
+            let (direct, socket) = (self.direct.borrow().clone(), &socket);
             async move {
                 for t in direct {
                     let _ = socket.send_to(&bytes, t).await;
@@ -342,6 +343,7 @@ mod tests {
         let c = changes.clone();
         let (me, me_rx) = watch::channel(Announcement { name: name.into(), port: 47800 + id as u16, sharing: true });
         let (stop, stop_rx) = watch::channel(false);
+        let direct = watch::channel(direct).1;
         let d = Discovery { socket, targets: Targets::Fixed(others), my_id: [id; 32], version: "test".into(), direct };
         let task = tokio::spawn(d.run(
             me_rx,

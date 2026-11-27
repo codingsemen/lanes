@@ -6,6 +6,7 @@ use crate::net::{self, now_us, read_msg, write_msg};
 use crate::trust::{self, Fingerprint, Identity, TrustStore};
 use crate::{DesktopRequest, InputEvent};
 use anyhow::{Context, Result, bail};
+use lanes_core::logging;
 use lanes_proto::msg::{ClientMsg, Hello, HostMsg, PROTOCOL_VERSION};
 use lanes_proto::video::{EncodedFrame, Reassembler, peek_desktop};
 use std::collections::HashMap;
@@ -24,6 +25,9 @@ pub struct ClientConfig {
     pub desktops: Vec<DesktopRequest>,
     pub identity: Identity,
     pub trust: Arc<Mutex<TrustStore>>,
+    /// A standby connection the host opened to this PC (it can't be reached directly, e.g.
+    /// behind a VPN). The session runs over it instead of connecting to `target`.
+    pub via: Option<quinn::Connection>,
 }
 
 /// Why a session ended without an error.
@@ -43,29 +47,21 @@ pub async fn run(
     mut input: mpsc::UnboundedReceiver<InputEvent>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<Ended> {
-    let addr = resolve(&cfg.target).await?;
-    if !crate::lan::on_lan(addr.ip()) {
-        bail!("{}: {}", cfg.target, crate::lan::NOT_LAN);
-    }
-    let pinned = cfg.expected_host.or_else(|| cfg.trust.lock().expect("lock").host_by_address(&cfg.target));
-    let bind: SocketAddr = if addr.is_ipv4() { "0.0.0.0:0".parse()? } else { "[::]:0".parse()? };
-    // Pinned to the LAN adapter, except for this machine itself (127.0.0.1 isn't on it).
-    let socket = crate::lan::udp_socket(bind, !addr.ip().is_loopback())?;
-    socket.bind(&bind.into())?;
-    let mut endpoint =
-        quinn::Endpoint::new(quinn::EndpointConfig::default(), None, socket.into(), Arc::new(quinn::TokioRuntime))?;
-    endpoint.set_default_client_config(net::client_config(&cfg.identity, pinned)?);
-
-    let conn = tokio::time::timeout(Duration::from_secs(5), endpoint.connect(addr, net::SERVER_NAME)?)
-        .await
-        .with_context(|| {
-            format!(
-                "{} ({addr}) doesn't answer. Is Lanes open there with sharing on? A Mac's firewall can block \
-                 Lanes: the Lanes window on the Mac shows how to allow it.",
-                cfg.target
-            )
-        })?
-        .with_context(|| format!("connecting to {}", cfg.target))?;
+    let over_standby = cfg.via.is_some();
+    let (conn, endpoint) = match cfg.via.clone() {
+        Some(conn) => {
+            let fp = trust::peer_fingerprint(&conn)?;
+            if cfg.expected_host.is_some_and(|want| want != fp) {
+                bail!("the standby connection belongs to another PC");
+            }
+            logging::info(format!("session over the standby connection from {}", conn.remote_address()));
+            (conn, None)
+        }
+        None => {
+            let (conn, endpoint) = connect(&cfg).await?;
+            (conn, Some(endpoint))
+        }
+    };
     let host_fp = trust::peer_fingerprint(&conn)?;
 
     let (mut send, mut recv) = conn.open_bi().await?;
@@ -206,14 +202,46 @@ pub async fn run(
     if ended == Ended::Local {
         let _ = write_msg(&mut send, &ClientMsg::Input(InputEvent::ReleaseAll)).await;
         let _ = send.finish();
-        conn.close(0u32.into(), b"client disconnected");
+        if !over_standby {
+            conn.close(0u32.into(), b"client disconnected");
+        } // else: the host's standby connection stays for the next session (finishing the
+        // stream ends this one)
     }
     drop(decoders);
     for t in threads {
         let _ = tokio::task::spawn_blocking(move || t.join()).await;
     }
-    endpoint.wait_idle().await;
+    if let Some(endpoint) = endpoint {
+        endpoint.wait_idle().await;
+    }
     Ok(ended)
+}
+
+/// Connects to `cfg.target` directly.
+async fn connect(cfg: &ClientConfig) -> Result<(quinn::Connection, quinn::Endpoint)> {
+    let addr = resolve(&cfg.target).await?;
+    if !crate::lan::on_lan(addr.ip()) {
+        bail!("{}: {}", cfg.target, crate::lan::NOT_LAN);
+    }
+    let pinned = cfg.expected_host.or_else(|| cfg.trust.lock().expect("lock").host_by_address(&cfg.target));
+    let bind: SocketAddr = if addr.is_ipv4() { "0.0.0.0:0".parse()? } else { "[::]:0".parse()? };
+    // Pinned to the LAN adapter, except for this machine itself (127.0.0.1 isn't on it).
+    let socket = crate::lan::udp_socket(bind, !addr.ip().is_loopback())?;
+    socket.bind(&bind.into())?;
+    let mut endpoint =
+        quinn::Endpoint::new(quinn::EndpointConfig::default(), None, socket.into(), Arc::new(quinn::TokioRuntime))?;
+    endpoint.set_default_client_config(net::client_config(&cfg.identity, pinned)?);
+    let conn = tokio::time::timeout(Duration::from_secs(5), endpoint.connect(addr, net::SERVER_NAME)?)
+        .await
+        .with_context(|| {
+            format!(
+                "{} ({addr}) doesn't answer. Is Lanes open there with sharing on? A Mac's firewall or VPN can \
+                 block Lanes: the Lanes window on the Mac shows what to allow.",
+                cfg.target
+            )
+        })?
+        .with_context(|| format!("connecting to {}", cfg.target))?;
+    Ok((conn, endpoint))
 }
 
 async fn resolve(target: &str) -> Result<SocketAddr> {

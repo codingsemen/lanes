@@ -11,6 +11,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub const ALPN: &[u8] = b"lanes/2";
+/// A connection a host opens to a PC that wants to view it but can't reach it (the host is
+/// behind a VPN or firewall that only lets its own outgoing connections through). The PC starts
+/// sessions over it as if it had connected itself.
+pub const ALPN_STANDBY: &[u8] = b"lanes/2-standby";
 pub const SERVER_NAME: &str = "lanes";
 
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
@@ -35,13 +39,17 @@ pub fn server_config(identity: &Identity) -> Result<quinn::ServerConfig> {
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_client_cert_verifier(verifier)
         .with_single_cert(vec![identity.cert.clone()], identity.private_key())?;
-    tls.alpn_protocols = vec![ALPN.to_vec()];
+    tls.alpn_protocols = vec![ALPN.to_vec(), ALPN_STANDBY.to_vec()];
     let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
     cfg.transport_config(transport());
     Ok(cfg)
 }
 
 pub fn client_config(identity: &Identity, pinned: Option<Fingerprint>) -> Result<quinn::ClientConfig> {
+    client_config_for(identity, pinned, ALPN)
+}
+
+pub fn client_config_for(identity: &Identity, pinned: Option<Fingerprint>, alpn: &[u8]) -> Result<quinn::ClientConfig> {
     let provider = provider();
     let verifier = PinVerifier::new(pinned, &provider);
     let mut tls = rustls::ClientConfig::builder_with_provider(provider)
@@ -49,10 +57,15 @@ pub fn client_config(identity: &Identity, pinned: Option<Fingerprint>) -> Result
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_client_auth_cert(vec![identity.cert.clone()], identity.private_key())?;
-    tls.alpn_protocols = vec![ALPN.to_vec()];
+    tls.alpn_protocols = vec![alpn.to_vec()];
     let mut cfg = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
     cfg.transport_config(transport());
     Ok(cfg)
+}
+
+/// The protocol the peer chose (`ALPN` or `ALPN_STANDBY`).
+pub fn alpn(conn: &quinn::Connection) -> Option<Vec<u8>> {
+    conn.handshake_data()?.downcast::<quinn::crypto::rustls::HandshakeData>().ok()?.protocol
 }
 
 pub async fn write_msg<T: Serialize>(send: &mut SendStream, msg: &T) -> Result<()> {

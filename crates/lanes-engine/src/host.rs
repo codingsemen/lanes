@@ -29,10 +29,25 @@ pub struct HostConfig {
     pub pairing: Option<mpsc::UnboundedSender<PairingRequest>>,
     /// Who is connected right now (for the UI).
     pub events: Option<mpsc::UnboundedSender<HostEvent>>,
+    /// PCs to keep a standby connection open to (address of their host, their ID): they can
+    /// start a session over it even if they can't reach this PC themselves.
+    pub standby_to: Option<watch::Receiver<Vec<(SocketAddr, Fingerprint)>>>,
+    /// Where standby connections other PCs open to this one are kept, by their ID.
+    pub standby_from: Option<StandbyRegistry>,
     /// Pin the socket to the LAN adapter (see `lan::pin_to_lan`). Off for same-machine tests:
     /// a pinned socket can't talk to 127.0.0.1.
     pub pin_to_lan: bool,
 }
+
+/// Standby connections from other PCs, by their ID (see `net::ALPN_STANDBY`).
+pub type StandbyRegistry = Arc<Mutex<HashMap<Fingerprint, quinn::Connection>>>;
+
+/// A live standby connection from `host`, if there is one.
+pub fn standby_connection(registry: &StandbyRegistry, host: &Fingerprint) -> Option<quinn::Connection> {
+    registry.lock().expect("lock").get(host).filter(|c| c.close_reason().is_none()).cloned()
+}
+
+const STANDBY_EVERY: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostEvent {
@@ -78,6 +93,15 @@ pub async fn serve(
     }
     let cfg = Arc::new(cfg);
     let current: Arc<Mutex<Option<quinn::Connection>>> = Arc::default();
+    if cfg.standby_to.is_some() {
+        tokio::spawn(standby_dialer(
+            endpoint.clone(),
+            cfg.clone(),
+            platform.clone(),
+            current.clone(),
+            shutdown.clone(),
+        ));
+    }
 
     loop {
         tokio::select! {
@@ -92,6 +116,7 @@ pub async fn serve(
                 tokio::spawn(async move {
                     let remote = incoming.remote_address();
                     match incoming.await {
+                        Ok(conn) if net::alpn(&conn).as_deref() == Some(net::ALPN_STANDBY) => keep_standby(conn, &cfg),
                         Ok(conn) => {
                             if let Err(e) = session(conn, cfg, platform, current).await {
                                 logging::warn(format!("session with {remote} ended: {e:#}"));
@@ -113,15 +138,103 @@ pub async fn serve(
     Ok(())
 }
 
+/// Another PC opened a standby connection to this one: keep it for `client::run` until it closes.
+fn keep_standby(conn: quinn::Connection, cfg: &HostConfig) {
+    let Some(registry) = cfg.standby_from.clone() else {
+        conn.close(2u32.into(), b"no standby here");
+        return;
+    };
+    let Ok(peer) = trust::peer_fingerprint(&conn) else { return };
+    logging::info(format!("standby connection from {} ({})", trust::short_fingerprint(&peer), conn.remote_address()));
+    registry.lock().expect("lock").insert(peer, conn.clone());
+    tokio::spawn(async move {
+        conn.closed().await;
+        let mut r = registry.lock().expect("lock");
+        if r.get(&peer).is_some_and(|c| c.stable_id() == conn.stable_id()) {
+            r.remove(&peer);
+        }
+    });
+}
+
+/// Keeps a standby connection open to every PC in `standby_to` and serves the sessions they
+/// start over it, one after another.
+async fn standby_dialer(
+    endpoint: quinn::Endpoint,
+    cfg: Arc<HostConfig>,
+    platform: Arc<dyn HostPlatform>,
+    current: Arc<Mutex<Option<quinn::Connection>>>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let Some(targets) = cfg.standby_to.clone() else { return };
+    let links: Arc<Mutex<HashMap<Fingerprint, quinn::Connection>>> = Arc::default();
+    let dialing: Arc<Mutex<std::collections::HashSet<Fingerprint>>> = Arc::default();
+    let mut tick = tokio::time::interval(STANDBY_EVERY);
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {}
+            _ = shutdown.changed() => if *shutdown.borrow() { break },
+        }
+        let wanted = targets.borrow().clone();
+        links.lock().expect("lock").retain(|fp, c| c.close_reason().is_none() && wanted.iter().any(|(_, w)| w == fp));
+        for (addr, fp) in wanted {
+            if links.lock().expect("lock").contains_key(&fp)
+                || !dialing.lock().expect("lock").insert(fp)
+                || !crate::lan::on_lan(addr.ip())
+            {
+                continue;
+            }
+            let (endpoint, cfg, platform, current) = (endpoint.clone(), cfg.clone(), platform.clone(), current.clone());
+            let (links, dialing) = (links.clone(), dialing.clone());
+            tokio::spawn(async move {
+                let link = async {
+                    let client = net::client_config_for(&cfg.identity, Some(fp), net::ALPN_STANDBY)?;
+                    let conn = endpoint.connect_with(client, addr, net::SERVER_NAME)?;
+                    Ok::<_, anyhow::Error>(tokio::time::timeout(Duration::from_secs(3), conn).await??)
+                }
+                .await;
+                dialing.lock().expect("lock").remove(&fp);
+                let conn = match link {
+                    Ok(c) => c,
+                    Err(_) => return, // not reachable or not listening: next round
+                };
+                logging::info(format!("standby connection open to {} ({addr})", trust::short_fingerprint(&fp)));
+                links.lock().expect("lock").insert(fp, conn.clone());
+                // Each session the PC starts arrives as a new stream on this connection.
+                while let Ok((send, recv)) = conn.accept_bi().await {
+                    let (cfg, platform, current) = (cfg.clone(), platform.clone(), current.clone());
+                    if let Err(e) = session_on(conn.clone(), send, recv, cfg, platform, current).await {
+                        logging::warn(format!("session over standby connection to {addr} ended: {e:#}"));
+                    }
+                }
+            });
+        }
+    }
+    for c in links.lock().expect("lock").values() {
+        c.close(0u32.into(), b"host stopped");
+    }
+}
+
 async fn session(
     conn: quinn::Connection,
     cfg: Arc<HostConfig>,
     platform: Arc<dyn HostPlatform>,
     current: Arc<Mutex<Option<quinn::Connection>>>,
 ) -> Result<()> {
-    let remote = conn.remote_address();
-    let (mut send, mut recv) =
+    let (send, recv) =
         tokio::time::timeout(Duration::from_secs(5), conn.accept_bi()).await.context("client sent no hello")??;
+    session_on(conn, send, recv, cfg, platform, current).await
+}
+
+/// One session, on the control stream the client opened.
+async fn session_on(
+    conn: quinn::Connection,
+    mut send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
+    cfg: Arc<HostConfig>,
+    platform: Arc<dyn HostPlatform>,
+    current: Arc<Mutex<Option<quinn::Connection>>>,
+) -> Result<()> {
+    let remote = conn.remote_address();
     let Some(ClientMsg::Hello(hello)) = read_msg::<ClientMsg>(&mut recv).await? else {
         anyhow::bail!("expected hello");
     };
@@ -147,7 +260,9 @@ async fn session(
         anyhow::bail!("{} ({remote}): {reason}", hello.client_name);
     }
     logging::info(format!("{} ({remote}) connected, {} desktop(s)", hello.client_name, hello.desktops.len()));
-    if let Some(old) = current.lock().expect("lock").replace(conn.clone()) {
+    if let Some(old) = current.lock().expect("lock").replace(conn.clone())
+        && old.stable_id() != conn.stable_id()
+    {
         old.close(1u32.into(), b"replaced by a new session");
     }
 
