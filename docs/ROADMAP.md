@@ -51,6 +51,19 @@ New ideas go to **Backlog**.
       Replaces the Terminal line for updates (it stays for the first install)
 - [ ] Pairing by typing the code: the host shows it, the connecting PC enters it (proves the
       connection end to end; replaces comparing + Allow)
+- [x] Hardware H.264 on the Mac (VideoToolbox), fresh frames encoded at once, 60 fps default,
+      3 lines per wheel notch; both sides' numbers in the viewing PC's log (fps per lane, what
+      the host captured and sent, encode/decode time, round trip, drawing time)
+- [x] Overlay button in lane windows (drag anywhere, lights up on hover): lanes, resolution and
+      frame rate per PC, the other PC's pointer on/off, stats, disconnect
+- [x] Devices page: Connections (who views whom, both ways); each PC's card keeps its own
+      lanes and quality; OS shown
+- [ ] Find why the Mac sends ~30 fps instead of 60 (data now arrives in the PC's log)
+- [ ] The other PC's pointer drawn on the viewing PC (shape from the host, position local),
+      like Parsec: the pointer looks like the Mac's and still moves without delay
+- [ ] Decode on the GPU (Media Foundation / D3D11) and draw with Direct3D; overlay menu in the
+      Lanes style instead of the Windows menu
+- [ ] Sound (stream the host's audio; the overlay gets Sound on/off)
 - [ ] Mac as viewer: lane windows for other PCs' screens on the Mac (today the session connects
       but there's nothing to draw into); PC keys from the Mac keyboard (⌘→Ctrl)
 - [ ] **Validate on the M2 Pro**: discovery both ways (Local Network prompt, firewall), pairing,
