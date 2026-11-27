@@ -18,12 +18,14 @@ use objc2::{AllocAnyThread, DefinedClass, define_class, msg_send};
 use objc2_core_foundation::{CFRetained, CGRect};
 use objc2_core_graphics::{
     CGDirectDisplayID, CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayMode, CGGetActiveDisplayList,
+    kCGDisplayStreamYCbCrMatrix_ITU_R_601_4,
 };
 use objc2_core_media::{CMSampleBuffer, CMTime};
 use objc2_core_video::{
     CVPixelBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow, CVPixelBufferGetHeight,
     CVPixelBufferGetPixelFormatType, CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
-    CVPixelBufferUnlockBaseAddress, kCVPixelFormatType_32BGRA, kCVReturnSuccess,
+    CVPixelBufferUnlockBaseAddress, kCVPixelFormatType_32BGRA, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+    kCVReturnSuccess,
 };
 use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol};
 use objc2_screen_capture_kit::{
@@ -184,13 +186,14 @@ fn copy_frame(sample: &CMSampleBuffer, cpu: bool) -> Option<BgraFrame> {
     unsafe {
         let image = sample.image_buffer()?;
         let pb = &*image;
-        if CVPixelBufferGetPixelFormatType(pb) != kCVPixelFormatType_32BGRA {
-            return None;
-        }
+        let format = CVPixelBufferGetPixelFormatType(pb);
         let native = Some(NativeImage(Arc::new(MacPixelBuffer(image.clone()))));
         let (w, h) = (CVPixelBufferGetWidth(pb), CVPixelBufferGetHeight(pb));
-        if !cpu {
+        if !cpu && (format == kCVPixelFormatType_32BGRA || format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) {
             return (w > 0).then_some(BgraFrame { width: w as u32, height: h as u32, data: Vec::new(), native });
+        }
+        if format != kCVPixelFormatType_32BGRA {
+            return None; // a YUV frame from before switching back to BGRA
         }
         if CVPixelBufferLockBaseAddress(pb, CVPixelBufferLockFlags::ReadOnly) != kCVReturnSuccess {
             return None;
@@ -252,6 +255,8 @@ pub(super) fn shareable_content() -> Result<Retained<SCShareableContent>> {
 
 pub struct SckCapturer {
     stream: Retained<SCStream>,
+    /// Changed when the encoder reads the GPU buffer itself (YUV instead of BGRA).
+    config: Retained<SCStreamConfiguration>,
     _output: Retained<FrameOutput>,
     _queue: DispatchRetained<DispatchQueue>,
     shared: Arc<Shared>,
@@ -284,10 +289,10 @@ impl SckCapturer {
         let queue = DispatchQueue::new("lanes.capture", None);
         // SAFETY: valid objects; setters take plain values; the output and queue outlive the
         // stream (they're owned by the capturer, which stops the stream on drop).
+        let config = unsafe { SCStreamConfiguration::new() };
         let stream = unsafe {
             let filter =
                 SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &display, &NSArray::new());
-            let config = SCStreamConfiguration::new();
             config.setWidth(size.0 as usize);
             config.setHeight(size.1 as usize);
             config.setPixelFormat(kCVPixelFormatType_32BGRA);
@@ -324,7 +329,7 @@ impl SckCapturer {
             unsafe { s.0.startCaptureWithCompletionHandler(Some(&block)) };
         })?;
         lanes_core::logging::info(format!("capturing display {index} ({id}) at {}x{}", size.0, size.1));
-        Ok(Self { stream, _output: output, _queue: queue, shared, size })
+        Ok(Self { stream, config, _output: output, _queue: queue, shared, size })
     }
 }
 
@@ -351,8 +356,21 @@ impl Capturer for SckCapturer {
         }
     }
 
+    /// VideoToolbox reads the GPU buffer: ScreenCaptureKit then delivers YUV 4:2:0 (converted on
+    /// the GPU by the window server), so the encoder skips its own colour conversion. BT.601
+    /// limited range, what the viewing side converts back with.
     fn set_cpu_pixels(&mut self, needed: bool) {
         self.shared.skip_cpu.store(!needed, Ordering::Relaxed);
+        // SAFETY: plain setters on our configuration; the stream applies it asynchronously.
+        unsafe {
+            if needed {
+                self.config.setPixelFormat(kCVPixelFormatType_32BGRA);
+            } else {
+                self.config.setPixelFormat(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+                self.config.setColorMatrix(kCGDisplayStreamYCbCrMatrix_ITU_R_601_4);
+            }
+            self.stream.updateConfiguration_completionHandler(&self.config, None);
+        }
     }
 
     fn delivered(&mut self) -> Option<u32> {
