@@ -41,6 +41,11 @@ New ideas go to **Backlog**.
 - [x] Behind a company VPN: remembered PCs asked directly (installer remembers the PC it came
       from), standby connections from the Mac so the PC can start sessions over them; pinning
       only when a VPN took the route; Copy works (clipboard), buttons react to hover/press
+- [ ] PC → Mac over the Mac's standby connection (Mac → PC works since ci.18)
+- [ ] Pairing by typing the code: the host shows it, the connecting PC enters it (proves the
+      connection end to end; replaces comparing + Allow)
+- [ ] Mac as viewer: lane windows for other PCs' screens on the Mac (today the session connects
+      but there's nothing to draw into); PC keys from the Mac keyboard (⌘→Ctrl)
 - [ ] **Validate on the M2 Pro**: discovery both ways (Local Network prompt, firewall), pairing,
       picture, mouse, keyboard (German layout: ^ and < keys may be swapped on ISO Macs), 1 lane
 - [ ] Fix whatever that run shows
