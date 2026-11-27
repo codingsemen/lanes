@@ -34,3 +34,44 @@ pub fn relaunch() -> bool {
     };
     std::process::Command::new("/bin/sh").arg("-c").arg(cmd).spawn().is_ok()
 }
+
+/// Every `Lanes….app` in /Applications and ~/Applications (e.g. "Lanes 2.app" when a new copy
+/// was dropped next to the old one). macOS treats each copy as its own app with its own permissions.
+pub fn installed_copies() -> Vec<std::path::PathBuf> {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let dirs = [Some(std::path::PathBuf::from("/Applications")), home.map(|h| h.join("Applications"))];
+    let mut out: Vec<_> = dirs
+        .into_iter()
+        .flatten()
+        .filter_map(|d| std::fs::read_dir(d).ok())
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            name.starts_with("Lanes") && name.ends_with(".app") && p.join("Contents/MacOS/lanes").is_file()
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// Moves every copy except the running one to the Bin (~/.Trash, so it can be put back).
+pub fn trash_other_copies() -> Result<usize, String> {
+    let running = firewall::app_path().ok_or("can't tell which copy is running")?;
+    let trash = std::path::PathBuf::from(std::env::var_os("HOME").ok_or("no home folder")?).join(".Trash");
+    let mut moved = 0;
+    for copy in installed_copies().into_iter().filter(|c| *c != running) {
+        let name = copy.file_name().expect("listed by name").to_string_lossy().to_string();
+        let mut target = trash.join(&name);
+        for i in 2.. {
+            if !target.exists() {
+                break;
+            }
+            target = trash.join(format!("{} {i}.app", name.trim_end_matches(".app")));
+        }
+        std::fs::rename(&copy, &target).map_err(|e| format!("{}: {e}", copy.display()))?;
+        moved += 1;
+    }
+    Ok(moved)
+}
