@@ -135,34 +135,74 @@ fn network_check(say: &mut dyn FnMut(String)) {
     use lanes_engine::discovery::{self, Targets};
     // This PC's own Lanes answers too when it runs: proof that listening here works.
     let me = lanes_engine::trust::Identity::load_or_create(&lanes_core::store::data_dir()).ok().map(|i| i.fingerprint);
-    // Its own port: other PCs answer a query directly to whoever asked.
-    let socket = match discovery::bind(std::net::SocketAddr::from(([0, 0, 0, 0], 0))) {
-        Ok(s) => s,
-        Err(e) => return say(format!("network check: can't open a UDP socket: {e}")),
-    };
+    let lan = lanes_engine::lan::lan_interface();
+    match &lan {
+        Some((name, _, ip)) => say(format!("LAN adapter: {name} ({ip})")),
+        None => say("LAN adapter: none found (no Wi-Fi/Ethernet with a local address)".to_string()),
+    }
+    #[cfg(target_os = "macos")]
+    if let Some((_, _, ip)) = &lan {
+        // Where the system sends traffic for the home network (a VPN may take it).
+        let probe_ip = std::net::Ipv4Addr::from(u32::from(*ip) & 0xFFFF_FF00 | 1);
+        let out = std::process::Command::new("/sbin/route").args(["-n", "get", &probe_ip.to_string()]).output();
+        let iface = out
+            .ok()
+            .and_then(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .find_map(|l| l.trim().strip_prefix("interface:").map(|v| v.trim().to_string()))
+            })
+            .unwrap_or_else(|| "unknown".into());
+        let note = if iface.starts_with("utun") || iface.starts_with("ipsec") || iface.starts_with("ppp") {
+            " (a VPN tunnel: without pinning, replies to your PCs would go there)"
+        } else {
+            ""
+        };
+        say(format!("route to your network ({probe_ip}): {iface}{note}"));
+    }
     let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
         Ok(rt) => rt,
         Err(e) => return say(format!("network check: {e}")),
     };
     let name = format!("{} (network check)", controller::machine_name());
     let targets = Targets::Broadcast { port: DISCOVERY_PORT };
-    let heard = match rt.block_on(discovery::probe(socket, &targets, &name, Duration::from_secs(3))) {
-        Ok(h) => h,
-        Err(e) => return say(format!("network check: {e:#}")),
+    // On a Mac, ask twice: as the system routes it, and pinned to the LAN adapter like Lanes does.
+    let runs: &[(bool, &str)] = if cfg!(target_os = "macos") {
+        &[(false, " (system route)"), (true, " (pinned to LAN adapter)")]
+    } else {
+        &[(true, "")]
     };
-    let mut others = 0;
-    for (from, name, id) in heard {
-        if id.is_some() && id == me {
-            say("network check: this PC's own Lanes answers (it's listening)".to_string());
-        } else {
-            others += 1;
-            say(format!("network check: {name} answers from {}", from.ip()));
+    for (pin, label) in runs {
+        // Its own port: other PCs answer a query directly to whoever asked.
+        let socket = match discovery::bind_with(std::net::SocketAddr::from(([0, 0, 0, 0], 0)), *pin) {
+            Ok(s) => s,
+            Err(e) => {
+                say(format!("network check{label}: can't open a UDP socket: {e}"));
+                continue;
+            }
+        };
+        let heard = match rt.block_on(discovery::probe(socket, &targets, &name, Duration::from_secs(3))) {
+            Ok(h) => h,
+            Err(e) => {
+                say(format!("network check{label}: {e:#}"));
+                continue;
+            }
+        };
+        let mut others = 0;
+        for (from, name, id) in heard {
+            if id.is_some() && id == me {
+                say(format!("network check{label}: this PC's own Lanes answers (it's listening)"));
+            } else {
+                others += 1;
+                say(format!("network check{label}: {name} answers from {}", from.ip()));
+            }
         }
-    }
-    if others == 0 {
-        say("network check: no other Lanes answered within 3 s. If your other PC lists this one, something \
-             here blocks incoming traffic (firewall, VPN, security software, or on a Mac the Local Network \
-             permission)."
-            .to_string());
+        if others == 0 {
+            say(format!(
+                "network check{label}: no other Lanes answered within 3 s. If your other PC lists this one, \
+                 something here blocks incoming traffic (firewall, VPN, security software, or on a Mac the \
+                 Local Network permission)."
+            ));
+        }
     }
 }
