@@ -15,12 +15,17 @@ enum Page {
     Settings,
 }
 
+/// Lines of a running "Check this PC" and whether it has finished.
+type CheckState = std::sync::Arc<std::sync::Mutex<(Vec<String>, bool)>>;
+
 pub struct LanesApp {
     ctl: Controller,
     page: Page,
     name_edit: String,
     hidden: bool,
     quitting: bool,
+    /// "Check this PC": report lines so far and whether it's finished.
+    check: Option<CheckState>,
     #[cfg(target_os = "macos")]
     mac_status: Option<(
         std::time::Instant,
@@ -46,6 +51,7 @@ impl LanesApp {
             name_edit,
             hidden: false,
             quitting: false,
+            check: None,
             #[cfg(target_os = "macos")]
             mac_status: None,
             #[cfg(target_os = "macos")]
@@ -123,6 +129,7 @@ impl eframe::App for LanesApp {
                 });
             });
 
+        self.check_modal(&ctx);
         self.pairing_modal(&ctx);
         self.toasts(&ctx);
     }
@@ -472,25 +479,34 @@ impl LanesApp {
             }
             if !cfg!(target_os = "macos") {
                 let url = self.ctl.download_page_url();
-                let help = match &url {
-                    Some(u) if self.ctl.download_page_has_mac_app() => format!("{u} — Lanes for Windows and Mac"),
-                    Some(u) => format!("{u} — open it on another PC to get Lanes"),
-                    None => "A page your other PCs open in a browser to get Lanes".into(),
+                let help = if self.ctl.download_page_has_mac_app() {
+                    "Your other PCs and Macs open it in a browser to get Lanes"
+                } else {
+                    "Your other PCs open it in a browser to get Lanes"
                 };
-                setting_row(ui, "Download page", &help, |ui| {
+                setting_row(ui, "Download page", help, |ui| {
                     let mut on = self.ctl.settings().download_page.enabled;
                     if toggle(ui, &mut on).changed() {
                         self.ctl.update_settings(|s| s.download_page.enabled = on);
                     }
-                    if let Some(u) = &url {
-                        if secondary_button(ui, "Open").clicked() {
-                            open_path(std::path::Path::new(u));
-                        }
-                        if secondary_button(ui, "Copy").clicked() {
-                            ui.ctx().copy_text(u.clone());
-                        }
-                    }
                 });
+                if let Some(u) = &url {
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new(u).font(egui::FontId::monospace(13.0)).color(ACCENT_2))
+                                .selectable(true),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if secondary_button(ui, "Open").clicked() {
+                                open_path(std::path::Path::new(u));
+                            }
+                            if secondary_button(ui, "Copy").clicked() {
+                                ui.ctx().copy_text(u.clone());
+                            }
+                        });
+                    });
+                    ui.add_space(8.0);
+                }
                 if let Some(e) = self.ctl.download_page_error() {
                     ui.label(RichText::new(e).size(12.5).color(DANGER));
                     ui.add_space(6.0);
@@ -809,6 +825,10 @@ impl LanesApp {
                     );
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let what = if cfg!(target_os = "macos") { "Check this Mac" } else { "Check this PC" };
+                    if secondary_button(ui, what).clicked() {
+                        self.start_check(ui.ctx());
+                    }
                     if secondary_button(ui, "Open log").clicked() {
                         open_path(&lanes_core::store::data_dir().join("logs").join("lanes.log"));
                     }
@@ -821,6 +841,95 @@ impl LanesApp {
     }
 
     // ----- Overlays -------------------------------------------------------------------------
+
+    /// Runs the same checks as `lanes diagnose` in the background, with Lanes' own permissions.
+    fn start_check(&mut self, ctx: &egui::Context) {
+        let mut lines = Vec::new();
+        let peers = self.ctl.peers();
+        if peers.is_empty() {
+            lines.push("Lanes lists: no other PCs".to_string());
+        }
+        for p in &peers {
+            lines.push(format!(
+                "Lanes lists: {} at {}{}",
+                p.name,
+                p.address,
+                if p.sharing { "" } else { " (not sharing)" }
+            ));
+        }
+        lines.push(format!("sharing: {:?}, viewers: {}", self.ctl.host_state(), self.ctl.guests().len()));
+        let state = std::sync::Arc::new(std::sync::Mutex::new((lines, false)));
+        let (shared, ctx) = (state.clone(), ctx.clone());
+        let capture = self.ctl.guests().is_empty();
+        std::thread::spawn(move || {
+            let checks = crate::diagnose::Checks { capture, input: false };
+            crate::diagnose::report(checks, &mut |line| {
+                shared.lock().unwrap_or_else(|e| e.into_inner()).0.push(line.to_string());
+                ctx.request_repaint();
+            });
+            shared.lock().unwrap_or_else(|e| e.into_inner()).1 = true;
+            ctx.request_repaint();
+        });
+        self.check = Some(state);
+    }
+
+    fn check_modal(&mut self, ctx: &egui::Context) {
+        let Some(state) = self.check.clone() else { return };
+        let (lines, done) = state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let text = lines.join("\n");
+        let mut close = false;
+        let modal = egui::Modal::new(Id::unique("check"))
+            .backdrop_color(Color32::from_black_alpha(170))
+            .frame(
+                egui::Frame::new()
+                    .fill(SURFACE)
+                    .stroke(Stroke::new(1.0, BORDER))
+                    .corner_radius(CornerRadius::same(18))
+                    .inner_margin(Margin::same(24)),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(640.0);
+                ui.horizontal(|ui| {
+                    let title = if cfg!(target_os = "macos") { "Check this Mac" } else { "Check this PC" };
+                    ui.label(strong(title, 19.0));
+                    if !done {
+                        spinner(ui);
+                        ui.label(muted("a few seconds…"));
+                    }
+                });
+                ui.add_space(10.0);
+                egui::Frame::new()
+                    .fill(BG)
+                    .stroke(Stroke::new(1.0, BORDER))
+                    .corner_radius(CornerRadius::same(RADIUS_SM))
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical().max_height(360.0).stick_to_bottom(true).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.add(
+                                egui::Label::new(RichText::new(&text).font(egui::FontId::monospace(12.0)).color(TEXT))
+                                    .wrap()
+                                    .selectable(true),
+                            );
+                        });
+                    });
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    ui.label(muted("Send this to whoever helps you set up Lanes."));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if secondary_button(ui, "Close").clicked() {
+                            close = true;
+                        }
+                        if done && secondary_button(ui, "Copy").clicked() {
+                            ui.ctx().copy_text(text.clone());
+                        }
+                    });
+                });
+            });
+        if close || (done && modal.should_close()) {
+            self.check = None;
+        }
+    }
 
     fn pairing_modal(&mut self, ctx: &egui::Context) {
         let Some(req) = self.ctl.incoming().first() else { return };

@@ -4,6 +4,7 @@
 
 mod cli;
 mod controller;
+mod diagnose;
 mod download;
 #[cfg(any(test, target_os = "macos"))]
 mod keymap;

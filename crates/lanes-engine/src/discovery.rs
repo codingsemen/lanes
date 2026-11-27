@@ -223,12 +223,13 @@ impl Discovery {
 /// Asks every Lanes on the network to answer right away and collects who does within `wait`.
 /// A network check: if other PCs list this one but nobody answers here, something on this PC
 /// blocks incoming traffic.
+/// Answers come back as (address, name, id).
 pub async fn probe(
     socket: StdUdpSocket,
     targets: &Targets,
     name: &str,
     wait: Duration,
-) -> Result<Vec<(SocketAddr, String)>> {
+) -> Result<Vec<(SocketAddr, String, Option<Fingerprint>)>> {
     let socket = UdpSocket::from_std(socket)?;
     let mut id = [0u8; 32];
     ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut id)
@@ -247,20 +248,21 @@ pub async fn probe(
     for t in self::targets(targets) {
         let _ = socket.send_to(&send(&b), t).await;
     }
-    let mut heard: Vec<(SocketAddr, String)> = Vec::new();
+    let mut heard: Vec<(SocketAddr, String, Option<Fingerprint>)> = Vec::new();
     let mut buf = vec![0u8; 2048];
     let deadline = tokio::time::Instant::now() + wait;
     while let Ok(r) = tokio::time::timeout_at(deadline, socket.recv_from(&mut buf)).await {
         let Ok((n, from)) = r else { continue };
         let Ok(got) = serde_json::from_slice::<Beacon>(&buf[..n]) else { continue };
-        if got.app == APP && got.id != b.id && !got.bye && !heard.iter().any(|(a, _)| a.ip() == from.ip()) {
-            heard.push((from, got.name));
+        let id = from_hex(&got.id);
+        if got.app == APP && got.id != b.id && !got.bye && !heard.iter().any(|(_, _, i)| *i == id) {
+            heard.push((from, got.name, id));
         }
     }
     // Leave right away, so the probe doesn't linger in other PCs' lists.
     b.query = false;
     b.bye = true;
-    for t in self::targets(targets).into_iter().chain(heard.iter().map(|(a, _)| *a)) {
+    for t in self::targets(targets).into_iter().chain(heard.iter().map(|(a, ..)| *a)) {
         let _ = socket.send_to(&send(&b), t).await;
     }
     Ok(heard)
@@ -391,6 +393,7 @@ mod tests {
         let heard = probe(probe_socket, &Targets::Fixed(vec![pa]), "check", Duration::from_millis(500)).await.unwrap();
         assert_eq!(heard.len(), 1);
         assert_eq!(heard[0].1, "Windows PC");
+        assert_eq!(heard[0].2, Some([1; 32]));
         eventually("probe gone from A", || snapshot(&a.peers).is_empty()).await;
         a.stop.send(true).unwrap();
         a.task.await.unwrap().unwrap();

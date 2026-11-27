@@ -85,9 +85,11 @@ push to `main` puts `lanes.exe` and `Lanes-macOS.zip` on the pre-release
 
 Keys go by position (your Mac's layout decides the character). Shortcuts work the PC way:
 **Ctrl → ⌘**, **Alt → ⌥**, **Windows key → ⌃**. Closing the window minimizes Lanes to the Dock
-while the Mac is shared. `lanes diagnose` (in `Lanes.app/Contents/MacOS`) checks permissions,
-firewall, network and screen capture; its network check asks who's there and lists every Lanes
-that answers. Run from Terminal it uses Terminal's Local Network permission, not Lanes'.
+while the Mac is shared. **Settings → Check this Mac** checks permissions, firewall, network
+(asks who's there and lists every Lanes that answers) and screen capture, with a Copy button.
+The same check runs as `lanes diagnose` from Terminal (`Lanes.app/Contents/MacOS/lanes`; the
+app may be in `~/Applications` on a Mac without admin rights), but there it uses Terminal's
+Local Network permission instead of Lanes'.
 
 macOS remembers permissions per signing certificate. CI signs with one fixed certificate (repo
 secrets `MACOS_CERT_P12` / `MACOS_CERT_PASSWORD`, see docs/BUILD.md), so new builds keep them.

@@ -1,0 +1,168 @@
+//! `lanes diagnose` and the window's "Check this PC": what sharing needs, step by step.
+
+use crate::controller;
+use lanes_core::brand;
+use lanes_core::store::SettingsStore;
+use std::time::{Duration, Instant};
+
+const VERSION: &str = crate::cli::VERSION;
+
+/// What to check besides the basics.
+#[derive(Debug, Clone, Copy)]
+pub struct Checks {
+    /// Capture one frame per display and encode it (skip while someone is viewing this PC).
+    pub capture: bool,
+    /// Move the pointer to the middle of display 0 and read it back.
+    pub input: bool,
+}
+
+/// What sharing this PC needs, checked step by step: permissions and firewall (Mac), network
+/// interfaces, who answers on the network, each display with one real frame, and the encoder.
+/// Writes one line at a time to `out`. Returns false if capture was asked for and failed.
+pub fn report(checks: Checks, out: &mut dyn FnMut(&str)) -> bool {
+    let mut say = |s: String| out(&s);
+    say(format!("{} {VERSION} on {} {}", brand::NAME, std::env::consts::OS, std::env::consts::ARCH));
+    say(format!("settings: {}", SettingsStore::default_path().display()));
+    #[cfg(target_os = "macos")]
+    {
+        let p = crate::mac::permissions::status();
+        let yes = |b: bool| if b { "allowed" } else { "NOT allowed" };
+        say(format!("screen recording: {}", yes(p.screen_recording)));
+        say(format!("accessibility:    {}", yes(p.accessibility)));
+        let copies: Vec<String> = crate::mac::installed_copies().iter().map(|p| p.display().to_string()).collect();
+        say(format!(
+            "running:          {}",
+            crate::mac::firewall::app_path().map(|p| p.display().to_string()).unwrap_or_default()
+        ));
+        say(format!("installed copies: {}", if copies.is_empty() { "none".into() } else { copies.join(", ") }));
+        let fw = crate::mac::firewall::status();
+        say(format!(
+            "firewall:         {}",
+            match (fw.enabled, fw.block_all, fw.lanes_allowed) {
+                (false, _, _) => "off",
+                (true, true, _) => "on, BLOCKS ALL incoming connections",
+                (true, false, true) => "on, Lanes allowed",
+                (true, false, false) => "on, Lanes NOT allowed (your PCs can't connect)",
+            }
+        ));
+        for (i, (id, r)) in crate::mac::capture::displays().iter().enumerate() {
+            say(format!(
+                "display {i}: id {id}, {}x{} points at ({}, {})",
+                r.size.width, r.size.height, r.origin.x, r.origin.y
+            ));
+        }
+    }
+    for iface in if_addrs::get_if_addrs().unwrap_or_default() {
+        if !iface.is_loopback() {
+            say(format!("network: {} {}", iface.name, iface.ip()));
+        }
+    }
+    network_check(&mut say);
+    if !checks.capture {
+        say("screen capture: skipped (someone is viewing this PC right now)".into());
+        return true;
+    }
+    let platform = crate::cli::native_platform();
+    let mut captured = 0;
+    for index in 0..lanes_core::settings::MAX_DESKTOPS as u32 {
+        let started = Instant::now();
+        let mut cap = match platform.open_display(index) {
+            Ok(c) => c,
+            Err(e) if index > 0 && e.to_string().contains("does not exist") => break,
+            Err(e) => {
+                say(format!("display {index}: can't capture: {e:#}"));
+                continue;
+            }
+        };
+        let (w, h) = cap.size();
+        let opened = started.elapsed();
+        let mut frame = None;
+        let until = Instant::now() + Duration::from_secs(3);
+        while frame.is_none() && Instant::now() < until {
+            frame = cap.capture(Duration::from_millis(500)).unwrap_or_else(|e| {
+                say(format!("display {index}: capture failed: {e:#}"));
+                None
+            });
+        }
+        let Some(frame) = frame else {
+            say(format!("display {index}: {w}x{h}, opened in {opened:?}, but no frame within 3 s"));
+            continue;
+        };
+        let lit =
+            frame.data.chunks(4).filter(|p| p[..3].iter().any(|&c| c > 16)).count() * 100 / (frame.data.len() / 4);
+        let t = Instant::now();
+        let unit = match lanes_engine::codec::H264Encoder::new(frame.width, frame.height, 30, 20_000)
+            .and_then(|mut enc| enc.encode(&frame, true))
+        {
+            Ok(u) => u,
+            Err(e) => {
+                say(format!("display {index}: H.264 encoder failed: {e:#}"));
+                continue;
+            }
+        };
+        say(format!(
+            "display {index}: {}x{} captured (opened in {opened:?}, {lit}% non-black), H.264 keyframe {} KB in {:?}",
+            frame.width,
+            frame.height,
+            unit.map_or(0, |u| u.data.len() / 1024),
+            t.elapsed()
+        ));
+        captured += 1;
+    }
+    if checks.input {
+        // Centre of display 0, then read back where the pointer is.
+        let mut inj = platform.input();
+        inj.inject(&lanes_engine::InputEvent::MouseMove { desktop: 0, x: 32768, y: 32768 }, Some(0));
+        std::thread::sleep(Duration::from_millis(200));
+        #[cfg(target_os = "macos")]
+        {
+            use objc2_core_graphics::CGEvent;
+            let at = CGEvent::location(CGEvent::new(None).as_deref());
+            let want = crate::mac::capture::displays()
+                .first()
+                .map(|(_, r)| (r.origin.x + r.size.width / 2.0, r.origin.y + r.size.height / 2.0));
+            say(format!("pointer moved to ({:.0}, {:.0}), expected about {want:?}", at.x, at.y));
+        }
+        #[cfg(not(target_os = "macos"))]
+        say("pointer move sent to display 0".to_string());
+    }
+    captured > 0
+}
+
+/// Asks the network who's there and reports who answers.
+fn network_check(say: &mut dyn FnMut(String)) {
+    use lanes_core::settings::DISCOVERY_PORT;
+    use lanes_engine::discovery::{self, Targets};
+    // This PC's own Lanes answers too when it runs: proof that listening here works.
+    let me = lanes_engine::trust::Identity::load_or_create(&lanes_core::store::data_dir()).ok().map(|i| i.fingerprint);
+    // Its own port: other PCs answer a query directly to whoever asked.
+    let socket = match discovery::bind(std::net::SocketAddr::from(([0, 0, 0, 0], 0))) {
+        Ok(s) => s,
+        Err(e) => return say(format!("network check: can't open a UDP socket: {e}")),
+    };
+    let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+        Ok(rt) => rt,
+        Err(e) => return say(format!("network check: {e}")),
+    };
+    let name = format!("{} (network check)", controller::machine_name());
+    let targets = Targets::Broadcast { port: DISCOVERY_PORT };
+    let heard = match rt.block_on(discovery::probe(socket, &targets, &name, Duration::from_secs(3))) {
+        Ok(h) => h,
+        Err(e) => return say(format!("network check: {e:#}")),
+    };
+    let mut others = 0;
+    for (from, name, id) in heard {
+        if id.is_some() && id == me {
+            say("network check: this PC's own Lanes answers (it's listening)".to_string());
+        } else {
+            others += 1;
+            say(format!("network check: {name} answers from {}", from.ip()));
+        }
+    }
+    if others == 0 {
+        say("network check: no other Lanes answered within 3 s. If your other PC lists this one, something \
+             here blocks incoming traffic (firewall, VPN, security software, or on a Mac the Local Network \
+             permission)."
+            .to_string());
+    }
+}
