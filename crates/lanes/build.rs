@@ -28,7 +28,7 @@ fn git(args: &[&str]) -> Option<String> {
 }
 
 fn local_version() -> String {
-    let release = git(&["describe", "--tags", "--abbrev=0"])
+    let release = git(&["describe", "--tags", "--abbrev=0", "--match", "v*"])
         .map(|t| t.trim_start_matches('v').to_string())
         .unwrap_or_else(|| "0.0.0".into());
     let hash = git(&["rev-parse", "--short", "HEAD"]).unwrap_or_else(|| "nogit".into());
