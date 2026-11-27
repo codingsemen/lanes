@@ -293,6 +293,10 @@ fn letterbox(w: usize, h: usize) -> (usize, usize, usize, usize) {
 }
 
 impl VideoSink for ObsCamera {
+    fn name(&self) -> String {
+        "\"OBS Virtual Camera\" on the Mac".into()
+    }
+
     fn show(&mut self, frame: &BgraFrame) {
         let (w, h) = (frame.width as usize, frame.height as usize);
         if frame.data.len() < w * h * 4 {

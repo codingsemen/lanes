@@ -41,6 +41,8 @@ pub struct HostConfig {
     /// Pin the socket to the LAN adapter (see `lan::pin_to_lan`). Off for same-machine tests:
     /// a pinned socket can't talk to 127.0.0.1.
     pub pin_to_lan: bool,
+    /// What this PC hands out to paired PCs that run an older Lanes (`update`).
+    pub updates: Option<Arc<dyn crate::update::UpdateFiles>>,
 }
 
 /// Standby connections from other PCs, by their ID (see `net::ALPN_STANDBY`).
@@ -163,7 +165,7 @@ async fn keep_standby(
     registry.lock().expect("lock").insert(peer, conn.clone());
     while let Ok((send, recv)) = conn.accept_bi().await {
         let (cfg, platform, current) = (cfg.clone(), platform.clone(), current.clone());
-        if let Err(e) = session_on(conn.clone(), send, recv, cfg, platform, current).await {
+        if let Err(e) = serve_stream(conn.clone(), send, recv, cfg, platform, current).await {
             logging::warn(format!("session over standby connection from {remote} ended: {e:#}"));
         }
     }
@@ -228,7 +230,7 @@ async fn standby_dialer(
                 // Each session the PC starts arrives as a new stream on this connection.
                 while let Ok((send, recv)) = conn.accept_bi().await {
                     let (cfg, platform, current) = (cfg.clone(), platform.clone(), current.clone());
-                    if let Err(e) = session_on(conn.clone(), send, recv, cfg, platform, current).await {
+                    if let Err(e) = serve_stream(conn.clone(), send, recv, cfg, platform, current).await {
                         logging::warn(format!("session over standby connection to {addr} ended: {e:#}"));
                     }
                 }
@@ -248,20 +250,46 @@ async fn session(
 ) -> Result<()> {
     let (send, recv) =
         tokio::time::timeout(Duration::from_secs(5), conn.accept_bi()).await.context("client sent no hello")??;
-    session_on(conn, send, recv, cfg, platform, current).await
+    serve_stream(conn, send, recv, cfg, platform, current).await
 }
 
-/// One session, on the control stream the client opened.
-async fn session_on(
+/// A stream the other PC opened: an update request (served on the side, so a session on the
+/// same connection isn't held up) or a session.
+async fn serve_stream(
     conn: quinn::Connection,
-    mut send: quinn::SendStream,
+    send: quinn::SendStream,
     mut recv: quinn::RecvStream,
     cfg: Arc<HostConfig>,
     platform: Arc<dyn HostPlatform>,
     current: Arc<Mutex<Option<quinn::Connection>>>,
 ) -> Result<()> {
+    let mut prefix = [0u8; 4];
+    recv.read_exact(&mut prefix).await.context("reading the first message")?;
+    if prefix == crate::update::MAGIC {
+        tokio::spawn(async move {
+            if let Err(e) = crate::update::serve(&conn, send, recv, &cfg.trust, cfg.updates.as_ref()).await {
+                logging::warn(format!("update request from {}: {e:#}", conn.remote_address()));
+            }
+        });
+        return Ok(());
+    }
+    session_on(conn, send, recv, prefix, cfg, platform, current).await
+}
+
+/// One session, on the control stream the client opened (`prefix`: its first four bytes).
+async fn session_on(
+    conn: quinn::Connection,
+    mut send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
+    prefix: [u8; 4],
+    cfg: Arc<HostConfig>,
+    platform: Arc<dyn HostPlatform>,
+    current: Arc<Mutex<Option<quinn::Connection>>>,
+) -> Result<()> {
     let remote = conn.remote_address();
-    let Some(ClientMsg::Hello(hello)) = read_msg::<ClientMsg>(&mut recv).await? else {
+    let mut body = vec![0u8; lanes_proto::msg::body_len(prefix)?];
+    recv.read_exact(&mut body).await.context("reading hello")?;
+    let ClientMsg::Hello(hello) = lanes_proto::msg::decode::<ClientMsg>(&body)? else {
         anyhow::bail!("expected hello");
     };
 
@@ -369,6 +397,9 @@ async fn session_on(
             std::thread::Builder::new().name("audio".into()).spawn(move || stream_audio(conn, platform, tag, stop))?,
         );
     }
+    // What arrives is reported to the viewer (as notices): where it goes and whether anything
+    // comes at all, so a silent microphone or a missing camera picture can be told apart.
+    let (notice_tx, mut notice_rx) = mpsc::unbounded_channel::<String>();
     // The viewer's microphone and camera arrive as datagrams: the microphone goes to the
     // platform's virtual microphone, the camera (decoded on its own thread) to its camera.
     let mut mic_out: Option<Box<dyn AudioSink>> = None;
@@ -392,7 +423,10 @@ async fn session_on(
             Ok(out) => {
                 logging::info(format!("camera: showing {}'s camera", hello.client_name));
                 let (tx, rx) = std::sync::mpsc::sync_channel(3);
-                threads.push(std::thread::Builder::new().name("camera".into()).spawn(move || show_camera(rx, out))?);
+                let notices = notice_tx.clone();
+                threads.push(
+                    std::thread::Builder::new().name("camera".into()).spawn(move || show_camera(rx, out, notices))?,
+                );
                 camera_tx = Some(tx);
             }
             Err(e) => {
@@ -404,25 +438,42 @@ async fn session_on(
     let mut datagram_task = None;
     if mic_out.is_some() || camera_tx.is_some() {
         let (conn, tag) = (conn.clone(), hello.stream_tag);
+        let mic_name = mic_out.as_ref().map(|m| m.name());
+        let notices = notice_tx.clone();
         datagram_task = Some(tokio::spawn(async move {
             let mut camera = Reassembler::new().with_stream(tag);
-            while let Ok(dg) = conn.read_datagram().await {
-                if lanes_proto::audio::is_audio(&dg) {
-                    if let Some(out) = mic_out.as_mut()
-                        && let Some((t, _, samples)) = lanes_proto::audio::parse(&dg)
-                        && t == tag
-                    {
-                        out.play(&samples);
+            let mut report = MicReport::new(mic_name);
+            let mut tick = tokio::time::interval(Duration::from_secs(5));
+            tick.tick().await;
+            loop {
+                tokio::select! {
+                    dg = conn.read_datagram() => {
+                        let Ok(dg) = dg else { break };
+                        if lanes_proto::audio::is_audio(&dg) {
+                            if let Some(out) = mic_out.as_mut()
+                                && let Some((t, _, samples)) = lanes_proto::audio::parse(&dg)
+                                && t == tag
+                            {
+                                report.heard(&samples);
+                                out.play(&samples);
+                            }
+                        } else if peek_desktop(&dg) == Some(CAMERA)
+                            && let Some(tx) = &camera_tx
+                        {
+                            if let Ok(Some(frame)) = camera.push(&dg)
+                                && tx.try_send(frame).is_err()
+                            {
+                                camera.resync(); // the decoder is behind: wait for the next keyframe
+                            }
+                            let _ = camera.take_keyframe_request(); // one comes every second anyway
+                        }
                     }
-                } else if peek_desktop(&dg) == Some(CAMERA)
-                    && let Some(tx) = &camera_tx
-                {
-                    if let Ok(Some(frame)) = camera.push(&dg)
-                        && tx.try_send(frame).is_err()
-                    {
-                        camera.resync(); // the decoder is behind: wait for the next keyframe
+                    _ = tick.tick() => {
+                        if let Some(text) = report.every_5s() {
+                            logging::info(&text);
+                            let _ = notices.send(text);
+                        }
                     }
-                    let _ = camera.take_keyframe_request(); // one comes every second anyway
                 }
             }
         }));
@@ -452,6 +503,10 @@ async fn session_on(
             },
             Some(s) = stats_rx.recv() => {
                 write_msg(&mut send, &HostMsg::Stats(s)).await?;
+                continue;
+            }
+            Some(text) = notice_rx.recv() => {
+                write_msg(&mut send, &HostMsg::Notice { text }).await?;
                 continue;
             }
             _ = conn.closed() => break Ok(()),
@@ -564,19 +619,84 @@ pub(crate) fn send_audio(conn: &quinn::Connection, mut source: Box<dyn AudioSour
 }
 
 /// Decodes the viewer's camera and hands the pictures to the platform's camera.
-fn show_camera(units: std::sync::mpsc::Receiver<EncodedFrame>, mut out: Box<dyn VideoSink>) {
+fn show_camera(
+    units: std::sync::mpsc::Receiver<EncodedFrame>,
+    mut out: Box<dyn VideoSink>,
+    notices: mpsc::UnboundedSender<String>,
+) {
     let mut decoder = match crate::codec::software_decoder(crate::Codec::H264) {
         Ok(d) => d,
         Err(e) => return logging::warn(format!("camera: {e:#}")),
     };
+    let (mut shown, mut size, mut since, mut told) = (0u32, (0, 0), Instant::now(), false);
     let mut warned = false;
-    for unit in units {
-        match decoder.decode(&unit.data) {
-            Ok(Some(frame)) => out.show(&frame),
-            Ok(None) => {}
-            Err(e) if !std::mem::replace(&mut warned, true) => logging::warn(format!("camera: {e:#}")),
-            Err(_) => {}
+    loop {
+        match units.recv_timeout(Duration::from_millis(500)) {
+            Ok(unit) => match decoder.decode(&unit.data) {
+                Ok(Some(frame)) => {
+                    size = (frame.width, frame.height);
+                    out.show(&frame);
+                    shown += 1;
+                }
+                Ok(None) => {}
+                Err(e) if !std::mem::replace(&mut warned, true) => logging::warn(format!("camera: {e:#}")),
+                Err(_) => {}
+            },
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
+        // Once after a few seconds: where the pictures go, or that none arrive.
+        if !told && since.elapsed() >= Duration::from_secs(4) {
+            told = true;
+            let fps = shown as f32 / since.elapsed().as_secs_f32();
+            let text = if shown == 0 {
+                format!("Camera: no pictures arrive (for {})", out.name())
+            } else {
+                format!("Camera: {}x{} at {fps:.0} fps into {}", size.0, size.1, out.name())
+            };
+            logging::info(&text);
+            let _ = notices.send(text);
+            (shown, since) = (0, Instant::now());
+        }
+    }
+}
+
+/// How the viewer's microphone sounds here, told every so often: once when it starts, then
+/// when it changes between silence and sound.
+struct MicReport {
+    name: Option<String>,
+    samples: usize,
+    peak: i16,
+    /// What was said last: Some(true) sound, Some(false) silence.
+    said: Option<bool>,
+}
+
+impl MicReport {
+    fn new(name: Option<String>) -> Self {
+        Self { name, samples: 0, peak: 0, said: None }
+    }
+
+    fn heard(&mut self, samples: &[i16]) {
+        self.samples += samples.len();
+        self.peak = samples.iter().fold(self.peak, |p, &s| p.max(s.saturating_abs()));
+    }
+
+    fn every_5s(&mut self) -> Option<String> {
+        let name = self.name.clone()?;
+        let (samples, peak) = (std::mem::take(&mut self.samples), std::mem::take(&mut self.peak));
+        let sound = peak > 64; // about −54 dBFS
+        let text = if samples == 0 {
+            (self.said != Some(false)).then(|| format!("Microphone: nothing arrives (for {name})"))
+        } else if sound {
+            let db = 20.0 * (peak as f32 / i16::MAX as f32).log10();
+            (self.said != Some(true)).then(|| format!("Microphone: you're heard in {name} (peak {db:.0} dB)"))
+        } else {
+            (self.said != Some(false)).then(|| format!("Microphone: only silence arrives in {name} (muted?)"))
+        };
+        if text.is_some() {
+            self.said = Some(samples > 0 && sound);
+        }
+        text
     }
 }
 

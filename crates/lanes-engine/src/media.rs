@@ -102,11 +102,19 @@ pub trait AudioSource: Send {
 /// Sound arriving from the viewer (its microphone): 48 kHz stereo, interleaved 16-bit samples.
 pub trait AudioSink: Send {
     fn play(&mut self, samples: &[i16]);
+    /// Where it goes, as the viewer's user should look for it ("BlackHole 2ch").
+    fn name(&self) -> String {
+        "the virtual microphone".into()
+    }
 }
 
 /// Pictures arriving from the viewer (its camera).
 pub trait VideoSink: Send {
     fn show(&mut self, frame: &BgraFrame);
+    /// Where it goes, as the viewer's user should look for it ("OBS Virtual Camera").
+    fn name(&self) -> String {
+        "the virtual camera".into()
+    }
 }
 
 /// What the host needs from the operating system.

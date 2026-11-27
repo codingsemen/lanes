@@ -45,6 +45,10 @@ impl NdiCamera {
 }
 
 impl VideoSink for NdiCamera {
+    fn name(&self) -> String {
+        format!("the NDI source \"{SOURCE}\" (pick it in NDI Virtual Input, then \"NDI Video\" in your apps)")
+    }
+
     fn show(&mut self, frame: &BgraFrame) {
         if frame.data.is_empty() {
             return;

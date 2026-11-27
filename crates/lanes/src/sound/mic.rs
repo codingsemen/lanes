@@ -19,14 +19,15 @@ pub struct MicIn {
 }
 
 impl MicIn {
-    /// Starts capturing on its own thread (cpal streams stay on the thread that made them).
-    pub fn open() -> Result<Self> {
+    /// Starts capturing `device` (its name; None or not found: the default microphone) on its
+    /// own thread (cpal streams stay on the thread that made them).
+    pub fn open(device: Option<String>) -> Result<Self> {
         let (tx, rx) = sync_channel(100);
         let (ready_tx, ready_rx) = sync_channel::<Result<String, String>>(1);
         let stop = Arc::new(AtomicBool::new(false));
         let s = stop.clone();
         let thread = std::thread::Builder::new().name("mic".into()).spawn(move || {
-            let stream = match open(tx) {
+            let stream = match open(tx, device.as_deref()) {
                 Ok((stream, name)) => {
                     let _ = ready_tx.send(Ok(name));
                     stream
@@ -66,8 +67,28 @@ impl Drop for MicIn {
     }
 }
 
-fn open(tx: SyncSender<Vec<i16>>) -> Result<(cpal::Stream, String), String> {
-    let device = cpal::default_host().default_input_device().ok_or("no microphone")?;
+/// The microphones, by name (the default first).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn devices() -> Vec<String> {
+    let host = cpal::default_host();
+    let default = host.default_input_device().map(|d| d.to_string());
+    let mut names: Vec<String> = host.input_devices().map(|d| d.map(|d| d.to_string()).collect()).unwrap_or_default();
+    names.sort();
+    names.dedup();
+    if let Some(d) = default {
+        names.retain(|n| *n != d);
+        names.insert(0, d);
+    }
+    names
+}
+
+fn open(tx: SyncSender<Vec<i16>>, wanted: Option<&str>) -> Result<(cpal::Stream, String), String> {
+    let host = cpal::default_host();
+    let chosen = wanted.filter(|w| !w.is_empty()).and_then(|w| host.input_devices().ok()?.find(|d| d.to_string() == w));
+    if let (Some(w), None) = (wanted.filter(|w| !w.is_empty()), &chosen) {
+        logging::warn(format!("microphone: {w} isn't there; using the default one"));
+    }
+    let device = chosen.or_else(|| host.default_input_device()).ok_or("no microphone")?;
     let name = device.to_string();
     let supported = device.default_input_config().map_err(|e| e.to_string())?;
     let format = supported.sample_format();

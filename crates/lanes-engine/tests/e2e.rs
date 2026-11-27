@@ -56,6 +56,23 @@ struct Host {
     camera_seen: Arc<AtomicUsize>,
 }
 
+/// Hands out one file as "testos" version 0.0.0-ci.99.
+struct TestUpdates(PathBuf);
+
+impl lanes_engine::update::UpdateFiles for TestUpdates {
+    fn offer(&self, os: &str) -> Option<(String, PathBuf)> {
+        (os == "testos" && self.0.is_file()).then(|| ("0.0.0-ci.99+test".to_string(), self.0.clone()))
+    }
+}
+
+/// A bare connection to the host as `identity` (for update requests).
+async fn raw_connection(host: &Host, identity: &Identity) -> (quinn::Endpoint, quinn::Connection) {
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    endpoint.set_default_client_config(lanes_engine::net::client_config(identity, Some(host.fingerprint)).unwrap());
+    let conn = endpoint.connect(host.addr, lanes_engine::net::SERVER_NAME).unwrap().await.unwrap();
+    (endpoint, conn)
+}
+
 #[derive(Clone, Copy)]
 enum Answer {
     Allow,
@@ -116,6 +133,7 @@ async fn start_host_with(
         standby_from: None,
         standby_out: None,
         pin_to_lan: false,
+        updates: Some(Arc::new(TestUpdates(dir.join("update.bin")))),
     };
     let mut cfg = cfg;
     tweak(&mut cfg);
@@ -275,6 +293,40 @@ async fn the_viewers_camera_reaches_the_host() {
     wait_for("camera pictures", Duration::from_secs(15), || host.camera_seen.load(Ordering::Relaxed) >= 10).await;
     stop.send(true).unwrap();
     assert_eq!(client.await.unwrap().unwrap(), Ended::Local);
+    host.stop.send(true).unwrap();
+    host.task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_paired_pc_gets_the_update_and_a_stranger_does_not() {
+    let host = start_host("update", vec![(320, 180)]).await;
+    let file: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(host.dir.join("update.bin"), &file).unwrap();
+    // Pair once with a session, then ask for the update with the same identity.
+    let sink = Arc::new(Collect::default());
+    let (_tx, rx) = mpsc::unbounded_channel();
+    let (stop, stop_rx) = watch::channel(false);
+    let cfg = client_cfg(&host, "laptop", &[(1, 0)]);
+    let identity = cfg.identity.clone();
+    let client = tokio::spawn(client::run(cfg, sink.clone(), rx, stop_rx));
+    wait_for("welcome", Duration::from_secs(15), || sink.welcome.lock().unwrap().is_some()).await;
+    stop.send(true).unwrap();
+    client.await.unwrap().unwrap();
+
+    let (_e, conn) = raw_connection(&host, &identity).await;
+    let dest = host.dir.join("got.bin");
+    let version = lanes_engine::update::fetch(&conn, "testos", &dest).await.unwrap();
+    assert_eq!(version, "0.0.0-ci.99+test");
+    assert_eq!(std::fs::read(&dest).unwrap(), file);
+    // A direct connection carries one request (standby connections take any number).
+    let (_e1, conn1) = raw_connection(&host, &identity).await;
+    let none = lanes_engine::update::fetch(&conn1, "plan9", &dest).await.unwrap_err();
+    assert!(format!("{none:#}").contains("no Lanes for plan9"), "{none:#}");
+
+    let stranger = Identity::load_or_create(&host.dir.join("stranger")).unwrap();
+    let (_e2, conn2) = raw_connection(&host, &stranger).await;
+    let refused = lanes_engine::update::fetch(&conn2, "testos", &dest).await.unwrap_err();
+    assert!(format!("{refused:#}").contains("not paired"), "{refused:#}");
     host.stop.send(true).unwrap();
     host.task.await.unwrap().unwrap();
 }

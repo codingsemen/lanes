@@ -32,29 +32,26 @@ pub struct Camera {
 unsafe impl Send for Camera {}
 
 impl Camera {
-    /// Opens the first camera.
-    pub fn open() -> Result<Self> {
+    /// Opens the camera named `wanted` (None or not found: the first one).
+    pub fn open(wanted: Option<&str>) -> Result<Self> {
         // SAFETY: COM/MF initialization for this thread; every call gets valid arguments and
         // the device list is freed with CoTaskMemFree.
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             let _ = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
-            let mut attrs: Option<IMFAttributes> = None;
-            MFCreateAttributes(&mut attrs, 1)?;
-            let attrs = attrs.context("no attributes")?;
-            attrs.SetGUID(&MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID)?;
-            let (mut list, mut count) = (std::ptr::null_mut::<Option<IMFActivate>>(), 0u32);
-            MFEnumDeviceSources(&attrs, &mut list, &mut count)?;
-            let devices: Vec<IMFActivate> = if list.is_null() {
-                Vec::new()
-            } else {
-                let items = std::slice::from_raw_parts_mut(list, count as usize);
-                let found = items.iter_mut().filter_map(Option::take).collect();
-                CoTaskMemFree(Some(list.cast()));
-                found
-            };
-            let device = devices.first().ok_or_else(|| anyhow!("this PC has no camera"))?;
-            let name = friendly_name(device).unwrap_or_else(|| "camera".into());
+            let devices = video_devices()?;
+            let named = |d: &IMFActivate| friendly_name(d).unwrap_or_else(|| "camera".into());
+            let device = wanted
+                .filter(|w| !w.is_empty())
+                .and_then(|w| devices.iter().find(|d| named(d) == w))
+                .or_else(|| {
+                    if let Some(w) = wanted.filter(|w| !w.is_empty()) {
+                        lanes_core::logging::warn(format!("camera: {w} isn't there; using the first one"));
+                    }
+                    devices.first()
+                })
+                .ok_or_else(|| anyhow!("this PC has no camera"))?;
+            let name = named(device);
             let source: IMFMediaSource = device
                 .ActivateObject()
                 .map_err(|e| anyhow!("can't open {name} (Windows privacy settings → Camera → desktop apps?): {e}"))?;
@@ -127,6 +124,39 @@ impl Capturer for Camera {
             data.as_chunks_mut::<4>().0.iter_mut().for_each(|px| px[3] = 255);
             Ok(Some(BgraFrame::new(w as u32, h as u32, data)))
         }
+    }
+}
+
+/// The cameras' names.
+pub fn devices() -> Vec<String> {
+    // SAFETY: COM/MF setup for this thread; plain enumeration.
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let _ = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
+        video_devices().map(|d| d.iter().filter_map(|a| friendly_name(a)).collect()).unwrap_or_default()
+    }
+}
+
+/// The video capture devices.
+///
+/// # Safety
+/// COM and Media Foundation must be started on this thread.
+unsafe fn video_devices() -> Result<Vec<IMFActivate>> {
+    // SAFETY: as the caller ensures; the list is freed with CoTaskMemFree.
+    unsafe {
+        let mut attrs: Option<IMFAttributes> = None;
+        MFCreateAttributes(&mut attrs, 1)?;
+        let attrs = attrs.context("no attributes")?;
+        attrs.SetGUID(&MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID)?;
+        let (mut list, mut count) = (std::ptr::null_mut::<Option<IMFActivate>>(), 0u32);
+        MFEnumDeviceSources(&attrs, &mut list, &mut count)?;
+        if list.is_null() {
+            return Ok(Vec::new());
+        }
+        let items = std::slice::from_raw_parts_mut(list, count as usize);
+        let found = items.iter_mut().filter_map(Option::take).collect();
+        CoTaskMemFree(Some(list.cast()));
+        Ok(found)
     }
 }
 

@@ -280,6 +280,44 @@ pub struct Controller {
     page_program: Option<PathBuf>,
     page_ip: IpAddr,
     page_error: Option<String>,
+    updates: Updates,
+}
+
+/// A background job's result, once it's done.
+type Outcome = Arc<Mutex<Option<Result<String, String>>>>;
+
+/// Updating from paired PCs that run a newer Lanes (see `lanes_engine::update`).
+#[derive(Default)]
+struct Updates {
+    /// The download/install running now: its outcome once done (the installed version).
+    running: Option<Outcome>,
+    /// Versions that failed lately (not tried again for a while).
+    failed: std::collections::HashMap<String, Instant>,
+    last_check: Option<Instant>,
+    /// Installed: the app restarts into it.
+    restart: bool,
+}
+
+const UPDATE_CHECK_EVERY: Duration = Duration::from_secs(15);
+const UPDATE_RETRY_AFTER: Duration = Duration::from_secs(600);
+
+/// What this PC hands out to paired PCs: its own program (Windows) and the Mac app kept next to
+/// it (the same CI build; the Mac checks the version inside before installing).
+struct LocalUpdates;
+
+impl lanes_engine::update::UpdateFiles for LocalUpdates {
+    fn offer(&self, os: &str) -> Option<(String, PathBuf)> {
+        if !cfg!(windows) {
+            return None;
+        }
+        let exe = std::env::current_exe().ok()?;
+        let path = match os {
+            "windows" => exe,
+            "macos" => crate::download::server::mac_zip_path(&exe),
+            _ => return None,
+        };
+        path.is_file().then(|| (crate::cli::VERSION.to_string(), path))
+    }
 }
 
 const TOAST_TTL: Duration = Duration::from_secs(6);
@@ -343,6 +381,7 @@ impl Controller {
             page_program: opts.page_program,
             page_ip: opts.page_ip,
             page_error: None,
+            updates: Updates::default(),
             rt,
             opts_viewer: opts.viewer,
             platform: opts.platform,
@@ -560,8 +599,13 @@ impl Controller {
             // A standby connection between the two (that PC may be unreachable otherwise, e.g. behind
             // a VPN): the one it opened, else the one this PC opened; also if one opens meanwhile.
             audio: self.settings.client.sound,
-            mic: self.settings.client.mic.then(mic_source).flatten(),
-            camera: self.settings.client.camera.then(camera_source).flatten(),
+            mic: self.settings.client.mic.then(|| mic_source(self.settings.client.mic_device.clone())).flatten(),
+            camera: self
+                .settings
+                .client
+                .camera
+                .then(|| camera_source(self.settings.client.camera_device.clone()))
+                .flatten(),
             via: expected.map(|fp| {
                 let (from, out) = (self.standby.clone(), self.standby_out.clone());
                 Arc::new(move || host::standby_connection(&from, &fp).or_else(|| host::standby_connection(&out, &fp)))
@@ -700,7 +744,78 @@ impl Controller {
         self.standby_tx.send_if_modified(|t| std::mem::replace(t, targets.clone()) != targets);
 
         self.pump_client();
+        self.check_updates();
         self.toasts.retain(|t| t.at.elapsed() < TOAST_TTL);
+    }
+
+    /// A paired PC runs a newer Lanes: fetch its copy for this OS over a connection the two
+    /// have and install it (Macs; then `restart_wanted`).
+    fn check_updates(&mut self) {
+        if let Some(slot) = &self.updates.running {
+            let Some(done) = slot.lock().expect("lock").take() else { return };
+            self.updates.running = None;
+            match done {
+                Ok(version) => {
+                    self.toast(Level::Success, format!("Updated to {version}, restarting"));
+                    self.updates.restart = true;
+                }
+                Err(e) => {
+                    logging::warn(format!("update: {e}"));
+                    self.toast(Level::Error, format!("Update failed: {e}"));
+                }
+            }
+            return;
+        }
+        let os = if cfg!(target_os = "macos") { "macos" } else { return };
+        if !self.settings.auto_update
+            || self.updates.restart
+            || self.updates.last_check.is_some_and(|t| t.elapsed() < UPDATE_CHECK_EVERY)
+        {
+            return;
+        }
+        self.updates.last_check = Some(Instant::now());
+        self.updates.failed.retain(|_, at| at.elapsed() < UPDATE_RETRY_AFTER);
+        let me = crate::cli::VERSION;
+        let candidate = {
+            let trust = self.trust.lock().expect("lock");
+            discovery::snapshot(&self.peers)
+                .into_iter()
+                .filter(|p| lanes_engine::update::is_newer(&p.version, me))
+                .filter(|p| !self.updates.failed.contains_key(&p.version))
+                .filter(|p| trust.is_client_trusted(&p.id) || trust.host(&p.id).is_some())
+                .filter_map(|p| {
+                    let conn = host::standby_connection(&self.standby_out, &p.id)
+                        .or_else(|| host::standby_connection(&self.standby, &p.id))?;
+                    Some((p, conn))
+                })
+                .max_by_key(|(p, _)| lanes_engine::update::version_key(&p.version))
+        };
+        let Some((peer, conn)) = candidate else { return };
+        logging::info(format!("update: {} runs {} (this is {me}); fetching its copy", peer.name, peer.version));
+        self.toast(Level::Info, format!("Updating to {} from {}…", peer.version, peer.name));
+        self.updates.failed.insert(peer.version.clone(), Instant::now()); // once per version, unless it worked
+        let slot = Arc::new(Mutex::new(None));
+        self.updates.running = Some(slot.clone());
+        let wake = self.wake.clone();
+        let dir = std::env::temp_dir().join("lanes-update");
+        self.rt.spawn(async move {
+            let result = async {
+                std::fs::create_dir_all(&dir)?;
+                let file = dir.join("Lanes-macOS.zip");
+                lanes_engine::update::fetch(&conn, os, &file).await?;
+                let installed = tokio::task::spawn_blocking(move || install_update(&file)).await??;
+                Ok::<_, anyhow::Error>(installed)
+            }
+            .await;
+            *slot.lock().expect("lock") = Some(result.map_err(|e| format!("{e:#}")));
+            wake();
+        });
+    }
+
+    /// An update was installed: the app should start the new copy and quit.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn restart_wanted(&self) -> bool {
+        self.updates.restart
     }
 
     fn pump_client(&mut self) {
@@ -805,6 +920,7 @@ impl Controller {
                 standby_from: Some(self.standby.clone()),
                 standby_out: Some(self.standby_out.clone()),
                 pin_to_lan: self.pin_to_lan,
+                updates: Some(Arc::new(LocalUpdates)),
             };
             let (stop, stop_rx) = watch::channel(false);
             let (ready_tx, ready_rx) = oneshot::channel();
@@ -939,24 +1055,47 @@ fn local_monitors() -> Vec<geometry::Monitor> {
     Vec::new()
 }
 
-/// Opens this PC's camera for a session.
-fn camera_source() -> Option<lanes_engine::client::CameraSource> {
-    #[cfg(windows)]
+/// Installs a downloaded update for this OS.
+fn install_update(file: &std::path::Path) -> anyhow::Result<String> {
+    #[cfg(target_os = "macos")]
     {
-        Some(Arc::new(|| Ok(Box::new(crate::win::camera::Camera::open()?) as Box<dyn lanes_engine::media::Capturer>)))
+        crate::mac::update::install(file)
     }
-    #[cfg(not(windows))]
-    None
+    #[cfg(not(target_os = "macos"))]
+    {
+        anyhow::bail!("updating isn't built for this system yet ({})", file.display())
+    }
 }
 
-/// Opens this PC's microphone for a session.
-fn mic_source() -> Option<lanes_engine::client::MicSource> {
+/// Opens this PC's camera for a session.
+fn camera_source(device: String) -> Option<lanes_engine::client::CameraSource> {
+    #[cfg(windows)]
+    {
+        Some(Arc::new(move || {
+            Ok(Box::new(crate::win::camera::Camera::open(Some(&device))?) as Box<dyn lanes_engine::media::Capturer>)
+        }))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = device;
+        None
+    }
+}
+
+/// Opens this PC's microphone (`device`; empty: the default one) for a session.
+fn mic_source(device: String) -> Option<lanes_engine::client::MicSource> {
     #[cfg(any(windows, target_os = "macos"))]
     {
-        Some(Arc::new(|| Ok(Box::new(crate::sound::mic::MicIn::open()?) as Box<dyn lanes_engine::media::AudioSource>)))
+        Some(Arc::new(move || {
+            Ok(Box::new(crate::sound::mic::MicIn::open(Some(device.clone()))?)
+                as Box<dyn lanes_engine::media::AudioSource>)
+        }))
     }
     #[cfg(not(any(windows, target_os = "macos")))]
-    None
+    {
+        let _ = device;
+        None
+    }
 }
 
 // ----- stats-only client session (non-Windows, CLI --headless, tests) ---------------------------

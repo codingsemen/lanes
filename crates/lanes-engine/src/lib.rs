@@ -14,8 +14,9 @@ pub mod discovery;
 pub mod host;
 pub mod lan;
 pub mod media;
-mod net;
+pub mod net;
 pub mod trust;
+pub mod update;
 
 pub use lanes_proto::audio;
 pub use lanes_proto::msg::{Codec, DesktopInfo, DesktopRequest, EncoderChoice, InputEvent, MouseButton, Welcome};

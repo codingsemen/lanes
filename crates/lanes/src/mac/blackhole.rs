@@ -116,6 +116,10 @@ impl AudioSink for BlackHoleMic {
     fn play(&mut self, samples: &[i16]) {
         self.0.push(samples);
     }
+
+    fn name(&self) -> String {
+        format!("\"{DEVICE}\" on the Mac")
+    }
 }
 
 #[cfg(test)]

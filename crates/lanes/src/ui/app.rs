@@ -40,11 +40,57 @@ pub struct LanesApp {
     )>,
     #[cfg(target_os = "macos")]
     mac_note: Option<String>,
+    /// This PC's microphones and cameras, listed in the background (for the Settings choices).
+    #[cfg(windows)]
+    devices: DeviceLists,
     /// Installing BlackHole: None while running, then the outcome.
     #[cfg(target_os = "macos")]
     blackhole: Option<InstallState>,
     #[cfg(windows)]
     tray: Option<crate::win::tray::Tray>,
+}
+
+/// Microphones (default first) and cameras, refreshed in the background every few seconds
+/// while Settings is shown (listing devices can take a moment).
+#[cfg(windows)]
+#[derive(Default)]
+struct DeviceLists {
+    found: std::sync::Arc<std::sync::Mutex<(Vec<String>, Vec<String>)>>,
+    asked: Option<std::time::Instant>,
+}
+
+#[cfg(windows)]
+impl DeviceLists {
+    fn get(&mut self, ctx: &egui::Context) -> (Vec<String>, Vec<String>) {
+        if self.asked.is_none_or(|t| t.elapsed() > Duration::from_secs(5)) {
+            self.asked = Some(std::time::Instant::now());
+            let (found, ctx) = (self.found.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                let lists = (crate::sound::mic::devices(), crate::win::camera::devices());
+                *found.lock().expect("lock") = lists;
+                ctx.request_repaint();
+            });
+        }
+        self.found.lock().expect("lock").clone()
+    }
+}
+
+/// A device choice: the saved name, or "Default (…)" for none.
+#[cfg(windows)]
+fn device_combo(ui: &mut Ui, id: &str, current: &str, default: &str, names: &[String]) -> Option<String> {
+    let label = |n: &str| if n.is_empty() { format!("Default ({default})") } else { n.to_string() };
+    let mut picked = None;
+    combo(ui, id, 230.0, &label(current), |ui| {
+        if ui.selectable_label(current.is_empty(), label("")).clicked() {
+            picked = Some(String::new());
+        }
+        for n in names {
+            if ui.selectable_label(current == n, n).clicked() {
+                picked = Some(n.clone());
+            }
+        }
+    });
+    picked
 }
 
 /// A background install's outcome: None while it runs.
@@ -71,6 +117,8 @@ impl LanesApp {
             mac_note: None,
             #[cfg(target_os = "macos")]
             blackhole: None,
+            #[cfg(windows)]
+            devices: DeviceLists::default(),
         }
     }
 
@@ -110,6 +158,12 @@ impl eframe::App for LanesApp {
             self.surfaced_request = newest;
             self.show_window(ctx);
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical));
+        }
+        // An update from a paired PC was installed: start it and quit this copy.
+        #[cfg(target_os = "macos")]
+        if self.ctl.restart_wanted() && !self.quitting && crate::mac::relaunch() {
+            self.quitting = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         ctx.request_repaint_after(Duration::from_millis(500));
     }
@@ -554,6 +608,19 @@ impl LanesApp {
                     ui.add_space(6.0);
                 }
             }
+            if cfg!(target_os = "macos") {
+                setting_row(
+                    ui,
+                    "Update from my PCs",
+                    "When a paired PC runs a newer Lanes, install its copy and restart (signed like this one)",
+                    |ui| {
+                        let mut on = self.ctl.settings().auto_update;
+                        if toggle(ui, &mut on).changed() {
+                            self.ctl.update_settings(|s| s.auto_update = on);
+                        }
+                    },
+                );
+            }
             setting_row(ui, "Port", "UDP for connections, TCP for the download page", |ui| {
                 let mut port = self.ctl.settings().host.port;
                 if ui.add(egui::DragValue::new(&mut port).range(1024..=65535)).changed() {
@@ -978,6 +1045,16 @@ impl LanesApp {
                     }
                 },
             );
+            #[cfg(windows)]
+            let (mics, cameras) = self.devices.get(ui.ctx());
+            #[cfg(windows)]
+            setting_row(ui, "Microphone", "The one that's sent (the Mac shows whether it hears you)", |ui| {
+                let current = self.ctl.settings().client.mic_device.clone();
+                let default = mics.first().cloned().unwrap_or_else(|| "none found".into());
+                if let Some(n) = device_combo(ui, "mic-device", &current, &default, &mics) {
+                    self.ctl.update_settings(|s| s.client.mic_device = n);
+                }
+            });
             if cfg!(windows) {
                 setting_row(
                     ui,
@@ -993,6 +1070,14 @@ impl LanesApp {
                     },
                 );
             }
+            #[cfg(windows)]
+            setting_row(ui, "Camera", "The one that's sent (up to 1280×720)", |ui| {
+                let current = self.ctl.settings().client.camera_device.clone();
+                let default = cameras.first().cloned().unwrap_or_else(|| "none found".into());
+                if let Some(n) = device_combo(ui, "camera-device", &current, &default, &cameras) {
+                    self.ctl.update_settings(|s| s.client.camera_device = n);
+                }
+            });
             setting_row(
                 ui,
                 "Show the other PC's pointer",

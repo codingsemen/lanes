@@ -28,6 +28,8 @@ pub struct Settings {
     pub ui: UiSettings,
     /// What to ask of each PC this one views, by its certificate fingerprint (hex).
     pub hosts: BTreeMap<String, HostPrefs>,
+    /// Install a newer Lanes from a paired PC by itself (a Mac takes the app its PC keeps).
+    pub auto_update: bool,
     /// Where each lane's window was last (left, top, width, height in screen pixels), when it
     /// wasn't full screen.
     pub lane_windows: BTreeMap<u8, [i32; 4]>,
@@ -191,6 +193,10 @@ pub struct ClientSettings {
     pub mic: bool,
     /// Send this PC's camera to the PC being viewed (a Mac offers it to NDI Virtual Input).
     pub camera: bool,
+    /// Which microphone to send (its name; empty: the system's default).
+    pub mic_device: String,
+    /// Which camera to send (its name; empty: the first one).
+    pub camera_device: String,
     pub decoder: DecoderPref,
     pub pacing: Pacing,
 }
@@ -232,6 +238,8 @@ impl Default for ClientSettings {
             sound: true,
             mic: false,
             camera: false,
+            mic_device: String::new(),
+            camera_device: String::new(),
             decoder: DecoderPref::Auto,
             pacing: Pacing::LowestLatency,
         }
@@ -250,6 +258,7 @@ impl Default for Settings {
             discovery: DiscoverySettings::default(),
             ui: UiSettings::default(),
             hosts: BTreeMap::new(),
+            auto_update: true,
             lane_windows: BTreeMap::new(),
             lane_maximized: Default::default(),
         }
