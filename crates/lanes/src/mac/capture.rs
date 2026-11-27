@@ -95,6 +95,10 @@ impl HostPlatform for MacPlatform {
         Ok(Box::new(super::blackhole::BlackHoleMic::open()?))
     }
 
+    fn clipboard(&self) -> Option<lanes_engine::clipboard::ClipboardSource> {
+        Some(crate::clipboard::source())
+    }
+
     /// Into OBS Virtual Camera; why it can't is passed on to the viewer.
     fn camera(&self, _from: &str) -> Result<Box<dyn lanes_engine::media::VideoSink>> {
         let camera = super::obs_camera::ObsCamera::open().map_err(|e| {

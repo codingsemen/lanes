@@ -3,6 +3,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod cli;
+mod clipboard;
 mod controller;
 mod diagnose;
 mod download;

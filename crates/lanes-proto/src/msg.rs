@@ -3,12 +3,15 @@
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u16 = 7;
+pub const PROTOCOL_VERSION: u16 = 8;
 /// `DesktopRequest::source_display` from here on: the host's virtual screen number
 /// (`VIRTUAL_SCREEN` = the first), made if needed, never one of its own screens.
 pub const VIRTUAL_SCREEN: u32 = 1000;
 /// Upper bound for one control message; protects against garbage lengths.
-pub const MAX_MESSAGE: usize = 64 * 1024;
+pub const MAX_MESSAGE: usize = 2 * 1024 * 1024;
+
+/// The longest clipboard text shared (UTF-8 bytes); longer text stays where it was copied.
+pub const MAX_CLIPBOARD: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClientMsg {
@@ -20,6 +23,10 @@ pub enum ClientMsg {
     },
     Ping {
         client_time_us: u64,
+    },
+    /// Text copied on the viewer (`Hello::clipboard`): the host puts it on its clipboard.
+    Clipboard {
+        text: String,
     },
 }
 
@@ -38,6 +45,11 @@ pub struct Hello {
     /// The viewer sends its camera (video datagrams for `video::CAMERA`, same stream tag); the
     /// host shows it as a camera other apps can pick.
     pub camera: bool,
+    /// Send the camera only while an app on the host uses it: the host says when
+    /// (`HostMsg::CameraWanted`) and the viewer waits for that before turning its camera on.
+    pub camera_on_demand: bool,
+    /// Share the clipboard's text both ways (`ClientMsg::Clipboard`, `HostMsg::Clipboard`).
+    pub clipboard: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,6 +144,15 @@ pub enum HostMsg {
     /// Something the viewer's user should know (shown as a message).
     Notice {
         text: String,
+    },
+    /// Text copied on the host (`Hello::clipboard`): the viewer puts it on its clipboard.
+    Clipboard {
+        text: String,
+    },
+    /// Whether an app on the host uses the camera (`Hello::camera_on_demand`): the viewer turns
+    /// its camera on or off. Sent at the start and on every change.
+    CameraWanted {
+        on: bool,
     },
 }
 
@@ -256,8 +277,13 @@ mod tests {
             audio: true,
             mic: true,
             camera: true,
+            camera_on_demand: true,
+            clipboard: true,
         }));
         round_trip(HostMsg::Notice { text: "Microphone: install BlackHole".into() });
+        round_trip(HostMsg::Clipboard { text: "copied on the Mac\nsecond line".into() });
+        round_trip(ClientMsg::Clipboard { text: "ü € 🙂".into() });
+        round_trip(HostMsg::CameraWanted { on: false });
         round_trip(ClientMsg::Input(InputEvent::MouseMove { desktop: 2, x: 65535, y: 0 }));
         round_trip(ClientMsg::Input(InputEvent::Key { scancode: 0x1D, extended: true, down: false }));
         round_trip(HostMsg::Welcome(Welcome {
@@ -272,6 +298,12 @@ mod tests {
     fn input_events_are_tiny() {
         let n = encode(&ClientMsg::Input(InputEvent::MouseMove { desktop: 1, x: 40000, y: 40000 })).len();
         assert!(n <= 16, "{n} bytes");
+    }
+
+    #[test]
+    fn the_longest_clipboard_text_fits_a_message() {
+        let n = encode(&HostMsg::Clipboard { text: "x".repeat(MAX_CLIPBOARD) }).len() - 4;
+        assert!(body_len((n as u32).to_le_bytes()).is_ok());
     }
 
     #[test]

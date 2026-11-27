@@ -38,6 +38,10 @@ pub struct ClientConfig {
     pub mic: Option<MicSource>,
     /// Opens this PC's camera, to send it to the host; `None`: don't.
     pub camera: Option<CameraSource>,
+    /// Turn the camera on only while an app on the host uses it (the host tells).
+    pub camera_on_demand: bool,
+    /// Shares the clipboard's text with the host; `None`: don't.
+    pub clipboard: Option<crate::clipboard::ClipboardSource>,
 }
 
 pub type MicSource = Arc<dyn Fn() -> Result<Box<dyn AudioSource>> + Send + Sync>;
@@ -91,6 +95,8 @@ pub async fn run(
             audio: cfg.audio,
             mic: cfg.mic.is_some(),
             camera: cfg.camera.is_some(),
+            camera_on_demand: cfg.camera_on_demand,
+            clipboard: cfg.clipboard.is_some(),
         }),
     )
     .await?;
@@ -102,7 +108,9 @@ pub async fn run(
             Some(HostMsg::PairingRequired { code }) => sink.on_pairing(code),
             Some(HostMsg::DesktopError { desktop, reason }) => sink.on_notice(&format!("desktop {desktop}: {reason}")),
             Some(HostMsg::Notice { text }) => sink.on_notice(&text),
-            Some(HostMsg::Pong { .. } | HostMsg::Stats(_)) => {}
+            Some(
+                HostMsg::Pong { .. } | HostMsg::Stats(_) | HostMsg::Clipboard { .. } | HostMsg::CameraWanted { .. },
+            ) => {}
             None => bail!("host closed the connection during setup"),
         }
     };
@@ -175,14 +183,21 @@ pub async fn run(
             Err(e) => sink.on_notice(&format!("{e:#}")),
         })?);
     }
+    // Whether the camera should be on: always, or (on demand) while the host says an app uses it.
+    let camera_wanted = Arc::new(AtomicBool::new(!cfg.camera_on_demand));
     if let Some(make) = cfg.camera.clone() {
-        let (conn, stop, sink) = (conn.clone(), mic_stop.clone(), sink.clone());
+        let (conn, stop, sink, wanted) = (conn.clone(), mic_stop.clone(), sink.clone(), camera_wanted.clone());
         // A camera that fails or is taken by another app (or by the previous session, still
         // letting go of it) is tried again every 2 s for as long as the session runs.
         threads.push(std::thread::Builder::new().name("camera-send".into()).spawn(move || {
             let mut told: Option<String> = None;
             while !stop.load(Ordering::Relaxed) && conn.close_reason().is_none() {
-                match make().and_then(|camera| send_camera(&conn, camera, stream_tag, &stop)) {
+                if !wanted.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+                match make().and_then(|camera| send_camera(&conn, camera, stream_tag, &stop, &wanted)) {
+                    Ok(()) if !wanted.load(Ordering::Relaxed) => logging::info("camera: off"),
                     Ok(()) => break,
                     Err(e) => {
                         let text = format!("{e:#}");
@@ -201,6 +216,20 @@ pub async fn run(
                 }
             }
         })?);
+    }
+    // The clipboard's text, both ways.
+    let (clip_out, mut clip_out_rx) = mpsc::unbounded_channel::<String>();
+    let mut clip_in: Option<std_mpsc::Sender<String>> = None;
+    if let Some(open) = cfg.clipboard.clone() {
+        let (tx, rx) = std_mpsc::channel();
+        threads.push(
+            std::thread::Builder::new()
+                .name("clipboard".into())
+                .spawn(move || crate::clipboard::run(open, clip_out, rx))?,
+        );
+        clip_in = Some(tx);
+    } else {
+        drop(clip_out);
     }
     let mut reassemblers: HashMap<u8, Reassembler> =
         welcome.desktops.iter().map(|d| (d.desktop, Reassembler::new().with_stream(stream_tag))).collect();
@@ -270,6 +299,10 @@ pub async fn run(
                     }
                 }
             }
+            Some(text) = clip_out_rx.recv() => {
+                logging::info(format!("clipboard: {} characters to the host", text.chars().count()));
+                write_msg(&mut send, &ClientMsg::Clipboard { text }).await?;
+            }
             ev = input.recv() => match ev {
                 Some(ev) => write_msg(&mut send, &ClientMsg::Input(ev)).await?,
                 None => break Ended::Local,
@@ -278,6 +311,21 @@ pub async fn run(
                 Some(Ok(Some(HostMsg::Pong { client_time_us }))) => rtt_ms = now_us().saturating_sub(client_time_us) as f32 / 1000.0,
                 Some(Ok(Some(HostMsg::DesktopError { desktop, reason }))) => sink.on_notice(&format!("desktop {desktop}: {reason}")),
                 Some(Ok(Some(HostMsg::Notice { text }))) => sink.on_notice(&text),
+                Some(Ok(Some(HostMsg::Clipboard { text }))) => {
+                    if let Some(tx) = &clip_in {
+                        logging::info(format!("clipboard: {} characters from the host", text.chars().count()));
+                        let _ = tx.send(text);
+                    }
+                }
+                Some(Ok(Some(HostMsg::CameraWanted { on }))) => {
+                    if camera_wanted.swap(on, Ordering::Relaxed) != on {
+                        logging::info(if on {
+                            "camera: an app on the host uses it: on"
+                        } else {
+                            "camera: no app on the host uses it: off"
+                        });
+                    }
+                }
                 Some(Ok(Some(HostMsg::Stats(s)))) => {
                     host_stats.insert(s.desktop, s);
                 }
@@ -348,6 +396,7 @@ pub async fn run(
         // stream ends this one)
     }
     drop(decoders);
+    drop(clip_in); // ends the clipboard thread
     mic_stop.store(true, Ordering::Relaxed);
     for t in threads {
         let _ = tokio::task::spawn_blocking(move || t.join()).await;
@@ -360,14 +409,21 @@ pub async fn run(
 
 /// Camera → H.264 → datagrams (`video::CAMERA`), until `stop` or the connection ends. A keyframe
 /// every second: the host has no way to ask for one, and a lost picture heals within a second.
-fn send_camera(conn: &quinn::Connection, mut camera: Box<dyn Capturer>, tag: u16, stop: &AtomicBool) -> Result<()> {
+/// Also returns when the camera isn't `wanted` any more (it's let go of, so its light goes off).
+fn send_camera(
+    conn: &quinn::Connection,
+    mut camera: Box<dyn Capturer>,
+    tag: u16,
+    stop: &AtomicBool,
+    wanted: &AtomicBool,
+) -> Result<()> {
     use lanes_proto::video::{CAMERA, DEFAULT_FEC_GROUP, Packetizer};
     let (w, h) = camera.size();
     let mut encoder = H264Encoder::new(w & !1, h & !1, CAMERA_FPS, camera_kbps(w, h))?;
     let mut packetizer = Packetizer::new(CAMERA, DEFAULT_FEC_GROUP).with_stream(tag);
     logging::info(format!("camera: sending {w}x{h} with {}", encoder.name()));
     let mut n = 0u32;
-    while !stop.load(Ordering::Relaxed) && conn.close_reason().is_none() {
+    while !stop.load(Ordering::Relaxed) && wanted.load(Ordering::Relaxed) && conn.close_reason().is_none() {
         let Some(frame) = camera.capture(Duration::from_millis(200))? else { continue };
         let Some(unit) = encoder.encode(&frame, n.is_multiple_of(CAMERA_FPS))? else { continue };
         n = n.wrapping_add(1);

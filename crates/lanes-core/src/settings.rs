@@ -205,6 +205,10 @@ pub struct ClientSettings {
     pub camera_device: String,
     /// Largest camera picture height sent (720, 1080, 2160); the camera's nearest size below.
     pub camera_height: u32,
+    /// Turn the camera on only while an app on the other PC uses it (where that PC can tell).
+    pub camera_on_demand: bool,
+    /// Share the clipboard's text with the PC being viewed, both ways.
+    pub clipboard: bool,
     pub decoder: DecoderPref,
     pub pacing: Pacing,
 }
@@ -249,6 +253,8 @@ impl Default for ClientSettings {
             mic_device: String::new(),
             camera_device: String::new(),
             camera_height: 1080,
+            camera_on_demand: true,
+            clipboard: true,
             decoder: DecoderPref::Auto,
             pacing: Pacing::LowestLatency,
         }

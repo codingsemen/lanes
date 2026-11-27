@@ -443,6 +443,8 @@ async fn session_on(
         }
     }
     let mut camera_tx: Option<std::sync::mpsc::SyncSender<EncodedFrame>> = None;
+    // Whether an app uses the camera, told to a viewer that sends it only then.
+    let (want_tx, mut want_rx) = mpsc::unbounded_channel::<bool>();
     if hello.camera {
         let (p, from) = (platform.clone(), hello.client_name.clone());
         match tokio::task::spawn_blocking(move || p.camera(&from)).await? {
@@ -450,16 +452,40 @@ async fn session_on(
                 logging::info(format!("camera: showing {}'s camera", hello.client_name));
                 let (tx, rx) = std::sync::mpsc::sync_channel(3);
                 let notices = notice_tx.clone();
+                let want = hello.camera_on_demand.then(|| want_tx.clone());
                 threads.push(
-                    std::thread::Builder::new().name("camera".into()).spawn(move || show_camera(rx, out, notices))?,
+                    std::thread::Builder::new()
+                        .name("camera".into())
+                        .spawn(move || show_camera(rx, out, notices, want))?,
                 );
                 camera_tx = Some(tx);
             }
             Err(e) => {
                 logging::info(format!("camera: {e:#}"));
                 write_msg(&mut send, &HostMsg::Notice { text: format!("Camera: {e:#}") }).await?;
+                if hello.camera_on_demand {
+                    write_msg(&mut send, &HostMsg::CameraWanted { on: false }).await?;
+                }
             }
         }
+    }
+    drop(want_tx);
+    // The clipboard's text, both ways: copies here go out as messages, the viewer's copies come
+    // in through `clip_in`.
+    let (clip_out, mut clip_out_rx) = mpsc::unbounded_channel::<String>();
+    let mut clip_in: Option<std::sync::mpsc::Sender<String>> = None;
+    if hello.clipboard
+        && let Some(open) = platform.clipboard()
+    {
+        let (tx, rx) = std::sync::mpsc::channel();
+        threads.push(
+            std::thread::Builder::new()
+                .name("clipboard".into())
+                .spawn(move || crate::clipboard::run(open, clip_out, rx))?,
+        );
+        clip_in = Some(tx);
+    } else {
+        drop(clip_out);
     }
     let mut datagram_task = None;
     if mic_out.is_some() || camera_tx.is_some() {
@@ -535,6 +561,15 @@ async fn session_on(
                 write_msg(&mut send, &HostMsg::Notice { text }).await?;
                 continue;
             }
+            Some(text) = clip_out_rx.recv() => {
+                logging::info(format!("clipboard: {} characters to {}", text.chars().count(), hello.client_name));
+                write_msg(&mut send, &HostMsg::Clipboard { text }).await?;
+                continue;
+            }
+            Some(on) = want_rx.recv() => {
+                write_msg(&mut send, &HostMsg::CameraWanted { on }).await?;
+                continue;
+            }
             _ = conn.closed() => break Ok(()),
         };
         match msg {
@@ -553,6 +588,12 @@ async fn session_on(
             Ok(Some(ClientMsg::Ping { client_time_us })) => {
                 write_msg(&mut send, &HostMsg::Pong { client_time_us }).await?
             }
+            Ok(Some(ClientMsg::Clipboard { text })) => {
+                if let Some(tx) = &clip_in {
+                    logging::info(format!("clipboard: {} characters from {}", text.chars().count(), hello.client_name));
+                    let _ = tx.send(text);
+                }
+            }
             Ok(Some(ClientMsg::Hello(_))) => break Err(anyhow::anyhow!("unexpected second hello")),
             Ok(None) => break Ok(()),
             Err(e) => break Err(e),
@@ -560,6 +601,7 @@ async fn session_on(
     };
 
     stop.store(true, Ordering::Relaxed);
+    drop(clip_in); // ends the clipboard thread
     reader.abort();
     if let Some(t) = datagram_task {
         t.abort();
@@ -645,10 +687,13 @@ pub(crate) fn send_audio(conn: &quinn::Connection, mut source: Box<dyn AudioSour
 }
 
 /// Decodes the viewer's camera and hands the pictures to the platform's camera.
+/// With `want` (the viewer sends its camera only while an app uses it), whether one does is
+/// asked every second and changes are sent there.
 fn show_camera(
     units: std::sync::mpsc::Receiver<EncodedFrame>,
     mut out: Box<dyn VideoSink>,
     notices: mpsc::UnboundedSender<String>,
+    want: Option<mpsc::UnboundedSender<bool>>,
 ) {
     let mut decoder = match crate::codec::software_decoder(crate::Codec::H264) {
         Ok(d) => d,
@@ -656,8 +701,26 @@ fn show_camera(
     };
     let (mut shown, mut size, mut since, mut told) = (0u32, (0, 0), Instant::now(), false);
     let mut warned = false;
+    let (mut wanted, mut asked) = (None::<bool>, None::<Instant>);
     loop {
-        match units.recv_timeout(Duration::from_millis(500)) {
+        if let Some(tx) = &want
+            && asked.is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+        {
+            asked = Some(Instant::now());
+            let now = out.wanted().unwrap_or(true);
+            if wanted != Some(now) {
+                logging::info(if now {
+                    format!("camera: an app uses {}: the viewer's camera goes on", out.name())
+                } else {
+                    format!("camera: no app uses {}: the viewer's camera goes off", out.name())
+                });
+                wanted = Some(now);
+                let _ = tx.send(now);
+                // Pictures are reported a few seconds after they're wanted (none come before).
+                (shown, since, told) = (0, Instant::now(), !now);
+            }
+        }
+        match units.recv_timeout(Duration::from_millis(250)) {
             Ok(unit) => match decoder.decode(&unit.data) {
                 Ok(Some(frame)) => {
                     size = (frame.width, frame.height);

@@ -612,6 +612,8 @@ impl Controller {
                 .camera
                 .then(|| camera_source(self.settings.client.camera_device.clone(), self.settings.client.camera_height))
                 .flatten(),
+            camera_on_demand: self.settings.client.camera_on_demand,
+            clipboard: self.settings.client.clipboard.then(crate::clipboard::source),
             via: expected.map(|fp| {
                 let (from, out) = (self.standby.clone(), self.standby_out.clone());
                 Arc::new(move || host::standby_connection(&from, &fp).or_else(|| host::standby_connection(&out, &fp)))
@@ -1241,6 +1243,8 @@ pub fn test_pattern_platform() -> Arc<dyn HostPlatform> {
         on_input: None,
         mic_heard: None,
         camera_seen: None,
+        camera_used: None,
+        clipboard: None,
     })
 }
 

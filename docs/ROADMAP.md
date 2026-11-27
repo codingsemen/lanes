@@ -100,7 +100,8 @@ New ideas go to **Backlog**.
       to the viewer's monitor or a fixed size; they stay until Lanes quits or they're removed
 - [ ] Virtual displays on a shared Windows PC (IddCx driver)
 - [ ] Run as a service (UAC prompts / lock screen, start with Windows)
-- [ ] Clipboard sync
+- [x] Clipboard sync, text both ways while viewing (Settings → Share the clipboard); up to 1 MB
+- [ ] Clipboard: pictures and files
 
 ## Milestone 4 — Devices
 - [x] Microphone from the viewing PC to a Mac: captured with cpal, sent like the host's sound,
@@ -113,8 +114,10 @@ New ideas go to **Backlog**.
       (OBS's camera extension takes pictures from any app, as OBS feeds it; OBS needn't run).
       Lanes installs OBS with Homebrew and starts its virtual camera once. Not an official OBS
       interface. NDI was tried and dropped (big install, restart, more than needed)
-- [ ] Camera only while a Mac app uses it (the Mac's log now notes OBS camera use; then a
-      "camera wanted" message tells the PC to start or stop it)
+- [x] Camera only while a Mac app uses it (built, to be tried): while Lanes doesn't feed OBS
+      Virtual Camera, only apps make it run; while it feeds, the feed pauses for a moment every
+      2 minutes to look (the app sees OBS's placeholder that long) unless AVFoundation's "in use
+      by another app" proves to tell. The Mac says when (`CameraWanted`), the PC turns it on/off
 - [x] Camera and microphone choice, camera size, microphone level and camera preview in Settings
 - [ ] Send the camera without viewing
 - [ ] Microphone clock drift: adjust the playback rate slowly instead of trimming the buffer
@@ -123,11 +126,15 @@ New ideas go to **Backlog**.
       (built: Settings → Use "Lanes Microphone", Test tone). Unknown whether other apps may
       record from a tap-backed device; needs the System Audio Recording permission.
       First result: worked in the first call (after macOS asked for the permission), silent from
-      the second call on; the Mac's log (now fetched during sessions too) should say why
+      the second call on. The Mac's log shows "Lanes Microphone" carrying the voice through both
+      calls (peaks up to 0.65), so the call app didn't take it the second time (its microphone
+      choice?)
 - [ ] Option: an Apple Developer account ($99/yr) would let Lanes ship its own signed mic and
       camera drivers in one install
 
 ## Backlog
+- The PC's own standby connection to the Mac times out every few seconds (the Mac's to the PC
+  works and carries the sessions): quieter retries, or find out what blocks it
 - Builds without GitHub's runners: `scripts/mac-build-local.sh` on the Mac; the Windows exe
   cross-built from Linux. Local (`-local`) builds aren't offered as updates
 - Mac as viewer (lane windows on the Mac's displays); Mac menu bar item instead of the Dock

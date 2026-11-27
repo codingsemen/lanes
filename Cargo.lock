@@ -1675,6 +1675,7 @@ name = "lanes"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "arboard",
  "block2 0.6.2",
  "cpal",
  "dispatch2",

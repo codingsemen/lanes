@@ -119,6 +119,11 @@ pub trait VideoSink: Send {
     fn name(&self) -> String {
         "the virtual camera".into()
     }
+    /// Whether an app uses the camera now (asked about once a second when the viewer sends its
+    /// camera only then); None: can't tell (the camera is always wanted).
+    fn wanted(&mut self) -> Option<bool> {
+        None
+    }
 }
 
 /// What the host needs from the operating system.
@@ -139,6 +144,10 @@ pub trait HostPlatform: Send + Sync + 'static {
     fn camera(&self, from: &str) -> Result<Box<dyn VideoSink>> {
         let _ = from;
         anyhow::bail!("this PC can't use your camera yet")
+    }
+    /// The clipboard, for sharing its text with the viewer; None: not shared.
+    fn clipboard(&self) -> Option<crate::clipboard::ClipboardSource> {
+        None
     }
     /// The video encoder for a lane. Platforms with a hardware encoder use it unless software is
     /// asked for; without one (or for a codec it can't do) it's openh264, H.264. The encoder
@@ -215,6 +224,10 @@ pub struct SyntheticPlatform {
     pub mic_heard: Option<Arc<std::sync::atomic::AtomicUsize>>,
     /// Counts the viewer's camera pictures; None: no camera here.
     pub camera_seen: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    /// Whether an "app" uses the camera; None: can't tell.
+    pub camera_used: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// The clipboard shared with viewers; None: not shared.
+    pub clipboard: Option<crate::clipboard::MemoryClipboard>,
 }
 
 impl HostPlatform for SyntheticPlatform {
@@ -241,13 +254,26 @@ impl HostPlatform for SyntheticPlatform {
 
     fn camera(&self, _from: &str) -> Result<Box<dyn VideoSink>> {
         let seen = self.camera_seen.clone().ok_or_else(|| anyhow::anyhow!("no camera here"))?;
-        Ok(Box::new(CountingSink(seen)))
+        Ok(Box::new(TestCamera { seen, used: self.camera_used.clone() }))
+    }
+
+    fn clipboard(&self) -> Option<crate::clipboard::ClipboardSource> {
+        let clip = self.clipboard.clone()?;
+        Some(Arc::new(move || Ok(Box::new(clip.clone()) as Box<dyn crate::clipboard::Clipboard>)))
     }
 }
 
-impl VideoSink for CountingSink {
+struct TestCamera {
+    seen: Arc<std::sync::atomic::AtomicUsize>,
+    used: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl VideoSink for TestCamera {
     fn show(&mut self, _frame: &BgraFrame) {
-        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    fn wanted(&mut self) -> Option<bool> {
+        self.used.as_ref().map(|u| u.load(std::sync::atomic::Ordering::Relaxed))
     }
 }
 

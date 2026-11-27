@@ -14,6 +14,7 @@ lanes-engine = { path = "../lanes-engine" }
 anyhow = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "net", "io-util", "fs"] }
 ring = "0.17"
+arboard = { version = "3.7", default-features = false }
 if-addrs = "0.15"
 eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
 
@@ -49,6 +50,7 @@ windows = { version = "0.62", features = [
   "Win32_Security",
   "Win32_System_Com",
   "Win32_System_Console",
+  "Win32_System_DataExchange",
   "Win32_System_LibraryLoader",
   "Win32_System_Threading",
   "Win32_UI_HiDpi",

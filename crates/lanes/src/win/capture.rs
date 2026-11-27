@@ -30,6 +30,10 @@ impl HostPlatform for WinPlatform {
     fn input(&self) -> Box<dyn InputInjector> {
         Box::new(WinInjector::new(display_rects()))
     }
+
+    fn clipboard(&self) -> Option<lanes_engine::clipboard::ClipboardSource> {
+        Some(crate::clipboard::source())
+    }
 }
 
 struct Output {

@@ -9,7 +9,8 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use lanes_engine::clipboard::MemoryClipboard;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -54,6 +55,9 @@ struct Host {
     mic_heard: Arc<AtomicUsize>,
     /// Camera pictures the host showed.
     camera_seen: Arc<AtomicUsize>,
+    /// Whether an "app" on the host uses its camera.
+    camera_used: Arc<AtomicBool>,
+    clipboard: MemoryClipboard,
 }
 
 /// Hands out one file as "testos" version 0.0.0-ci.99.
@@ -105,11 +109,15 @@ async fn start_host_with(
     let sink = inputs.clone();
     let mic_heard = Arc::new(AtomicUsize::new(0));
     let camera_seen = Arc::new(AtomicUsize::new(0));
+    let camera_used = Arc::new(AtomicBool::new(false));
+    let clipboard = MemoryClipboard::default();
     let platform = SyntheticPlatform {
         displays,
         on_input: Some(Arc::new(move |e| sink.lock().unwrap().push(e))),
         mic_heard: Some(mic_heard.clone()),
         camera_seen: Some(camera_seen.clone()),
+        camera_used: Some(camera_used.clone()),
+        clipboard: Some(clipboard.clone()),
     };
     let identity = Identity::load_or_create(&dir.join("host")).unwrap();
     let fingerprint = identity.fingerprint;
@@ -140,7 +148,19 @@ async fn start_host_with(
     let (stop, stop_rx) = watch::channel(false);
     let (ready_tx, ready_rx) = oneshot::channel();
     let task = tokio::spawn(host::serve(cfg, Arc::new(platform), stop_rx, Some(ready_tx)));
-    Host { addr: ready_rx.await.unwrap(), stop, task, inputs, dir, fingerprint, requests, mic_heard, camera_seen }
+    Host {
+        addr: ready_rx.await.unwrap(),
+        stop,
+        task,
+        inputs,
+        dir,
+        fingerprint,
+        requests,
+        mic_heard,
+        camera_seen,
+        camera_used,
+        clipboard,
+    }
 }
 
 fn client_cfg(host: &Host, name: &str, desktops: &[(u8, u32)]) -> ClientConfig {
@@ -172,6 +192,8 @@ fn client_cfg(host: &Host, name: &str, desktops: &[(u8, u32)]) -> ClientConfig {
         decoders: None,
         mic: None,
         camera: None,
+        camera_on_demand: false,
+        clipboard: None,
     }
 }
 
@@ -293,6 +315,83 @@ async fn the_viewers_camera_reaches_the_host() {
     }));
     let client = tokio::spawn(client::run(cfg, sink.clone(), input_rx, stop_rx));
     wait_for("camera pictures", Duration::from_secs(15), || host.camera_seen.load(Ordering::Relaxed) >= 10).await;
+    stop.send(true).unwrap();
+    assert_eq!(client.await.unwrap().unwrap(), Ended::Local);
+    host.stop.send(true).unwrap();
+    host.task.await.unwrap().unwrap();
+}
+
+fn synthetic_camera() -> client::CameraSource {
+    Arc::new(|| {
+        Ok(Box::new(lanes_engine::media::SyntheticCapturer::new(640, 360)) as Box<dyn lanes_engine::media::Capturer>)
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_camera_goes_on_only_while_an_app_on_the_host_uses_it() {
+    let host = start_host("camera-on-demand", vec![(320, 180)]).await;
+    let sink = Arc::new(Collect::default());
+    let (_input_tx, input_rx) = mpsc::unbounded_channel();
+    let (stop, stop_rx) = watch::channel(false);
+    let opened = Arc::new(AtomicUsize::new(0));
+    let mut cfg = client_cfg(&host, "laptop", &[(1, 0)]);
+    let (camera, count) = (synthetic_camera(), opened.clone());
+    cfg.camera = Some(Arc::new(move || {
+        count.fetch_add(1, Ordering::Relaxed);
+        camera()
+    }));
+    cfg.camera_on_demand = true;
+    let client = tokio::spawn(client::run(cfg, sink.clone(), input_rx, stop_rx));
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(opened.load(Ordering::Relaxed), 0, "no app uses the camera: it stays off");
+    assert_eq!(host.camera_seen.load(Ordering::Relaxed), 0);
+
+    host.camera_used.store(true, Ordering::Relaxed);
+    wait_for("camera pictures", Duration::from_secs(15), || host.camera_seen.load(Ordering::Relaxed) >= 10).await;
+    assert_eq!(opened.load(Ordering::Relaxed), 1);
+
+    host.camera_used.store(false, Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_secs(3)).await; // it's let go of
+    let seen = host.camera_seen.load(Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(host.camera_seen.load(Ordering::Relaxed), seen, "no pictures once no app uses it");
+
+    host.camera_used.store(true, Ordering::Relaxed);
+    wait_for("camera again", Duration::from_secs(15), || host.camera_seen.load(Ordering::Relaxed) >= seen + 10).await;
+    assert_eq!(opened.load(Ordering::Relaxed), 2);
+    stop.send(true).unwrap();
+    assert_eq!(client.await.unwrap().unwrap(), Ended::Local);
+    host.stop.send(true).unwrap();
+    host.task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn copied_text_reaches_the_other_pc_both_ways() {
+    let host = start_host("clipboard", vec![(320, 180)]).await;
+    let sink = Arc::new(Collect::default());
+    let (_input_tx, input_rx) = mpsc::unbounded_channel();
+    let (stop, stop_rx) = watch::channel(false);
+    let viewer = MemoryClipboard::default();
+    viewer.copy("copied before the session");
+    host.clipboard.copy("the host's, before the session");
+    let mut cfg = client_cfg(&host, "laptop", &[(1, 0)]);
+    let v = viewer.clone();
+    cfg.clipboard = Some(Arc::new(move || Ok(Box::new(v.clone()) as Box<dyn lanes_engine::clipboard::Clipboard>)));
+    let client = tokio::spawn(client::run(cfg, sink.clone(), input_rx, stop_rx));
+    wait_for("session", Duration::from_secs(10), || sink.welcome.lock().unwrap().is_some()).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(host.clipboard.get().as_deref(), Some("the host's, before the session"), "nothing sent at the start");
+
+    viewer.copy("from the PC\nline 2 ü");
+    wait_for("viewer → host", Duration::from_secs(5), || {
+        host.clipboard.get().as_deref() == Some("from the PC\nline 2 ü")
+    })
+    .await;
+    host.clipboard.copy("from the Mac");
+    wait_for("host → viewer", Duration::from_secs(5), || viewer.get().as_deref() == Some("from the Mac")).await;
+    let big = "x".repeat(300_000);
+    viewer.copy(&big);
+    wait_for("long text", Duration::from_secs(5), || host.clipboard.get().as_deref() == Some(big.as_str())).await;
     stop.send(true).unwrap();
     assert_eq!(client.await.unwrap().unwrap(), Ended::Local);
     host.stop.send(true).unwrap();

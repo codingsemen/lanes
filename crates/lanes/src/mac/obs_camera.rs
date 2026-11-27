@@ -6,10 +6,18 @@
 //! Not an official OBS interface: if OBS changes its extension, this needs adjusting. The
 //! extension's picture is 1920×1080 BGRA; the camera picture is scaled into it (letterboxed if
 //! its shape differs).
+//!
+//! Whether an app uses the camera (so the viewer turns its own on only then): while Lanes doesn't
+//! feed it, the device runs only for apps. While it feeds, the device runs anyway, so every so
+//! often the feed pauses for a moment to look (an app sees OBS's placeholder that long), unless
+//! AVFoundation's "in use by another app" has proven to tell.
 
 use anyhow::{Result, anyhow, bail};
+use lanes_core::logging;
 use lanes_engine::media::{BgraFrame, VideoSink};
 use std::ffi::{c_char, c_void};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 /// The device id OBS gives its camera (`VIRTUALCAM_DEVICE_UUID` in OBS's build presets).
 const OBS_DEVICE_UID: &str = "7626645E-4425-469E-9D8B-97E0FA59AC75";
@@ -222,26 +230,59 @@ pub fn running(device: u32) -> (bool, bool) {
     (get(RUNNING_SOMEWHERE), get(RUNNING_HERE))
 }
 
-/// The same for a stream (the camera's picture stream that apps read is the first one), where
-/// the property exists: None otherwise.
-fn stream_running(stream: u32) -> Option<(bool, bool)> {
-    let get = |sel| property::<u32>(stream, sel).first().map(|&v| v != 0);
-    Some((get(RUNNING_SOMEWHERE)?, get(RUNNING_HERE).unwrap_or(false)))
+/// AVFoundation's view: whether an app other than Lanes uses the camera (None: no answer).
+fn in_use_by_others() -> Option<bool> {
+    use objc2::msg_send;
+    use objc2::runtime::{AnyClass, AnyObject};
+    use objc2_foundation::NSString;
+    let class = AnyClass::get(c"AVCaptureDevice")?;
+    let uid = NSString::from_str(OBS_DEVICE_UID);
+    // SAFETY: AVCaptureDevice class methods/properties with their documented types.
+    unsafe {
+        let device: *mut AnyObject = msg_send![class, deviceWithUniqueID: &*uid];
+        if device.is_null() {
+            return None;
+        }
+        let used: bool = msg_send![device, isInUseByAnotherApplication];
+        Some(used)
+    }
 }
 
-/// The newest feed: an older one (a session ending while the next starts) doesn't stop the
-/// stream the newer one runs on.
-static NEWEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The OBS app runs (with its virtual camera on, the camera looks used all the time).
+fn obs_running() -> bool {
+    std::process::Command::new("/usr/bin/pgrep").args(["-xq", "OBS"]).status().is_ok_and(|s| s.success())
+}
+
+#[link(name = "AVFoundation", kind = "framework")]
+unsafe extern "C" {}
+
+/// The feed whose stream is running (0: none): a session's camera that ends while the next one's
+/// runs doesn't stop the stream under it.
+static FEEDER: AtomicU64 = AtomicU64::new(0);
+static FEEDS: AtomicU64 = AtomicU64::new(0);
+
+/// The first look at whether an app still uses the camera, after the feed starts.
+const FIRST_CHECK: Duration = Duration::from_secs(20);
+/// The next looks, while an app uses it (each pause shows the app OBS's placeholder briefly).
+const CHECK_IN_USE: Duration = Duration::from_secs(120);
+/// How long a paused feed waits for the device to stop (it does at once when no app reads).
+const PAUSE: Duration = Duration::from_millis(1000);
 
 pub struct ObsCamera {
-    /// This feed's number (see `NEWEST`).
+    /// This feed's number (see `FEEDER`).
     feed: u64,
     device: u32,
     stream: u32,
-    /// The stream apps read (for finding out whether one does).
-    source: Option<u32>,
+    /// Lanes' pictures go in (the sink stream runs).
+    feeding: bool,
+    /// The last answer to `wanted` (pictures arriving after "not wanted" are dropped).
+    want: bool,
+    /// When to look again whether an app uses it (while feeding).
+    check_at: Instant,
+    /// Whether AVFoundation's "in use by another app" proved right while feeding.
+    av_tells: Option<bool>,
     /// When the device's state was logged last.
-    logged: std::time::Instant,
+    logged: Instant,
     queue: Ref,
     format: Ref,
     pool: Ref,
@@ -280,23 +321,67 @@ impl ObsCamera {
             );
             let pool = pixel_buffer_pool();
             let (somewhere, here) = running(device);
-            lanes_core::logging::info(format!(
-                "camera: OBS Virtual Camera before feeding: running somewhere {somewhere}, here {here}"
+            logging::info(format!(
+                "camera: OBS Virtual Camera: running somewhere {somewhere}, here {here}; in use by others (AVFoundation) \
+                 {:?}{}",
+                in_use_by_others(),
+                if obs_running() { "; OBS is open (its virtual camera keeps the camera running)" } else { "" }
             ));
-            let source = property::<u32>(device, DEVICE_STREAMS).first().copied();
-            let feed = NEWEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            let camera = Self { feed, device, stream, source, logged: std::time::Instant::now(), queue, format, pool };
+            let feed = FEEDS.fetch_add(1, Ordering::Relaxed) + 1;
+            let now = Instant::now();
+            let camera = Self {
+                feed,
+                device,
+                stream,
+                feeding: false,
+                want: true,
+                check_at: now,
+                av_tells: None,
+                logged: now,
+                queue,
+                format,
+                pool,
+            };
             if format.is_null() || pool.is_null() {
                 bail!("can't make pictures for it");
             }
-            let err = CMIODeviceStartStream(device, stream);
-            // Already running from this process (the previous session's feed): carry on with it.
-            if err != 0 && !running(device).1 {
-                bail!("didn't start ({err})");
-            }
-            lanes_core::logging::info("camera: feeding OBS Virtual Camera");
             Ok(camera)
         }
+    }
+
+    /// Starts the sink stream (the first picture does).
+    fn start(&mut self) -> bool {
+        // SAFETY: starts the stream found in `open`.
+        let err = unsafe { CMIODeviceStartStream(self.device, self.stream) };
+        // Already running from this process (the previous session's feed): carry on with it.
+        if err != 0 && !running(self.device).1 {
+            logging::warn(format!("camera: OBS Virtual Camera didn't start ({err})"));
+            return false;
+        }
+        if FEEDER.swap(self.feed, Ordering::Relaxed) == 0 {
+            logging::info("camera: feeding OBS Virtual Camera");
+        }
+        self.feeding = true;
+        self.check_at = Instant::now() + FIRST_CHECK;
+        true
+    }
+
+    fn stop(&mut self) {
+        self.feeding = false;
+        if FEEDER.compare_exchange(self.feed, 0, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            // SAFETY: stops the stream this feed started.
+            unsafe { CMIODeviceStopStream(self.device, self.stream) };
+        }
+    }
+
+    /// Pauses the feed and looks whether the device still runs (then an app reads it).
+    fn app_reads(&mut self) -> bool {
+        self.stop();
+        let t = Instant::now();
+        while running(self.device).0 && t.elapsed() < PAUSE {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        running(self.device).0
     }
 }
 
@@ -345,21 +430,55 @@ impl VideoSink for ObsCamera {
         "\"OBS Virtual Camera\" on the Mac".into()
     }
 
+    fn wanted(&mut self) -> Option<bool> {
+        if !self.feeding {
+            // Only apps make it run now (or OBS itself, feeding its own picture).
+            self.want = running(self.device).0;
+            return Some(self.want);
+        }
+        if Instant::now() < self.check_at {
+            return Some(true);
+        }
+        let av = in_use_by_others();
+        if self.av_tells == Some(true) && av == Some(true) {
+            self.check_at = Instant::now() + CHECK_IN_USE;
+            return Some(true);
+        }
+        let reads = self.app_reads();
+        // AVFoundation proves itself when it said "in use" and an app did read.
+        if av == Some(true) {
+            self.av_tells = Some(reads);
+        }
+        logging::info(format!(
+            "camera: an app reads OBS Virtual Camera: {reads} (AVFoundation said {av:?}, trusted {:?})",
+            self.av_tells
+        ));
+        if reads {
+            self.start();
+            self.check_at = Instant::now() + CHECK_IN_USE;
+        }
+        self.want = reads;
+        Some(reads)
+    }
+
     fn show(&mut self, frame: &BgraFrame) {
         let (w, h) = (frame.width as usize, frame.height as usize);
         if frame.data.len() < w * h * 4 {
             return;
         }
-        if self.logged.elapsed() > std::time::Duration::from_secs(10) {
-            self.logged = std::time::Instant::now();
+        if !self.feeding && !(self.want && self.start()) {
+            return; // not wanted (pictures still on the way) or the stream won't start
+        }
+        if self.logged.elapsed() > Duration::from_secs(10) {
+            self.logged = Instant::now();
             let (somewhere, here) = running(self.device);
             // SAFETY: plain queue reads.
             let (count, capacity) =
                 unsafe { (CMSimpleQueueGetCount(self.queue), CMSimpleQueueGetCapacity(self.queue)) };
-            let source = self.source.map(|s| (s, stream_running(s)));
-            lanes_core::logging::info(format!(
-                "camera: OBS Virtual Camera running somewhere {somewhere}, here {here}, queue {count}/{capacity}; \
-                 apps' stream {source:?}"
+            logging::info(format!(
+                "camera: OBS Virtual Camera running somewhere {somewhere}, here {here}, queue {count}/{capacity}, \
+                 in use by others (AVFoundation) {:?}",
+                in_use_by_others()
             ));
         }
         // SAFETY: the pixel buffer is locked while written; the scale reads `frame.data`
@@ -412,11 +531,9 @@ impl VideoSink for ObsCamera {
 
 impl Drop for ObsCamera {
     fn drop(&mut self) {
-        // SAFETY: stops the stream started in `open` and releases what it made.
+        self.stop();
+        // SAFETY: releases what `open` made.
         unsafe {
-            if NEWEST.load(std::sync::atomic::Ordering::Relaxed) == self.feed {
-                CMIODeviceStopStream(self.device, self.stream);
-            }
             for r in [self.format, self.pool, self.queue] {
                 if !r.is_null() {
                     CFRelease(r);

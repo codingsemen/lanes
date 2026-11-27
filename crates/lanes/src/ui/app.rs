@@ -1119,6 +1119,17 @@ impl LanesApp {
                     });
                 },
             );
+            setting_row(
+                ui,
+                "Share the clipboard",
+                "Text copied on either PC can be pasted on the other while you view it",
+                |ui| {
+                    let mut on = self.ctl.settings().client.clipboard;
+                    if toggle(ui, &mut on).changed() {
+                        self.ctl.update_settings(|s| s.client.clipboard = on);
+                    }
+                },
+            );
             setting_row(ui, "Sound", "Play the other PC's sound here (a Mac sends it; Windows PCs can't yet)", |ui| {
                 let mut on = self.ctl.settings().client.sound;
                 if toggle(ui, &mut on).changed() {
@@ -1173,6 +1184,17 @@ impl LanesApp {
                         let mut on = self.ctl.settings().client.camera;
                         if toggle(ui, &mut on).changed() {
                             self.ctl.update_settings(|s| s.client.camera = on);
+                        }
+                    },
+                );
+                setting_row(
+                    ui,
+                    "Only while the Mac uses it",
+                    "The camera turns on when an app on the Mac picks OBS Virtual Camera, and off a little after",
+                    |ui| {
+                        let mut on = self.ctl.settings().client.camera_on_demand;
+                        if toggle(ui, &mut on).changed() {
+                            self.ctl.update_settings(|s| s.client.camera_on_demand = on);
                         }
                     },
                 );
