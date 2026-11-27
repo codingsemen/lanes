@@ -21,6 +21,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once};
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -57,6 +58,8 @@ struct Shared {
     events: Mutex<Vec<UiEvent>>,
     stats: Mutex<SessionStats>,
     disconnect: AtomicBool,
+    /// Drawing time, summed between log lines: (total µs, frames, last "frame → window" sizes).
+    paint: Mutex<(u64, u32, String)>,
 }
 
 impl Shared {
@@ -124,6 +127,7 @@ pub struct LaneSession {
     input: mpsc::UnboundedSender<InputEvent>,
     windows: Vec<HWND>,
     settings: Settings,
+    paint_logged: Instant,
 }
 
 impl LaneSession {
@@ -135,6 +139,7 @@ impl LaneSession {
             events: Mutex::default(),
             stats: Mutex::default(),
             disconnect: AtomicBool::new(false),
+            paint: Mutex::default(),
         });
         let (input, input_rx) = mpsc::unbounded_channel();
         let (stop, stop_rx) = watch::channel(false);
@@ -144,7 +149,7 @@ impl LaneSession {
             let r = client::run(cfg, sink, input_rx, stop_rx).await;
             done.push(UiEvent::Ended(r.map_err(|e| format!("{e:#}"))));
         });
-        Self { shared, stop, input, windows: Vec::new(), settings: settings.clone() }
+        Self { shared, stop, input, windows: Vec::new(), settings: settings.clone(), paint_logged: Instant::now() }
     }
 }
 
@@ -155,6 +160,16 @@ impl ClientSession for LaneSession {
 
     fn pump(&mut self) -> Vec<SessionUpdate> {
         let mut out = Vec::new();
+        if self.paint_logged.elapsed() >= Duration::from_secs(5) {
+            self.paint_logged = Instant::now();
+            let (us, n, sizes) = std::mem::take(&mut *self.shared.paint.lock().expect("lock"));
+            if n > 0 {
+                logging::info(format!(
+                    "lane windows: drawing {:.1} ms per frame ({sizes})",
+                    us as f64 / n as f64 / 1000.0
+                ));
+            }
+        }
         if self.shared.disconnect.swap(false, Ordering::Relaxed) {
             out.push(SessionUpdate::DisconnectRequested);
         }
@@ -402,6 +417,7 @@ fn handle(v: &mut LaneWindow, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
 }
 
 fn paint(v: &mut LaneWindow, hwnd: HWND) {
+    let started = Instant::now();
     let mut ps = PAINTSTRUCT::default();
     // SAFETY: BeginPaint/EndPaint are paired; the frame buffer stays locked while drawing.
     unsafe {
@@ -451,8 +467,18 @@ fn paint(v: &mut LaneWindow, hwnd: HWND) {
                 FillRect(hdc, &RECT { left: area.left, top: area.top, right: area.right, bottom: area.bottom }, black);
             }
         }
+        let sizes = frames
+            .get(&v.desktop)
+            .and_then(|s| s.1.as_ref())
+            .map(|f| format!("{}x{} → {}x{}", f.width, f.height, area.width(), area.height()));
         drop(frames);
         let _ = EndPaint(hwnd, &ps);
+        if let Some(sizes) = sizes {
+            let mut p = v.shared.paint.lock().expect("lock");
+            p.0 += started.elapsed().as_micros() as u64;
+            p.1 += 1;
+            p.2 = sizes;
+        }
     }
 }
 
