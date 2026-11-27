@@ -100,10 +100,10 @@ pub async fn run(
         let (tx, rx) = std_mpsc::sync_channel::<EncodedFrame>(3);
         decoders.insert(d.desktop, tx);
         let (sink, flag, desktop, decode_us) = (sink.clone(), resync[&d.desktop].clone(), d.desktop, decode_us.clone());
-        let (codec, factory) = (d.codec, cfg.decoders.clone());
+        let (codec, factory, size) = (d.codec, cfg.decoders.clone(), (d.width, d.height));
         threads.push(std::thread::Builder::new().name(format!("decode-{desktop}")).spawn(move || {
             let made = match &factory {
-                Some(make) => make(codec),
+                Some(make) => make(codec, size.0, size.1),
                 None => software_decoder(codec),
             };
             let mut dec = match made {

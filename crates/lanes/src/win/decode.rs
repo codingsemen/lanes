@@ -14,13 +14,14 @@ use std::sync::{Arc, Once, OnceLock};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Media::MediaFoundation::{
     IMFActivate, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaType, IMFSample, IMFTransform, MF_E_NOTACCEPTING,
-    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE,
-    MF_MT_SUBTYPE, MF_SA_D3D11_AWARE, MF_VERSION, MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateMemoryBuffer,
-    MFCreateSample, MFMediaType_Video, MFSTARTUP_NOSOCKET, MFStartup, MFT_CATEGORY_VIDEO_DECODER,
-    MFT_ENUM_FLAG_LOCALMFT, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
-    MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx,
-    MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
+    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY, MF_MT_FRAME_SIZE,
+    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SA_D3D11_AWARE, MF_VERSION, MFCreateDXGIDeviceManager,
+    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFSTARTUP_NOSOCKET, MFStartup,
+    MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_LOCALMFT, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
+    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER,
+    MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
+    MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
+    MFVideoInterlace_Progressive,
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
 use windows::core::{GUID, Interface};
@@ -71,13 +72,20 @@ fn decoders(codec: Codec) -> Result<Vec<IMFActivate>> {
     }
 }
 
-/// Whether this PC has a Media Foundation decoder for the codec (HEVC needs Microsoft's
-/// "HEVC Video Extensions"). Asked once.
-pub fn available(codec: Codec) -> bool {
+/// Whether this PC's graphics card decodes the codec through Media Foundation (HEVC needs
+/// Microsoft's "HEVC Video Extensions"). Tried once by starting a decoder, since a listed
+/// decoder may still refuse to run.
+pub fn available(gpu: &Arc<Gpu>, codec: Codec) -> bool {
     static H264: OnceLock<bool> = OnceLock::new();
     static HEVC: OnceLock<bool> = OnceLock::new();
     let cell = if codec == Codec::Hevc { &HEVC } else { &H264 };
-    *cell.get_or_init(|| decoders(codec).is_ok_and(|d| !d.is_empty()))
+    *cell.get_or_init(|| match MfDecoder::new(gpu, codec, 1920, 1080) {
+        Ok(_) => true,
+        Err(e) => {
+            lanes_core::logging::info(format!("{} hardware decoding unavailable: {e:#}", codec.name()));
+            false
+        }
+    })
 }
 
 pub struct MfDecoder {
@@ -93,7 +101,7 @@ pub struct MfDecoder {
 unsafe impl Send for MfDecoder {}
 
 impl MfDecoder {
-    pub fn new(gpu: &Arc<Gpu>, codec: Codec) -> Result<Self> {
+    pub fn new(gpu: &Arc<Gpu>, codec: Codec, width: u32, height: u32) -> Result<Self> {
         ensure!(gpu.hardware, "no graphics card to decode on");
         let activate =
             decoders(codec)?.into_iter().next().ok_or_else(|| anyhow!("Windows has no {} decoder", codec.name()))?;
@@ -113,6 +121,9 @@ impl MfDecoder {
             let input: IMFMediaType = MFCreateMediaType()?;
             input.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
             input.SetGUID(&MF_MT_SUBTYPE, &subtype(codec))?;
+            // The HEVC decoder wants the picture size before it offers output formats.
+            input.SetUINT64(&MF_MT_FRAME_SIZE, (width as u64) << 32 | height as u64)?;
+            input.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
             mft.SetInputType(0, &input, 0).context("input type")?;
             let mut this = Self { mft, _manager: manager, provides_samples: false, time: 0, codec };
             this.choose_output()?;

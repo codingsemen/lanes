@@ -37,8 +37,9 @@ pub trait VideoDecoder: Send {
     fn name(&self) -> String;
 }
 
-/// Makes a decoder for a desktop's stream (the viewer's choice of hardware or software).
-pub type DecoderFactory = std::sync::Arc<dyn Fn(Codec) -> Result<Box<dyn VideoDecoder>> + Send + Sync>;
+/// Makes a decoder for a desktop's stream of the given size (the viewer's choice of hardware or
+/// software).
+pub type DecoderFactory = std::sync::Arc<dyn Fn(Codec, u32, u32) -> Result<Box<dyn VideoDecoder>> + Send + Sync>;
 
 /// The software decoder: openh264, H.264 only.
 pub fn software_decoder(codec: Codec) -> Result<Box<dyn VideoDecoder>> {
