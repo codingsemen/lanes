@@ -630,7 +630,7 @@ fn handle(v: &mut LaneWindow, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                 v.panel = None;
                 invalidate(hwnd, client_rect(hwnd));
             } else if msg == WM_LBUTTONDOWN
-                && let Some(action) = items.iter().find(|it| contains(it.rect, x, y)).and_then(|it| it.action())
+                && let Some(action) = panel_hit(&items, x, y)
             {
                 panel_click(v, hwnd, action);
             }
@@ -1302,6 +1302,11 @@ unsafe fn draw_panel(hdc: HDC, rect: Rect, items: &[PanelItem], hover: Option<us
     }
 }
 
+/// What a click at (x, y) does: the clickable item there (a row's background is not one).
+fn panel_hit(items: &[PanelItem], x: i32, y: i32) -> Option<PanelAction> {
+    items.iter().filter(|it| contains(it.rect, x, y)).find_map(PanelItem::action)
+}
+
 /// Carries out a click in the panel.
 fn panel_click(v: &mut LaneWindow, hwnd: HWND, action: PanelAction) {
     match action {
@@ -1326,4 +1331,59 @@ fn panel_click(v: &mut LaneWindow, hwnd: HWND, action: PanelAction) {
         }
     }
     invalidate(hwnd, client_rect(hwnd));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shared(known_host: bool) -> Shared {
+        Shared {
+            wake: Arc::new(|| {}),
+            frames: Mutex::default(),
+            events: Mutex::default(),
+            stats: Mutex::default(),
+            disconnect: AtomicBool::new(false),
+            paint: Mutex::default(),
+            menu: MenuState {
+                lanes: 2,
+                max_height: 0,
+                fps: None,
+                show_cursor: false,
+                sound: true,
+                encoder: EncoderPref::Auto,
+                codec: CodecPref::H264,
+                decoder: DecoderPref::Auto,
+                pacing: Pacing::LowestLatency,
+                known_host,
+            },
+            host_name: Mutex::new("Mac".into()),
+            choices: Mutex::default(),
+            show_stats: AtomicBool::new(false),
+            audio: Mutex::default(),
+        }
+    }
+
+    /// Every button and switch in the panel answers a click at its centre with its own action
+    /// (the rounded background behind a row of buttons used to swallow those clicks).
+    #[test]
+    fn every_panel_control_is_clickable() {
+        let s = shared(true);
+        let (_, items) = panel_layout(&s, Rect::new(16, 16, BUTTON, BUTTON), Rect::new(0, 0, 1920, 1080), false);
+        let clickable: Vec<_> = items.iter().filter_map(|it| it.action().map(|a| (it.rect, a))).collect();
+        assert!(clickable.len() >= 20, "{} controls", clickable.len());
+        for (r, action) in clickable {
+            let (x, y) = (r.left + r.width() / 2, r.top + r.height() / 2);
+            assert!(panel_hit(&items, x, y) == Some(action), "control at {x},{y}");
+        }
+        let res_1080 = PanelAction::Choice(OverlayChoice::MaxHeight(1080));
+        assert!(items.iter().any(|it| it.action() == Some(res_1080)), "1080p is offered");
+    }
+
+    #[test]
+    fn a_typed_address_has_no_per_pc_rows() {
+        let s = shared(false);
+        let (_, items) = panel_layout(&s, Rect::new(16, 16, BUTTON, BUTTON), Rect::new(0, 0, 1920, 1080), false);
+        assert!(!items.iter().any(|it| matches!(it.action(), Some(PanelAction::Choice(OverlayChoice::Lanes(_))))));
+    }
 }
