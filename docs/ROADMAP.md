@@ -105,6 +105,17 @@ New ideas go to **Backlog**.
 - [ ] Camera (MF capture → H.264 → `MFCreateVirtualCamera` on the other PC)
 - [ ] Generic USB via USB/IP automation
 
+- [ ] Microphone from the viewing PC to the host: capture (WASAPI/cpal), send like the host's
+      sound (PCM datagrams), play into a virtual microphone on the host. The host needs a
+      virtual audio device so apps can pick it: on a Mac an Audio Server plug-in (installed once
+      with an admin prompt, like BlackHole), on Windows a virtual audio driver (signed)
+- [ ] Camera from the viewing PC to the host as a virtual camera: frames from the local camera
+      (Media Foundation), encoded like the screen, decoded on the host into a camera device.
+      Mac: a CoreMediaIO Camera Extension (system extension: needs Apple's Developer ID
+      signing and the user's approval); Windows: MFCreateVirtualCamera (Windows 11)
+- [ ] Generic USB forwarding (USB/IP) only where a driver is possible; cameras and microphones
+      go the device-class way above (works with the system's own permissions and drivers)
+
 ## Backlog
 - Mac as viewer (lane windows on the Mac's displays); Mac menu bar item instead of the Dock
 - Mac: stable code-signing identity so macOS keeps the permissions across updates (ad-hoc
