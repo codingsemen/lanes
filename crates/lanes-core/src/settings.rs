@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 pub const MIN_DESKTOPS: u8 = 1;
 pub const MAX_DESKTOPS: u8 = 3;
 pub const DEFAULT_DESKTOPS: u8 = 2;
-pub const SCHEMA_VERSION: u32 = 4;
+pub const SCHEMA_VERSION: u32 = 5;
 pub const DISCOVERY_PORT: u16 = 47801;
 pub const DEFAULT_PORT: u16 = 47800;
 
@@ -201,7 +201,7 @@ impl Default for ClientSettings {
     fn default() -> Self {
         Self {
             last_address: String::new(),
-            fullscreen: true,
+            fullscreen: false,
             show_host_cursor: false,
             sound: true,
             decoder: DecoderPref::Auto,
@@ -280,6 +280,11 @@ impl Settings {
             if self.schema < 3 {
                 // Lanes finds PCs on the network; sharing is on by default (connections need pairing).
                 self.host.enabled = true;
+            }
+            if self.schema < 5 {
+                // Lanes open as normal windows now (Ctrl+Alt+Shift+F for full screen); full
+                // screen was the old default, not a choice.
+                self.client.fullscreen = false;
             }
             if self.schema < 4 {
                 // 60 fps is the new default; 30 was the old one, not a choice.

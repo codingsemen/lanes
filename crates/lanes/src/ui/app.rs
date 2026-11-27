@@ -772,12 +772,17 @@ impl LanesApp {
                 self.ctl.update_settings(|s| s.desktops[i] = d);
             }
             ui.add_space(10.0);
-            setting_row(ui, "Fullscreen lanes", "Borderless on the chosen monitor (off: normal windows)", |ui| {
-                let mut on = self.ctl.settings().client.fullscreen;
-                if toggle(ui, &mut on).changed() {
-                    self.ctl.update_settings(|s| s.client.fullscreen = on);
-                }
-            });
+            setting_row(
+                ui,
+                "Start lanes full screen",
+                "Off: normal windows. Ctrl+Alt+Shift+F or the overlay switches",
+                |ui| {
+                    let mut on = self.ctl.settings().client.fullscreen;
+                    if toggle(ui, &mut on).changed() {
+                        self.ctl.update_settings(|s| s.client.fullscreen = on);
+                    }
+                },
+            );
             setting_row(
                 ui,
                 "Decoder",

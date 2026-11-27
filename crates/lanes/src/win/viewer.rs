@@ -5,7 +5,8 @@
 //! window; the UI thread paints it. Session events wake the app (`Wake`), whose `logic()` pumps
 //! them on the UI thread, where the windows live.
 //!
-//! Hotkey: Ctrl+Alt+Shift+Q disconnects. All other keys (Alt+F4, Alt+Tab is OS-reserved) go to the host.
+//! Hotkeys: Ctrl+Alt+Shift+Q disconnects, Ctrl+Alt+Shift+F switches full screen. All other keys
+//! (Alt+F4, Alt+Tab is OS-reserved) go to the host.
 //!
 //! Overlay: a small button in each lane window (drag it anywhere; it lights up under the mouse).
 //! Clicking it opens a menu: lanes, resolution and frame rate for this PC, the other PC's
@@ -32,11 +33,11 @@ use tokio::sync::{mpsc, watch};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLACK_BRUSH, BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
-    COLORONCOLOR, CreateFontW, CreatePen, CreateSolidBrush, DEFAULT_CHARSET, DIB_RGB_COLORS, DeleteObject, EndPaint,
-    ExcludeClipRect, FW_SEMIBOLD, FillRect, GetStockObject, GetTextExtentPoint32W, HALFTONE, HBRUSH, HDC, HGDIOBJ,
-    InvalidateRect, LineTo, MoveToEx, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, RoundRect, SRCCOPY, SelectClipRgn,
-    SelectObject, SetBkMode, SetBrushOrgEx, SetStretchBltMode, SetTextColor, StretchDIBits, TRANSPARENT, TextOutW,
-    ValidateRect,
+    COLORONCOLOR, CreateFontW, CreatePen, CreateSolidBrush, DEFAULT_CHARSET, DIB_RGB_COLORS, DeleteObject, Ellipse,
+    EndPaint, ExcludeClipRect, FW_SEMIBOLD, FillRect, GetStockObject, GetTextExtentPoint32W, HALFTONE, HBRUSH, HDC,
+    HGDIOBJ, InvalidateRect, LineTo, MoveToEx, NULL_PEN, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, RoundRect, SRCCOPY,
+    SelectClipRgn, SelectObject, SetBkMode, SetBrushOrgEx, SetStretchBltMode, SetTextColor, StretchDIBits, TRANSPARENT,
+    TextOutW, ValidateRect,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -44,13 +45,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_MENU, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, IDC_ARROW, LoadCursorW,
-    RegisterClassExW, SW_SHOW, SetForegroundWindow, ShowWindow, WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_STYLE, GetClientRect, HWND_TOP,
+    IDC_ARROW, LoadCursorW, LoadIconW, RegisterClassExW, SW_SHOW, SWP_FRAMECHANGED, SWP_SHOWWINDOW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
+    WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCHAR,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
+    WS_POPUP, WS_VISIBLE,
 };
-use windows::core::{HSTRING, w};
+use windows::core::{HSTRING, PCWSTR, w};
 
 const CLASS: windows::core::PCWSTR = w!("LanesLaneWindow");
 /// winuser.h (not in the windows crate's features we use).
@@ -177,6 +180,9 @@ struct LaneWindow {
     swallow_up: bool,
     /// Direct3D presentation; `None`: GDI (no device, or it failed).
     surface: Option<render::Surface>,
+    fullscreen: bool,
+    /// The monitor the lane is on (for switching full screen).
+    monitor: Rect,
     present: render::Present,
 }
 
@@ -394,6 +400,8 @@ impl LaneSession {
                                         })
                                         .ok()
                                 }),
+                                fullscreen: self.settings.client.fullscreen,
+                                monitor: mon.rect,
                                 present: match self.settings.client.pacing {
                                     Pacing::LowestLatency => render::Present::Immediate,
                                     Pacing::Smooth => render::Present::VSync,
@@ -448,6 +456,9 @@ fn register_class() {
                 lpfnWndProc: Some(wndproc),
                 hInstance: instance.into(),
                 hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                // The app icon (resource 1, see lanes.rc) for the taskbar and Alt+Tab.
+                hIcon: LoadIconW(Some(instance.into()), PCWSTR(std::ptr::without_provenance(1))).unwrap_or_default(),
+                hIconSm: LoadIconW(Some(instance.into()), PCWSTR(std::ptr::without_provenance(1))).unwrap_or_default(),
                 lpszClassName: CLASS,
                 ..Default::default()
             };
@@ -456,8 +467,10 @@ fn register_class() {
     });
 }
 
-fn create_window(title: &str, monitor: Rect, fullscreen: bool) -> Result<HWND> {
-    let (style, r) = if fullscreen {
+/// Window style and rectangle: borderless over the whole monitor, or a normal window covering
+/// three quarters of it, centered.
+fn placement(monitor: Rect, fullscreen: bool) -> (WINDOW_STYLE, Rect) {
+    if fullscreen {
         (WS_POPUP | WS_VISIBLE, monitor)
     } else {
         let (w, h) = (monitor.width() * 3 / 4, monitor.height() * 3 / 4);
@@ -465,7 +478,25 @@ fn create_window(title: &str, monitor: Rect, fullscreen: bool) -> Result<HWND> {
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             Rect::new(monitor.left + (monitor.width() - w) / 2, monitor.top + (monitor.height() - h) / 2, w, h),
         )
-    };
+    }
+}
+
+/// Switches a lane window between full screen and a normal window (Ctrl+Alt+Shift+F, overlay).
+fn set_fullscreen(v: &mut LaneWindow, hwnd: HWND, on: bool) {
+    v.fullscreen = on;
+    let (style, r) = placement(v.monitor, on);
+    // SAFETY: this thread's window; plain style and position changes.
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWL_STYLE, style.0 as isize);
+        let _ =
+            SetWindowPos(hwnd, Some(HWND_TOP), r.left, r.top, r.width(), r.height(), SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+    }
+    v.button = Rect::new(BUTTON_MARGIN, BUTTON_MARGIN, BUTTON, BUTTON); // keep it inside
+    invalidate(hwnd, client_rect(hwnd));
+}
+
+fn create_window(title: &str, monitor: Rect, fullscreen: bool) -> Result<HWND> {
+    let (style, r) = placement(monitor, fullscreen);
     // SAFETY: class registered above; strings outlive the call.
     let hwnd = unsafe {
         CreateWindowExW(
@@ -569,7 +600,7 @@ fn handle(v: &mut LaneWindow, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                 invalidate(hwnd, v.button);
             }
             if let Some(hover) = v.panel {
-                let (rect, items) = panel_layout(&v.shared, v.button, client_rect(hwnd));
+                let (rect, items) = panel_layout(&v.shared, v.button, client_rect(hwnd), v.fullscreen);
                 let now = items.iter().position(|it| contains(it.rect, x, y) && it.action().is_some());
                 if now != hover {
                     v.panel = Some(now);
@@ -594,7 +625,7 @@ fn handle(v: &mut LaneWindow, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
         }
         // Panel open: clicks inside it act, clicks elsewhere only close it.
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN if v.panel.is_some() && !contains(v.button, x, y) => {
-            let (rect, items) = panel_layout(&v.shared, v.button, client_rect(hwnd));
+            let (rect, items) = panel_layout(&v.shared, v.button, client_rect(hwnd), v.fullscreen);
             if !contains(rect, x, y) {
                 v.panel = None;
                 invalidate(hwnd, client_rect(hwnd));
@@ -645,8 +676,13 @@ fn handle(v: &mut LaneWindow, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
         }
         WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => {
             let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
-            if down && wparam.0 == 'Q' as usize && key_down(VK_CONTROL.0) && key_down(VK_MENU.0) && key_down(VK_SHIFT.0)
-            {
+            let chord = key_down(VK_CONTROL.0) && key_down(VK_MENU.0) && key_down(VK_SHIFT.0);
+            if down && chord && wparam.0 == 'F' as usize {
+                let on = !v.fullscreen;
+                set_fullscreen(v, hwnd, on);
+                return Some(LRESULT(0));
+            }
+            if down && wparam.0 == 'Q' as usize && chord {
                 v.shared.disconnect.store(true, Ordering::Relaxed);
                 (v.shared.wake)();
                 return Some(LRESULT(0));
@@ -689,7 +725,7 @@ fn paint(v: &mut LaneWindow, hwnd: HWND) {
         let area = client_rect(hwnd);
         // The overlay is drawn last; keep the picture out of its area so it doesn't flicker.
         let stats = v.shared.show_stats.load(Ordering::Relaxed).then(|| stats_box(&v.shared, v.button, area));
-        let panel = v.panel.map(|hover| (panel_layout(&v.shared, v.button, area), hover));
+        let panel = v.panel.map(|hover| (panel_layout(&v.shared, v.button, area, v.fullscreen), hover));
         let b = v.button;
         ExcludeClipRect(hdc, b.left, b.top, b.right, b.bottom);
         if let Some((r, _)) = &stats {
@@ -771,7 +807,7 @@ fn paint_d3d(v: &mut LaneWindow, hwnd: HWND) -> Result<()> {
     let started = Instant::now();
     let area = client_rect(hwnd);
     let stats = v.shared.show_stats.load(Ordering::Relaxed).then(|| stats_box(&v.shared, v.button, area));
-    let panel = v.panel.map(|hover| (panel_layout(&v.shared, v.button, area), hover));
+    let panel = v.panel.map(|hover| (panel_layout(&v.shared, v.button, area, v.fullscreen), hover));
     let (button, lit) = (v.button, v.hover || v.drag.is_some());
     let shared = v.shared.clone();
     let frames = shared.frames.lock().expect("lock");
@@ -930,6 +966,7 @@ unsafe fn draw_stats(hdc: HDC, r: Rect, text: &str) {
 enum PanelAction {
     Choice(OverlayChoice),
     Stats,
+    Fullscreen,
     Disconnect,
 }
 
@@ -980,7 +1017,7 @@ const PAD: i32 = 14;
 const ROW: i32 = 34;
 
 /// The overlay panel under (or above) the button: its rectangle and its items.
-fn panel_layout(shared: &Shared, button: Rect, area: Rect) -> (Rect, Vec<PanelItem>) {
+fn panel_layout(shared: &Shared, button: Rect, area: Rect, fullscreen: bool) -> (Rect, Vec<PanelItem>) {
     let m = &shared.menu;
     let s = *shared.stats.lock().expect("lock");
     let host = shared.host_name.lock().expect("lock").clone();
@@ -1081,10 +1118,11 @@ fn panel_layout(shared: &Shared, button: Rect, area: Rect) -> (Rect, Vec<PanelIt
         ("Sound", m.sound, choice(OverlayChoice::Sound(!m.sound))),
         ("Show the other PC's pointer", m.show_cursor, choice(OverlayChoice::ShowHostCursor(!m.show_cursor))),
         ("Show stats", showing, PanelAction::Stats),
+        ("Full screen  (Ctrl+Alt+Shift+F)", fullscreen, PanelAction::Fullscreen),
     ] {
         items.push(PanelItem { rect: Rect::new(x0, y, inner - 50, ROW), kind: text(label, TEXT, 13, false) });
         items.push(PanelItem {
-            rect: Rect::new(x0 + inner - 40, y + 8, 40, ROW - 16),
+            rect: Rect::new(x0 + inner - 40, y + 7, 40, ROW - 14),
             kind: ItemKind::Toggle { on, action },
         });
         y += ROW;
@@ -1133,6 +1171,31 @@ unsafe fn round_rect(hdc: HDC, r: Rect, radius: i32, fill: COLORREF, border: Opt
         SelectObject(hdc, old_pen);
         SelectObject(hdc, old_brush);
         let _ = DeleteObject(HGDIOBJ(pen.0));
+        let _ = DeleteObject(HGDIOBJ(brush.0));
+    }
+}
+
+/// A filled pill (or circle): two half circles and the band between, no outline. GDI's
+/// RoundRect with fully rounded ends leaves flat cuts on the sides.
+///
+/// # Safety
+/// `hdc` must be a valid device context.
+unsafe fn pill(hdc: HDC, r: Rect, fill: COLORREF) {
+    // SAFETY: objects are selected, used and deleted here.
+    unsafe {
+        let brush = CreateSolidBrush(fill);
+        let old_brush = SelectObject(hdc, HGDIOBJ(brush.0));
+        let old_pen = SelectObject(hdc, GetStockObject(NULL_PEN));
+        let h = r.height();
+        // With no pen, Ellipse fills one pixel short on the right and bottom.
+        let _ = Ellipse(hdc, r.left, r.top, r.left + h + 1, r.bottom + 1);
+        let _ = Ellipse(hdc, r.right - h, r.top, r.right + 1, r.bottom + 1);
+        if r.width() > h {
+            let band = RECT { left: r.left + h / 2, top: r.top, right: r.right - h / 2, bottom: r.bottom };
+            FillRect(hdc, &band, brush);
+        }
+        SelectObject(hdc, old_pen);
+        SelectObject(hdc, old_brush);
         let _ = DeleteObject(HGDIOBJ(brush.0));
     }
 }
@@ -1216,10 +1279,10 @@ unsafe fn draw_panel(hdc: HDC, rect: Rect, items: &[PanelItem], hover: Option<us
                     } else {
                         SURFACE_3
                     };
-                    round_rect(hdc, r, r.height(), fill, Some(if *on { ACCENT } else { BORDER }));
+                    pill(hdc, r, fill);
                     let d = r.height() - 6;
                     let x = if *on { r.right - 3 - d } else { r.left + 3 };
-                    round_rect(hdc, Rect::new(x, r.top + 3, d, d), d, rgb(0xFF, 0xFF, 0xFF), None);
+                    pill(hdc, Rect::new(x, r.top + 3, d, d), rgb(0xFF, 0xFF, 0xFF));
                 }
                 ItemKind::Row { text, hint, .. } => {
                     if hovered {
@@ -1251,6 +1314,10 @@ fn panel_click(v: &mut LaneWindow, hwnd: HWND, action: PanelAction) {
             let on = !v.shared.show_stats.load(Ordering::Relaxed);
             v.shared.show_stats.store(on, Ordering::Relaxed);
             v.shared.invalidate_all();
+        }
+        PanelAction::Fullscreen => {
+            let on = !v.fullscreen;
+            set_fullscreen(v, hwnd, on);
         }
         PanelAction::Disconnect => {
             v.panel = None;
