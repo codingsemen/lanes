@@ -86,6 +86,10 @@ pub fn bind(addr: SocketAddr) -> std::io::Result<StdUdpSocket> {
     use socket2::{Domain, Protocol, Socket, Type};
     let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     s.set_reuse_address(true)?;
+    // macOS (BSD) needs SO_REUSEPORT too, or a second Lanes process (`lanes discover`,
+    // `lanes diagnose`) can't listen while the window runs.
+    #[cfg(unix)]
+    s.set_reuse_port(true)?;
     s.set_broadcast(true)?;
     s.set_nonblocking(true)?;
     s.bind(&addr.into())?;
@@ -216,6 +220,52 @@ impl Discovery {
     }
 }
 
+/// Asks every Lanes on the network to answer right away and collects who does within `wait`.
+/// A network check: if other PCs list this one but nobody answers here, something on this PC
+/// blocks incoming traffic.
+pub async fn probe(
+    socket: StdUdpSocket,
+    targets: &Targets,
+    name: &str,
+    wait: Duration,
+) -> Result<Vec<(SocketAddr, String)>> {
+    let socket = UdpSocket::from_std(socket)?;
+    let mut id = [0u8; 32];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut id)
+        .map_err(|_| anyhow::anyhow!("no randomness"))?;
+    let mut b = Beacon {
+        app: APP.into(),
+        id: hex(&id),
+        name: name.into(),
+        port: 0,
+        sharing: false,
+        version: "probe".into(),
+        query: true,
+        bye: false,
+    };
+    let send = |b: &Beacon| serde_json::to_vec(b).expect("beacon serializes");
+    for t in self::targets(targets) {
+        let _ = socket.send_to(&send(&b), t).await;
+    }
+    let mut heard: Vec<(SocketAddr, String)> = Vec::new();
+    let mut buf = vec![0u8; 2048];
+    let deadline = tokio::time::Instant::now() + wait;
+    while let Ok(r) = tokio::time::timeout_at(deadline, socket.recv_from(&mut buf)).await {
+        let Ok((n, from)) = r else { continue };
+        let Ok(got) = serde_json::from_slice::<Beacon>(&buf[..n]) else { continue };
+        if got.app == APP && got.id != b.id && !got.bye && !heard.iter().any(|(a, _)| a.ip() == from.ip()) {
+            heard.push((from, got.name));
+        }
+    }
+    // Leave right away, so the probe doesn't linger in other PCs' lists.
+    b.query = false;
+    b.bye = true;
+    for t in self::targets(targets).into_iter().chain(heard.iter().map(|(a, _)| *a)) {
+        let _ = socket.send_to(&send(&b), t).await;
+    }
+    Ok(heard)
+}
+
 /// Applies a beacon. Returns true if the visible peer list changed.
 fn update(peers: &PeerTable, id: Fingerprint, b: &Beacon, from: SocketAddr) -> bool {
     let mut t = peers.lock().expect("lock");
@@ -232,6 +282,9 @@ fn update(peers: &PeerTable, id: Fingerprint, b: &Beacon, from: SocketAddr) -> b
         last_seen: Instant::now(),
         discovery: from,
     };
+    if !t.contains_key(&id) {
+        lanes_core::logging::info(format!("discovery: found {} at {}", b.name, from.ip()));
+    }
     let changed =
         t.get(&id).is_none_or(|old| (&old.name, old.address, old.sharing) != (&peer.name, peer.address, peer.sharing));
     t.insert(id, peer);
@@ -325,6 +378,20 @@ mod tests {
         b.task.await.unwrap().unwrap();
         eventually("B gone from A", || snapshot(&a.peers).is_empty()).await;
 
+        a.stop.send(true).unwrap();
+        a.task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn probe_lists_who_answers_and_says_goodbye() {
+        let sa = bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let pa = sa.local_addr().unwrap();
+        let a = start(sa, 1, "Windows PC", vec![]);
+        let probe_socket = bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let heard = probe(probe_socket, &Targets::Fixed(vec![pa]), "check", Duration::from_millis(500)).await.unwrap();
+        assert_eq!(heard.len(), 1);
+        assert_eq!(heard[0].1, "Windows PC");
+        eventually("probe gone from A", || snapshot(&a.peers).is_empty()).await;
         a.stop.send(true).unwrap();
         a.task.await.unwrap().unwrap();
     }
