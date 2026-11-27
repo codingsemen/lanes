@@ -69,8 +69,17 @@ New ideas go to **Backlog**.
       laggy start (QUIC slow start → fixed LAN window, 8 MB socket buffers); overlay panel in
       the Lanes style; VideoToolbox reads the capture's GPU buffer (no CPU copies)
 - [ ] Sound from a Windows PC (WASAPI loopback) for when a Mac or another PC views it
-- [ ] Settings for the video path: encoder (hardware/software), decoder (hardware/software),
-      codec (H.264/HEVC), and a "lowest latency" vs "smoothest" frame pacing choice
+- [x] Settings for the video path: encoder Auto/Hardware/Software and codec H.264/HEVC per PC;
+      decoder Auto/Hardware/Software and pacing Lowest latency/Smooth for this PC
+- [x] Direct3D 11 lane windows: flip-model swap chain (tearing allowed for lowest latency), GPU
+      video processor for scaling and colour conversion, overlay drawn on the back buffer; GDI
+      fallback
+- [x] Hardware decoding with Media Foundation on the same device (H.264, HEVC with Microsoft's
+      HEVC Video Extensions), NV12 textures drawn without a CPU copy; openh264 fallback
+- [ ] Validate on the PC: Check this PC shows Direct3D/tearing/decoders; numbers before/after
+- [ ] Colour: tag VideoToolbox output (BT.709) and convert accordingly; today both paths use
+      BT.601 limited range like openh264
+- [ ] AV1: needs an AV1 hardware encoder on the host (not on M1/M2 Macs; RTX 40, Arc, RX 7000)
 - [ ] Mac as viewer: lane windows for other PCs' screens on the Mac (today the session connects
       but there's nothing to draw into); PC keys from the Mac keyboard (⌘→Ctrl)
 - [ ] **Validate on the M2 Pro**: discovery both ways (Local Network prompt, firewall), pairing,
