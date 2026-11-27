@@ -257,6 +257,7 @@ fn diagnose(input: bool) -> Result<()> {
             println!("network: {} {}", iface.name, iface.ip());
         }
     }
+    network_check();
     let platform = native_platform();
     let mut captured = 0;
     for index in 0..lanes_core::settings::MAX_DESKTOPS as u32 {
@@ -313,6 +314,36 @@ fn diagnose(input: bool) -> Result<()> {
     }
     anyhow::ensure!(captured > 0, "no display could be captured");
     Ok(())
+}
+
+/// Asks the network who's there and prints who answers.
+fn network_check() {
+    use lanes_core::settings::DISCOVERY_PORT;
+    use lanes_engine::discovery::{self, Targets};
+    // Its own port: other PCs answer a query directly to whoever asked.
+    let socket = match discovery::bind(std::net::SocketAddr::from(([0, 0, 0, 0], 0))) {
+        Ok(s) => s,
+        Err(e) => return println!("network check: can't open a UDP socket: {e}"),
+    };
+    let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+        Ok(rt) => rt,
+        Err(e) => return println!("network check: {e}"),
+    };
+    let name = format!("{} (network check)", controller::machine_name());
+    let targets = Targets::Broadcast { port: DISCOVERY_PORT };
+    match rt.block_on(discovery::probe(socket, &targets, &name, Duration::from_secs(3))) {
+        Ok(heard) if heard.is_empty() => println!(
+            "network check: no other Lanes answered within 3 s. If your other PC lists this one, \
+             something here blocks incoming traffic (firewall, VPN, security software, or on a Mac \
+             the Local Network permission)."
+        ),
+        Ok(heard) => {
+            for (from, name) in heard {
+                println!("network check: {name} answers from {}", from.ip());
+            }
+        }
+        Err(e) => println!("network check: {e:#}"),
+    }
 }
 
 fn host(synthetic: bool, accept_new: bool) -> Result<()> {
