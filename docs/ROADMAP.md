@@ -101,14 +101,11 @@ New ideas go to **Backlog**.
 - [ ] Clipboard sync
 
 ## Milestone 4 — Devices
-- [ ] Microphone (Opus → virtual audio input), echo cancellation
-- [ ] Camera (MF capture → H.264 → `MFCreateVirtualCamera` on the other PC)
-- [ ] Generic USB via USB/IP automation
-
 - [ ] Microphone from the viewing PC to the host: capture (WASAPI/cpal), send like the host's
       sound (PCM datagrams), play into a virtual microphone on the host. The host needs a
       virtual audio device so apps can pick it: on a Mac an Audio Server plug-in (installed once
-      with an admin prompt, like BlackHole), on Windows a virtual audio driver (signed)
+      with an admin prompt, like BlackHole), on Windows a virtual audio driver (signed); echo
+      cancellation
 - [ ] Camera from the viewing PC to the host as a virtual camera: frames from the local camera
       (Media Foundation), encoded like the screen, decoded on the host into a camera device.
       Mac: a CoreMediaIO Camera Extension (system extension: needs Apple's Developer ID
