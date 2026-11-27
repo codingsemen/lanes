@@ -98,6 +98,7 @@ async fn start_host_with(
         events: None,
         standby_to: None,
         standby_from: None,
+        standby_out: None,
         pin_to_lan: false,
     };
     let mut cfg = cfg;

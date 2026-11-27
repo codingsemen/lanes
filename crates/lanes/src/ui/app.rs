@@ -842,10 +842,12 @@ impl LanesApp {
         }
         for p in &peers {
             lines.push(format!(
-                "Lanes lists: {} at {}{}",
+                "Lanes lists: {} at {}{}; its connection to this PC: {}; this PC's connection to it: {}",
                 p.name,
                 p.address,
-                if p.sharing { "" } else { " (not sharing)" }
+                if p.sharing { "" } else { " (not sharing)" },
+                if self.ctl.has_standby_from(&p.id) { "open" } else { "none" },
+                if self.ctl.has_standby_to(&p.id) { "open" } else { "none" },
             ));
         }
         lines.push(format!("sharing: {:?}, viewers: {}", self.ctl.host_state(), self.ctl.guests().len()));

@@ -234,6 +234,8 @@ pub struct Controller {
     standby_tx: watch::Sender<Vec<(SocketAddr, Fingerprint)>>,
     /// Standby connections other PCs opened to this one.
     standby: StandbyRegistry,
+    /// Standby connections this PC opened to others.
+    standby_out: StandbyRegistry,
     page: Option<PageRunner>,
     page_info: watch::Sender<PageInfo>,
     page_program: Option<PathBuf>,
@@ -296,6 +298,7 @@ impl Controller {
             direct_tx,
             standby_tx: watch::channel(Vec::new()).0,
             standby: StandbyRegistry::default(),
+            standby_out: StandbyRegistry::default(),
             page: None,
             page_info,
             page_program: opts.page_program,
@@ -398,9 +401,13 @@ impl Controller {
     }
 
     /// That PC opened a standby connection to this one (it may not be reachable otherwise).
-    #[cfg(test)]
     pub fn has_standby_from(&self, id: &Fingerprint) -> bool {
         host::standby_connection(&self.standby, id).is_some()
+    }
+
+    /// This PC holds a standby connection open to that one.
+    pub fn has_standby_to(&self, id: &Fingerprint) -> bool {
+        host::standby_connection(&self.standby_out, id).is_some()
     }
 
     pub fn trusted_devices(&self) -> Vec<TrustedDevice> {
@@ -634,11 +641,24 @@ impl Controller {
                     return;
                 }
                 SessionUpdate::Ended(why) => {
+                    // No direct answer and no connection from that PC either: say which half is missing.
+                    let hint = self
+                        .client_target
+                        .as_ref()
+                        .and_then(|(_, fp, name)| fp.map(|fp| (fp, name.clone())))
+                        .filter(|(fp, _)| why.contains("doesn't answer") && !self.has_standby_from(fp))
+                        .map(|(_, name)| {
+                            format!(
+                                " {name} also hasn't opened its own connection to this PC (it does within a few \
+                                 seconds when its Lanes is up to date, sharing, and sees this PC)."
+                            )
+                        })
+                        .unwrap_or_default();
                     self.client = None;
                     self.client_target = None;
                     self.client_state = ClientState::Idle;
                     if why != "disconnected" {
-                        self.toast(Level::Error, why);
+                        self.toast(Level::Error, format!("{why}{hint}"));
                     }
                     return;
                 }
@@ -670,6 +690,7 @@ impl Controller {
                 events: Some(self.host_events_tx.clone()),
                 standby_to: Some(self.standby_tx.subscribe()),
                 standby_from: Some(self.standby.clone()),
+                standby_out: Some(self.standby_out.clone()),
                 pin_to_lan: self.pin_to_lan,
             };
             let (stop, stop_rx) = watch::channel(false);

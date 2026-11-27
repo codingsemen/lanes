@@ -34,6 +34,8 @@ pub struct HostConfig {
     pub standby_to: Option<watch::Receiver<Vec<(SocketAddr, Fingerprint)>>>,
     /// Where standby connections other PCs open to this one are kept, by their ID.
     pub standby_from: Option<StandbyRegistry>,
+    /// Where this host's own standby connections (to `standby_to`) are listed, for the UI.
+    pub standby_out: Option<StandbyRegistry>,
     /// Pin the socket to the LAN adapter (see `lan::pin_to_lan`). Off for same-machine tests:
     /// a pinned socket can't talk to 127.0.0.1.
     pub pin_to_lan: bool,
@@ -166,7 +168,7 @@ async fn standby_dialer(
     mut shutdown: watch::Receiver<bool>,
 ) {
     let Some(targets) = cfg.standby_to.clone() else { return };
-    let links: Arc<Mutex<HashMap<Fingerprint, quinn::Connection>>> = Arc::default();
+    let links: StandbyRegistry = cfg.standby_out.clone().unwrap_or_default();
     let dialing: Arc<Mutex<std::collections::HashSet<Fingerprint>>> = Arc::default();
     let mut tick = tokio::time::interval(STANDBY_EVERY);
     loop {
@@ -195,7 +197,16 @@ async fn standby_dialer(
                 dialing.lock().expect("lock").remove(&fp);
                 let conn = match link {
                     Ok(c) => c,
-                    Err(_) => return, // not reachable or not listening: next round
+                    Err(e) => {
+                        // Not reachable or not listening: next round. Logged once a minute at most.
+                        static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+                        let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
+                        if last.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
+                            *last = Some(std::time::Instant::now());
+                            logging::info(format!("standby connection to {addr} failed: {e:#}"));
+                        }
+                        return;
+                    }
                 };
                 logging::info(format!("standby connection open to {} ({addr})", trust::short_fingerprint(&fp)));
                 links.lock().expect("lock").insert(fp, conn.clone());
