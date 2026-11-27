@@ -19,3 +19,6 @@ ring = "0.17"
 socket2 = { version = "0.6", features = ["all"] }
 if-addrs = "0.15"
 openh264 = { version = "0.9", default-features = false, features = ["source"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

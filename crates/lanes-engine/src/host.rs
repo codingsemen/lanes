@@ -29,6 +29,9 @@ pub struct HostConfig {
     pub pairing: Option<mpsc::UnboundedSender<PairingRequest>>,
     /// Who is connected right now (for the UI).
     pub events: Option<mpsc::UnboundedSender<HostEvent>>,
+    /// Pin the socket to the LAN adapter (see `lan::pin_to_lan`). Off for same-machine tests:
+    /// a pinned socket can't talk to 127.0.0.1.
+    pub pin_to_lan: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,8 +58,16 @@ pub async fn serve(
     mut shutdown: watch::Receiver<bool>,
     ready: Option<tokio::sync::oneshot::Sender<SocketAddr>>,
 ) -> Result<()> {
-    let endpoint = quinn::Endpoint::server(net::server_config(&cfg.identity)?, cfg.bind)
+    let socket = crate::lan::udp_socket(cfg.bind, cfg.pin_to_lan)
+        .and_then(|s| s.bind(&cfg.bind.into()).map(|()| s))
         .with_context(|| format!("listening on UDP {}", cfg.bind))?;
+    let endpoint = quinn::Endpoint::new(
+        quinn::EndpointConfig::default(),
+        Some(net::server_config(&cfg.identity)?),
+        socket.into(),
+        Arc::new(quinn::TokioRuntime),
+    )
+    .with_context(|| format!("listening on UDP {}", cfg.bind))?;
     let local = endpoint.local_addr()?;
     logging::info(format!(
         "host listening on UDP {local}, fingerprint {}",

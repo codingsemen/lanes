@@ -82,6 +82,80 @@ pub fn preferred_lan_ip() -> Option<Ipv4Addr> {
     }
 }
 
+/// The adapter Lanes talks to the local network through: a Wi-Fi/Ethernet card with a LAN
+/// address, never a VPN tunnel (utun/ipsec/ppp…). `(name, index, address)`.
+pub fn lan_interface() -> Option<(String, u32, Ipv4Addr)> {
+    const TUNNELS: [&str; 10] = ["utun", "ipsec", "ppp", "gif", "stf", "tun", "tap", "awdl", "llw", "bridge"];
+    let mut found: Vec<(String, Ipv4Addr)> = if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|i| match i.addr {
+            if_addrs::IfAddr::V4(v4) if v4.ip.is_private() && !TUNNELS.iter().any(|t| i.name.starts_with(t)) => {
+                Some((i.name, v4.ip))
+            }
+            _ => None,
+        })
+        .collect();
+    // en0 (built-in Wi-Fi / Ethernet) first.
+    found.sort_by_key(|(name, _)| (!name.starts_with("en"), name.len(), name.clone()));
+    let (name, ip) = found.into_iter().next()?;
+    let index = interface_index(&name)?;
+    Some((name, index, ip))
+}
+
+#[cfg(unix)]
+fn interface_index(name: &str) -> Option<u32> {
+    let c = std::ffi::CString::new(name).ok()?;
+    // SAFETY: a valid NUL-terminated string.
+    let i = unsafe { libc::if_nametoindex(c.as_ptr()) };
+    (i != 0).then_some(i)
+}
+
+#[cfg(not(unix))]
+fn interface_index(_name: &str) -> Option<u32> {
+    None
+}
+
+/// macOS: pins a socket on a wildcard address to the LAN adapter (`IP_BOUND_IF`). A VPN that
+/// routes the local network into its tunnel would otherwise send Lanes' replies there, so other
+/// PCs see this Mac but get no answer. Other systems: nothing to do.
+pub fn pin_to_lan(socket: &socket2::Socket, bind: &SocketAddr) {
+    if !bind.ip().is_unspecified() || !bind.is_ipv4() {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    if let Some((name, index, _)) = lan_interface() {
+        match socket.bind_device_by_index_v4(std::num::NonZeroU32::new(index)) {
+            Ok(()) => lanes_core::logging::info(format!("socket {bind} pinned to {name}")),
+            Err(e) => lanes_core::logging::warn(format!("can't pin socket {bind} to {name}: {e}")),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = socket;
+}
+
+/// A UDP socket on `bind`, pinned to the LAN adapter (see `pin_to_lan`).
+pub fn udp_socket(bind: SocketAddr, pin: bool) -> std::io::Result<socket2::Socket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let s = Socket::new(Domain::for_address(bind), Type::DGRAM, Some(Protocol::UDP))?;
+    if pin {
+        pin_to_lan(&s, &bind);
+    }
+    Ok(s)
+}
+
+/// A TCP listener on `bind`, pinned to the LAN adapter.
+pub fn tcp_listener(bind: SocketAddr) -> std::io::Result<std::net::TcpListener> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let s = Socket::new(Domain::for_address(bind), Type::STREAM, Some(Protocol::TCP))?;
+    #[cfg(unix)]
+    s.set_reuse_address(true)?;
+    pin_to_lan(&s, &bind);
+    s.bind(&bind.into())?;
+    s.listen(64)?;
+    Ok(s.into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

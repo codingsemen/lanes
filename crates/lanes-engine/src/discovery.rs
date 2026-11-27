@@ -81,10 +81,15 @@ pub enum Targets {
     Fixed(Vec<SocketAddr>),
 }
 
-/// UDP socket for discovery: shared port, broadcast allowed.
+/// UDP socket for discovery: shared port, broadcast allowed, pinned to the LAN adapter.
 pub fn bind(addr: SocketAddr) -> std::io::Result<StdUdpSocket> {
-    use socket2::{Domain, Protocol, Socket, Type};
-    let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    bind_with(addr, true)
+}
+
+/// Like `bind`; `pin = false` leaves the choice of adapter to the routing table (for comparing
+/// the two in the network check).
+pub fn bind_with(addr: SocketAddr, pin: bool) -> std::io::Result<StdUdpSocket> {
+    let s = crate::lan::udp_socket(addr, pin)?;
     s.set_reuse_address(true)?;
     // macOS (BSD) needs SO_REUSEPORT too, or a second Lanes process (`lanes discover`,
     // `lanes diagnose`) can't listen while the window runs.

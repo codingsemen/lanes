@@ -49,7 +49,11 @@ pub async fn run(
     }
     let pinned = cfg.expected_host.or_else(|| cfg.trust.lock().expect("lock").host_by_address(&cfg.target));
     let bind: SocketAddr = if addr.is_ipv4() { "0.0.0.0:0".parse()? } else { "[::]:0".parse()? };
-    let mut endpoint = quinn::Endpoint::client(bind)?;
+    // Pinned to the LAN adapter, except for this machine itself (127.0.0.1 isn't on it).
+    let socket = crate::lan::udp_socket(bind, !addr.ip().is_loopback())?;
+    socket.bind(&bind.into())?;
+    let mut endpoint =
+        quinn::Endpoint::new(quinn::EndpointConfig::default(), None, socket.into(), Arc::new(quinn::TokioRuntime))?;
     endpoint.set_default_client_config(net::client_config(&cfg.identity, pinned)?);
 
     let conn = tokio::time::timeout(Duration::from_secs(5), endpoint.connect(addr, net::SERVER_NAME)?)

@@ -63,6 +63,9 @@ pub struct Options {
     pub platform: Arc<dyn HostPlatform>,
     pub viewer: Box<dyn Viewer>,
     pub machine_name: String,
+    /// Pin sockets to the LAN adapter so a VPN can't route Lanes' traffic into its tunnel
+    /// (macOS). Off in tests and with `LANES_NO_PIN=1`: pinned sockets can't reach 127.0.0.1.
+    pub pin_to_lan: bool,
     /// The program the download page hands out (`None` = no page: Macs, short CLI commands).
     pub page_program: Option<PathBuf>,
     /// Where the download page listens (all interfaces normally).
@@ -78,6 +81,7 @@ impl Options {
             platform,
             viewer,
             machine_name: machine_name(),
+            pin_to_lan: std::env::var_os("LANES_NO_PIN").is_none(),
             // A Mac can't hand out anything useful yet (its own app would need zipping).
             page_program: if cfg!(target_os = "macos") { None } else { std::env::current_exe().ok() },
             page_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
@@ -223,6 +227,7 @@ pub struct Controller {
 
     toasts: Vec<Toast>,
 
+    pin_to_lan: bool,
     page: Option<PageRunner>,
     page_info: watch::Sender<PageInfo>,
     page_program: Option<PathBuf>,
@@ -251,7 +256,7 @@ impl Controller {
             watch::channel(Announcement { name, port: settings.host.port, sharing: settings.host.enabled });
         let (discovery_stop, stop_rx) = watch::channel(false);
         let peers: PeerTable = Arc::default();
-        let discovery_error = match discovery::bind(opts.discovery_bind) {
+        let discovery_error = match discovery::bind_with(opts.discovery_bind, opts.pin_to_lan) {
             Ok(socket) => {
                 let d = Discovery {
                     socket,
@@ -280,6 +285,7 @@ impl Controller {
         })
         .0;
         let mut me = Self {
+            pin_to_lan: opts.pin_to_lan,
             page: None,
             page_info,
             page_program: opts.page_program,
@@ -632,6 +638,7 @@ impl Controller {
                 trust: self.trust.clone(),
                 pairing: Some(self.pairing_tx.clone()),
                 events: Some(self.host_events_tx.clone()),
+                pin_to_lan: self.pin_to_lan,
             };
             let (stop, stop_rx) = watch::channel(false);
             let (ready_tx, ready_rx) = oneshot::channel();
@@ -848,6 +855,7 @@ mod tests {
             platform: test_pattern_platform(),
             viewer: Box::new(HeadlessViewer),
             machine_name: "test".into(),
+            pin_to_lan: false,
             page_program: None,
             page_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
         };

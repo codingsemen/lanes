@@ -87,6 +87,7 @@ async fn start_host_answering(tag: &str, displays: Vec<(u32, u32)>, answer: Answ
         trust: TrustStore::shared(dir.join("host/trusted.json")).unwrap(),
         pairing: Some(pair_tx),
         events: None,
+        pin_to_lan: false,
     };
     let (stop, stop_rx) = watch::channel(false);
     let (ready_tx, ready_rx) = oneshot::channel();

@@ -28,7 +28,7 @@ const READ_TIMEOUT: Duration = Duration::from_secs(10);
 pub fn bind(ip: IpAddr, preferred: u16) -> std::io::Result<StdTcpListener> {
     let mut last = None;
     for port in (0..10).filter_map(|i| preferred.checked_add(i)).chain([0]) {
-        match StdTcpListener::bind(SocketAddr::new(ip, port)) {
+        match lan::tcp_listener(SocketAddr::new(ip, port)) {
             Ok(l) => {
                 l.set_nonblocking(true)?;
                 return Ok(l);
