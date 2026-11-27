@@ -1,4 +1,5 @@
-//! Plays the other PC's sound (WASAPI through cpal) with a small jitter buffer: playback starts
+//! Plays sound that arrives over the network (the host's sound on the viewer; the viewer's
+//! microphone into a virtual microphone on the host) through cpal, with a small jitter buffer: playback starts
 //! once about 30 ms are queued, and a queue that grows past 100 ms (clock drift, a hiccup) is
 //! trimmed back, so the sound never trails the picture by more than that. The device's own rate
 //! and channel count are used; 48 kHz stereo is resampled to them if they differ.
@@ -32,14 +33,20 @@ pub struct AudioOut {
 impl AudioOut {
     /// Opens the default output device on its own thread (cpal streams stay on the thread that
     /// made them).
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn start() -> Self {
+        Self::start_on(None)
+    }
+
+    /// Opens the output device whose name contains `device` (else the default one).
+    pub fn start_on(device: Option<String>) -> Self {
         let queue = Arc::new(Mutex::new(Queue::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let (q, s) = (queue.clone(), stop.clone());
         let thread = std::thread::Builder::new()
             .name("audio-out".into())
             .spawn(move || {
-                let stream = match open(q) {
+                let stream = match open(q, device.as_deref()) {
                     Ok(stream) => stream,
                     Err(e) => return logging::warn(format!("sound: can't play: {e}")),
                 };
@@ -71,14 +78,26 @@ impl Drop for AudioOut {
     }
 }
 
-fn open(queue: Arc<Mutex<Queue>>) -> Result<cpal::Stream, String> {
-    let device = cpal::default_host().default_output_device().ok_or("no sound output device")?;
+/// The output device whose name contains `name` (case ignored).
+pub fn output_device(name: &str) -> Option<cpal::Device> {
+    let wanted = name.to_lowercase();
+    cpal::default_host().output_devices().ok()?.find(|d| d.to_string().to_lowercase().contains(&wanted))
+}
+
+fn open(queue: Arc<Mutex<Queue>>, name: Option<&str>) -> Result<cpal::Stream, String> {
+    let device = match name {
+        Some(n) => output_device(n).ok_or_else(|| format!("no sound device named {n}"))?,
+        None => cpal::default_host().default_output_device().ok_or("no sound output device")?,
+    };
     let supported = device.default_output_config().map_err(|e| e.to_string())?;
     let format = supported.sample_format();
     let config: cpal::StreamConfig = supported.into();
     let channels = config.channels.max(1) as usize;
     let step = RATE as f64 / config.sample_rate.max(1) as f64;
-    logging::info(format!("sound: playing on {} Hz, {channels} channel(s), {format:?}", config.sample_rate));
+    logging::info(format!(
+        "sound: playing on {device} at {} Hz, {channels} channel(s), {format:?}",
+        config.sample_rate
+    ));
     let mut resampler = Resampler { pos: 0.0, step };
     let mut warned = false;
     let on_error = move |e: cpal::Error| {

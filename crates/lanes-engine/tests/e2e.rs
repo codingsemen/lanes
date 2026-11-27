@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -49,6 +50,8 @@ struct Host {
     fingerprint: [u8; 32],
     /// Pairing requests seen, with the code the host showed.
     requests: Arc<Mutex<Vec<u32>>>,
+    /// Microphone samples the host played.
+    mic_heard: Arc<AtomicUsize>,
 }
 
 #[derive(Clone, Copy)]
@@ -81,7 +84,12 @@ async fn start_host_with(
     let dir = temp(tag);
     let inputs: Arc<Mutex<Vec<InputEvent>>> = Arc::default();
     let sink = inputs.clone();
-    let platform = SyntheticPlatform { displays, on_input: Some(Arc::new(move |e| sink.lock().unwrap().push(e))) };
+    let mic_heard = Arc::new(AtomicUsize::new(0));
+    let platform = SyntheticPlatform {
+        displays,
+        on_input: Some(Arc::new(move |e| sink.lock().unwrap().push(e))),
+        mic_heard: Some(mic_heard.clone()),
+    };
     let identity = Identity::load_or_create(&dir.join("host")).unwrap();
     let fingerprint = identity.fingerprint;
     let (pair_tx, mut pair_rx) = mpsc::unbounded_channel::<PairingRequest>();
@@ -110,7 +118,7 @@ async fn start_host_with(
     let (stop, stop_rx) = watch::channel(false);
     let (ready_tx, ready_rx) = oneshot::channel();
     let task = tokio::spawn(host::serve(cfg, Arc::new(platform), stop_rx, Some(ready_tx)));
-    Host { addr: ready_rx.await.unwrap(), stop, task, inputs, dir, fingerprint, requests }
+    Host { addr: ready_rx.await.unwrap(), stop, task, inputs, dir, fingerprint, requests, mic_heard }
 }
 
 fn client_cfg(host: &Host, name: &str, desktops: &[(u8, u32)]) -> ClientConfig {
@@ -130,6 +138,7 @@ fn client_cfg(host: &Host, name: &str, desktops: &[(u8, u32)]) -> ClientConfig {
                 show_cursor: true,
                 codec: Default::default(),
                 encoder: Default::default(),
+                virtual_size: None,
             })
             .collect(),
         identity: Identity::load_or_create(&dir).unwrap(),
@@ -137,6 +146,7 @@ fn client_cfg(host: &Host, name: &str, desktops: &[(u8, u32)]) -> ClientConfig {
         via: None,
         audio: false,
         decoders: None,
+        mic: None,
     }
 }
 
@@ -225,6 +235,23 @@ async fn sound_arrives_only_when_asked_for() {
         stop.send(true).unwrap();
         assert_eq!(client.await.unwrap().unwrap(), Ended::Local);
     }
+    host.stop.send(true).unwrap();
+    host.task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_viewers_microphone_reaches_the_host() {
+    let host = start_host("mic", vec![(320, 180)]).await;
+    let sink = Arc::new(Collect::default());
+    let (_input_tx, input_rx) = mpsc::unbounded_channel();
+    let (stop, stop_rx) = watch::channel(false);
+    let mut cfg = client_cfg(&host, "laptop", &[(1, 0)]);
+    cfg.mic = Some(Arc::new(|| Ok(lanes_engine::media::tone())));
+    let client = tokio::spawn(client::run(cfg, sink.clone(), input_rx, stop_rx));
+    // A quarter second of 48 kHz stereo.
+    wait_for("microphone", Duration::from_secs(10), || host.mic_heard.load(Ordering::Relaxed) >= 24_000).await;
+    stop.send(true).unwrap();
+    assert_eq!(client.await.unwrap().unwrap(), Ended::Local);
     host.stop.send(true).unwrap();
     host.task.await.unwrap().unwrap();
 }

@@ -35,6 +35,22 @@ pub fn report(checks: Checks, out: &mut dyn FnMut(&str)) -> bool {
             crate::mac::firewall::app_path().map(|p| p.display().to_string()).unwrap_or_default()
         ));
         say(format!("installed copies: {}", if copies.is_empty() { "none".into() } else { copies.join(", ") }));
+        let can_virtual = objc2::runtime::AnyClass::get(c"CGVirtualDisplay").is_some();
+        say(format!(
+            "virtual screens:  {} ({} now)",
+            if can_virtual { "possible" } else { "NOT possible on this macOS" },
+            crate::mac::screens::sizes().len()
+        ));
+        say(format!(
+            "microphone:       {}",
+            if crate::mac::blackhole::installed() {
+                "BlackHole installed"
+            } else if crate::mac::blackhole::brew().is_some() {
+                "BlackHole missing (Homebrew found: Settings → Install)"
+            } else {
+                "BlackHole missing (no Homebrew: Settings → Get BlackHole)"
+            }
+        ));
         let fw = crate::mac::firewall::status();
         say(format!(
             "firewall:         {}",

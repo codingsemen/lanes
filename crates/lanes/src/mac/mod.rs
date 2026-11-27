@@ -1,11 +1,14 @@
-//! macOS pieces: ScreenCaptureKit capture, VideoToolbox encoding, CGEvent input, privacy permissions.
+//! macOS pieces: ScreenCaptureKit capture, VideoToolbox encoding, CGEvent input, privacy permissions,
+//! virtual screens.
 
 pub mod audio;
+pub mod blackhole;
 pub mod capture;
 pub mod encode;
 pub mod firewall;
 pub mod input;
 pub mod permissions;
+pub mod screens;
 
 /// Must match `CFBundleIdentifier` in packaging/macos/Info.plist and the signing identifier.
 pub const BUNDLE_ID: &str = "io.github.codingsemen.lanes";

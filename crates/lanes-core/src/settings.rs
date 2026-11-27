@@ -47,7 +47,24 @@ pub struct HostPrefs {
     pub fps: Option<u32>,
     pub encoder: EncoderPref,
     pub codec: CodecPref,
+    /// Lanes beyond the other PC's real screens get virtual ones (a Mac makes them).
+    pub virtual_screens: VirtualScreens,
 }
+
+/// The size of virtual screens the other PC makes for lanes it has no screen for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VirtualScreens {
+    /// The size of the monitor the lane is shown on.
+    #[default]
+    MatchMonitor,
+    Size(u32, u32),
+    /// No virtual screens: such a lane stays empty.
+    Off,
+}
+
+/// Fixed sizes offered for virtual screens.
+pub const VIRTUAL_SIZES: [(u32, u32); 3] = [(1920, 1080), (2560, 1440), (3840, 2160)];
 
 /// Which encoder the other PC uses.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,6 +187,8 @@ pub struct ClientSettings {
     pub show_host_cursor: bool,
     /// Play the other PC's sound.
     pub sound: bool,
+    /// Send this PC's microphone to the PC being viewed (it plays it into a virtual microphone).
+    pub mic: bool,
     pub decoder: DecoderPref,
     pub pacing: Pacing,
 }
@@ -209,6 +228,7 @@ impl Default for ClientSettings {
             fullscreen: false,
             show_host_cursor: false,
             sound: true,
+            mic: false,
             decoder: DecoderPref::Auto,
             pacing: Pacing::LowestLatency,
         }

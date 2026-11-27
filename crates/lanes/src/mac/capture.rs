@@ -42,7 +42,14 @@ const MAX_SIZE: (u32, u32) = (2560, 1600);
 pub struct MacPlatform;
 
 impl HostPlatform for MacPlatform {
+    /// A display the Mac doesn't have becomes a virtual screen when the viewer asked for one.
     fn open_display(&self, index: u32, options: CaptureOptions) -> Result<Box<dyn Capturer>> {
+        if let Some(size) = options.virtual_size {
+            let physical = displays().len() - super::screens::ids().len();
+            if let Some(slot) = (index as usize).checked_sub(physical) {
+                super::screens::ensure(slot, size)?;
+            }
+        }
         Ok(Box::new(SckCapturer::open(index, options)?))
     }
 
@@ -52,6 +59,10 @@ impl HostPlatform for MacPlatform {
 
     fn audio(&self) -> Result<Box<dyn lanes_engine::media::AudioSource>> {
         Ok(Box::new(super::audio::SckAudio::open()?))
+    }
+
+    fn mic(&self) -> Result<Box<dyn lanes_engine::media::AudioSink>> {
+        Ok(Box::new(super::blackhole::BlackHoleMic::open()?))
     }
 
     /// VideoToolbox (the Mac's media engine) unless software is asked for; if it can't do the
@@ -84,7 +95,8 @@ impl HostPlatform for MacPlatform {
     }
 }
 
-/// Active displays, left to right: id and bounds in points (global coordinates, y down).
+/// Active displays: id and bounds in points (global coordinates, y down). The real ones left to
+/// right, then Lanes' virtual screens in their order (wherever they're arranged).
 pub fn displays() -> Vec<(CGDirectDisplayID, CGRect)> {
     let mut ids = [0 as CGDirectDisplayID; 16];
     let mut n = 0u32;
@@ -93,8 +105,12 @@ pub fn displays() -> Vec<(CGDirectDisplayID, CGRect)> {
     if err.0 != 0 {
         return Vec::new();
     }
-    let mut v: Vec<_> = ids[..n as usize].iter().map(|&id| (id, CGDisplayBounds(id))).collect();
+    let virtual_ids = super::screens::ids();
+    let active = &ids[..n as usize];
+    let mut v: Vec<_> =
+        active.iter().filter(|id| !virtual_ids.contains(id)).map(|&id| (id, CGDisplayBounds(id))).collect();
     v.sort_by(|a, b| (a.1.origin.x, a.1.origin.y).partial_cmp(&(b.1.origin.x, b.1.origin.y)).expect("finite"));
+    v.extend(virtual_ids.into_iter().filter(|id| active.contains(id)).map(|id| (id, CGDisplayBounds(id))));
     v
 }
 

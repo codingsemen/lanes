@@ -3,7 +3,7 @@
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u16 = 5;
+pub const PROTOCOL_VERSION: u16 = 6;
 /// Upper bound for one control message; protects against garbage lengths.
 pub const MAX_MESSAGE: usize = 64 * 1024;
 
@@ -29,6 +29,9 @@ pub struct Hello {
     pub stream_tag: u16,
     /// Send the host's sound (`audio` datagrams).
     pub audio: bool,
+    /// The viewer sends its microphone (`audio` datagrams, same stream tag); the host plays it
+    /// into a virtual microphone.
+    pub mic: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,6 +51,9 @@ pub struct DesktopRequest {
     /// The codec the viewer wants (it can decode it); the host may fall back to H.264.
     pub codec: Codec,
     pub encoder: EncoderChoice,
+    /// If the host has no display `source_display`, make a virtual screen of this size (pixels),
+    /// where it can.
+    pub virtual_size: Option<(u32, u32)>,
 }
 
 /// Video codec of a desktop's stream (Annex B in either case).
@@ -112,6 +118,10 @@ pub enum HostMsg {
         reason: String,
     },
     Stats(StreamStats),
+    /// Something the viewer's user should know (shown as a message).
+    Notice {
+        text: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -227,10 +237,13 @@ mod tests {
                 show_cursor: false,
                 codec: Codec::Hevc,
                 encoder: EncoderChoice::Software,
+                virtual_size: Some((2560, 1440)),
             }],
             stream_tag: 7,
             audio: true,
+            mic: true,
         }));
+        round_trip(HostMsg::Notice { text: "Microphone: install BlackHole".into() });
         round_trip(ClientMsg::Input(InputEvent::MouseMove { desktop: 2, x: 65535, y: 0 }));
         round_trip(ClientMsg::Input(InputEvent::Key { scancode: 0x1D, extended: true, down: false }));
         round_trip(HostMsg::Welcome(Welcome {

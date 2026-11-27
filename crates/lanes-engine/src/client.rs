@@ -1,7 +1,7 @@
 //! Client side: connect, authenticate, receive and decode desktops, send input.
 
 use crate::codec::{DecoderFactory, software_decoder};
-use crate::media::{FrameSink, SessionStats};
+use crate::media::{AudioSource, FrameSink, SessionStats};
 use crate::net::{self, now_us, read_msg, write_msg};
 use crate::trust::{self, Fingerprint, Identity, TrustStore};
 use crate::{DesktopRequest, InputEvent};
@@ -33,7 +33,11 @@ pub struct ClientConfig {
     pub audio: bool,
     /// Makes the decoders (the viewer's hardware decoder); `None`: openh264.
     pub decoders: Option<DecoderFactory>,
+    /// Opens this PC's microphone, to send it to the host; `None`: don't.
+    pub mic: Option<MicSource>,
 }
+
+pub type MicSource = Arc<dyn Fn() -> Result<Box<dyn AudioSource>> + Send + Sync>;
 
 pub type StandbyLookup = Arc<dyn Fn() -> Option<quinn::Connection> + Send + Sync>;
 
@@ -73,6 +77,7 @@ pub async fn run(
             desktops: cfg.desktops.clone(),
             stream_tag,
             audio: cfg.audio,
+            mic: cfg.mic.is_some(),
         }),
     )
     .await?;
@@ -83,6 +88,7 @@ pub async fn run(
             Some(HostMsg::Rejected { reason }) => bail!("{reason}"),
             Some(HostMsg::PairingRequired { code }) => sink.on_pairing(code),
             Some(HostMsg::DesktopError { desktop, reason }) => sink.on_notice(&format!("desktop {desktop}: {reason}")),
+            Some(HostMsg::Notice { text }) => sink.on_notice(&text),
             Some(HostMsg::Pong { .. } | HostMsg::Stats(_)) => {}
             None => bail!("host closed the connection during setup"),
         }
@@ -138,6 +144,15 @@ pub async fn run(
                     }
                 }
             }
+        })?);
+    }
+    // The microphone, sent like the host's sound (same stream tag).
+    let mic_stop = Arc::new(AtomicBool::new(false));
+    if let Some(make) = cfg.mic.clone() {
+        let (conn, stop, sink) = (conn.clone(), mic_stop.clone(), sink.clone());
+        threads.push(std::thread::Builder::new().name("mic-send".into()).spawn(move || match make() {
+            Ok(source) => crate::host::send_audio(&conn, source, stream_tag, &stop),
+            Err(e) => sink.on_notice(&format!("{e:#}")),
         })?);
     }
     let mut reassemblers: HashMap<u8, Reassembler> =
@@ -213,6 +228,7 @@ pub async fn run(
             msg = host_rx.recv() => match msg {
                 Some(Ok(Some(HostMsg::Pong { client_time_us }))) => rtt_ms = now_us().saturating_sub(client_time_us) as f32 / 1000.0,
                 Some(Ok(Some(HostMsg::DesktopError { desktop, reason }))) => sink.on_notice(&format!("desktop {desktop}: {reason}")),
+                Some(Ok(Some(HostMsg::Notice { text }))) => sink.on_notice(&text),
                 Some(Ok(Some(HostMsg::Stats(s)))) => {
                     host_stats.insert(s.desktop, s);
                 }
@@ -283,6 +299,7 @@ pub async fn run(
         // stream ends this one)
     }
     drop(decoders);
+    mic_stop.store(true, Ordering::Relaxed);
     for t in threads {
         let _ = tokio::task::spawn_blocking(move || t.join()).await;
     }

@@ -4,7 +4,7 @@
 //! (you switch from laptop to tablet without disconnecting by hand).
 
 use crate::codec::VideoEncoder;
-use crate::media::{CaptureOptions, Capturer, EncoderSpec, HostPlatform, InputInjector};
+use crate::media::{AudioSource, CaptureOptions, Capturer, EncoderSpec, HostPlatform, InputInjector};
 use crate::net::{self, read_msg, write_msg};
 use crate::trust::{self, Fingerprint, Identity, TrustStore};
 use crate::{DesktopInfo, DesktopRequest, InputEvent, Welcome};
@@ -297,7 +297,12 @@ async fn session_on(
         let p = platform.clone();
         let (display, options) = (
             req.source_display,
-            CaptureOptions { max_height: req.max_height, fps: req.fps.clamp(1, 240), show_cursor: req.show_cursor },
+            CaptureOptions {
+                max_height: req.max_height,
+                fps: req.fps.clamp(1, 240),
+                show_cursor: req.show_cursor,
+                virtual_size: req.virtual_size,
+            },
         );
         let r = req.clone();
         let opened = tokio::task::spawn_blocking(move || -> Result<(Box<dyn Capturer>, Box<dyn VideoEncoder>)> {
@@ -362,6 +367,30 @@ async fn session_on(
             std::thread::Builder::new().name("audio".into()).spawn(move || stream_audio(conn, platform, tag, stop))?,
         );
     }
+    // The viewer's microphone: its datagrams go to the platform's virtual microphone.
+    let mut mic_task = None;
+    if hello.mic {
+        let p = platform.clone();
+        match tokio::task::spawn_blocking(move || p.mic()).await? {
+            Ok(mut out) => {
+                logging::info(format!("microphone: playing {}'s microphone", hello.client_name));
+                let (conn, tag) = (conn.clone(), hello.stream_tag);
+                mic_task = Some(tokio::spawn(async move {
+                    while let Ok(dg) = conn.read_datagram().await {
+                        if let Some((t, _, samples)) = lanes_proto::audio::parse(&dg)
+                            && t == tag
+                        {
+                            out.play(&samples);
+                        }
+                    }
+                }));
+            }
+            Err(e) => {
+                logging::info(format!("microphone: {e:#}"));
+                write_msg(&mut send, &HostMsg::Notice { text: format!("Microphone: {e:#}") }).await?;
+            }
+        }
+    }
 
     // Client messages arrive through a channel: reading a message isn't safe to interrupt, and
     // the loop also sends the streams' stats.
@@ -415,6 +444,9 @@ async fn session_on(
 
     stop.store(true, Ordering::Relaxed);
     reader.abort();
+    if let Some(t) = mic_task {
+        t.abort();
+    }
     injector.lock().expect("lock").inject(&InputEvent::ReleaseAll, None);
     for t in threads {
         let _ = tokio::task::spawn_blocking(move || t.join()).await;
@@ -463,12 +495,19 @@ async fn pair(
 
 /// Sends the host's sound in 5 ms packets until the session stops.
 fn stream_audio(conn: quinn::Connection, platform: Arc<dyn HostPlatform>, tag: u16, stop: Arc<AtomicBool>) {
+    match platform.audio() {
+        Ok(source) => {
+            logging::info("sound: streaming");
+            send_audio(&conn, source, tag, &stop);
+        }
+        Err(e) => logging::info(format!("sound: {e:#}")),
+    }
+}
+
+/// Sends sound as `audio` datagrams until `stop`, the connection ends or the source fails (the
+/// host's sound; the viewer's microphone).
+pub(crate) fn send_audio(conn: &quinn::Connection, mut source: Box<dyn AudioSource>, tag: u16, stop: &AtomicBool) {
     use lanes_proto::audio::{SAMPLES_PER_PACKET, packet};
-    let mut source = match platform.audio() {
-        Ok(s) => s,
-        Err(e) => return logging::info(format!("sound: {e:#}")),
-    };
-    logging::info("sound: streaming");
     let (mut pending, mut seq) = (Vec::<i16>::new(), 0u32);
     while !stop.load(Ordering::Relaxed) && conn.close_reason().is_none() {
         match source.read(Duration::from_millis(100)) {

@@ -21,6 +21,7 @@ eframe = { version = "0.37", default-features = false, features = ["glow", "defa
 eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "clipboard", "x11", "wayland"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+cpal = "0.18"
 objc2 = "0.6"
 block2 = "0.6"
 dispatch2 = "0.3"

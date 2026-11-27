@@ -6,8 +6,11 @@
 
 use crate::download::{self, PageInfo};
 use anyhow::{Context, Result};
+use lanes_core::geometry;
 use lanes_core::logging;
-use lanes_core::settings::{CodecPref, DISCOVERY_PORT, DecoderPref, EncoderPref, HostPrefs, Pacing, Settings};
+use lanes_core::settings::{
+    CodecPref, DISCOVERY_PORT, DecoderPref, EncoderPref, HostPrefs, Pacing, Settings, VirtualScreens,
+};
 use lanes_core::store::{SettingsStore, data_dir, migrate_legacy_data_dir};
 use lanes_engine::client::{self, ClientConfig, Ended};
 use lanes_engine::discovery::{self, Announcement, Discovery, PeerTable, Targets};
@@ -60,6 +63,8 @@ pub enum OverlayChoice {
     Fps(Option<u32>),
     ShowHostCursor(bool),
     Sound(bool),
+    Mic(bool),
+    VirtualScreens(VirtualScreens),
     Encoder(EncoderPref),
     Codec(CodecPref),
     Decoder(DecoderPref),
@@ -554,6 +559,7 @@ impl Controller {
             // A standby connection between the two (that PC may be unreachable otherwise, e.g. behind
             // a VPN): the one it opened, else the one this PC opened; also if one opens meanwhile.
             audio: self.settings.client.sound,
+            mic: self.settings.client.mic.then(mic_source).flatten(),
             via: expected.map(|fp| {
                 let (from, out) = (self.standby.clone(), self.standby_out.clone());
                 Arc::new(move || host::standby_connection(&from, &fp).or_else(|| host::standby_connection(&out, &fp)))
@@ -729,6 +735,10 @@ impl Controller {
                     match (choice, self.viewing()) {
                         (OverlayChoice::ShowHostCursor(on), _) => self.set_show_host_cursor(on),
                         (OverlayChoice::Sound(on), _) => self.update_settings(|s| s.client.sound = on),
+                        (OverlayChoice::Mic(on), _) => self.update_settings(|s| s.client.mic = on),
+                        (OverlayChoice::VirtualScreens(v), Some(fp)) => {
+                            self.set_host_prefs(&fp, |p| p.virtual_screens = v)
+                        }
                         (OverlayChoice::Decoder(d), _) => self.update_settings(|s| s.client.decoder = d),
                         (OverlayChoice::Pacing(p), _) => self.update_settings(|s| s.client.pacing = p),
                         (OverlayChoice::Encoder(e), Some(fp)) => self.set_host_prefs(&fp, |p| p.encoder = e),
@@ -880,6 +890,7 @@ fn direct_addresses(settings: &Settings) -> Vec<SocketAddr> {
 /// fingerprint in hex; `None` for an address typed in), the pointer choice.
 pub fn desktop_requests(settings: &Settings, host: Option<&str>) -> Vec<DesktopRequest> {
     let prefs = host.map(|h| settings.host_prefs(h)).unwrap_or_default();
+    let monitors = local_monitors();
     settings
         .desktops_for(host)
         .iter()
@@ -900,8 +911,39 @@ pub fn desktop_requests(settings: &Settings, host: Option<&str>) -> Vec<DesktopR
                 EncoderPref::Hardware => EncoderChoice::Hardware,
                 EncoderPref::Software => EncoderChoice::Software,
             },
+            virtual_size: match prefs.virtual_screens {
+                VirtualScreens::Off => None,
+                VirtualScreens::Size(w, h) => Some((w, h)),
+                VirtualScreens::MatchMonitor => Some(
+                    geometry::target_monitor(&monitors, i, d.monitor)
+                        .map(|m| (m.rect.width().max(640) as u32, m.rect.height().max(480) as u32))
+                        .unwrap_or((1920, 1080)),
+                ),
+            },
         })
         .collect()
+}
+
+/// This PC's monitors, left to right (none where the viewer isn't built).
+fn local_monitors() -> Vec<geometry::Monitor> {
+    #[cfg(windows)]
+    {
+        let mut m = crate::win::monitors();
+        geometry::sort_left_to_right(&mut m);
+        m
+    }
+    #[cfg(not(windows))]
+    Vec::new()
+}
+
+/// Opens this PC's microphone for a session.
+fn mic_source() -> Option<lanes_engine::client::MicSource> {
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        Some(Arc::new(|| Ok(Box::new(crate::sound::mic::MicIn::open()?) as Box<dyn lanes_engine::media::AudioSource>)))
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    None
 }
 
 // ----- stats-only client session (non-Windows, CLI --headless, tests) ---------------------------
@@ -992,6 +1034,7 @@ pub fn test_pattern_platform() -> Arc<dyn HostPlatform> {
     Arc::new(lanes_engine::media::SyntheticPlatform {
         displays: vec![(1280, 720), (1280, 720), (1280, 720)],
         on_input: None,
+        mic_heard: None,
     })
 }
 

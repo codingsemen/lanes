@@ -77,11 +77,14 @@ pub struct CaptureOptions {
     pub fps: u32,
     /// Draw the mouse pointer into the image.
     pub show_cursor: bool,
+    /// If the display doesn't exist, make a virtual screen of this size (pixels) where the
+    /// platform can; None: a missing display is an error.
+    pub virtual_size: Option<(u32, u32)>,
 }
 
 impl Default for CaptureOptions {
     fn default() -> Self {
-        Self { max_height: 0, fps: 60, show_cursor: true }
+        Self { max_height: 0, fps: 60, show_cursor: true, virtual_size: None }
     }
 }
 
@@ -96,6 +99,11 @@ pub trait AudioSource: Send {
     fn read(&mut self, timeout: Duration) -> Result<Option<Vec<i16>>>;
 }
 
+/// Sound arriving from the viewer (its microphone): 48 kHz stereo, interleaved 16-bit samples.
+pub trait AudioSink: Send {
+    fn play(&mut self, samples: &[i16]);
+}
+
 /// What the host needs from the operating system.
 pub trait HostPlatform: Send + Sync + 'static {
     fn open_display(&self, index: u32, options: CaptureOptions) -> Result<Box<dyn Capturer>>;
@@ -103,6 +111,11 @@ pub trait HostPlatform: Send + Sync + 'static {
     /// The system's sound output, for streaming it.
     fn audio(&self) -> Result<Box<dyn AudioSource>> {
         anyhow::bail!("this system can't capture its sound yet")
+    }
+    /// Where the viewer's microphone goes (a virtual microphone other apps can pick). The error
+    /// is shown to the viewer.
+    fn mic(&self) -> Result<Box<dyn AudioSink>> {
+        anyhow::bail!("this PC can't use your microphone yet")
     }
     /// The video encoder for a lane. Platforms with a hardware encoder use it unless software is
     /// asked for; without one (or for a codec it can't do) it's openh264, H.264. The encoder
@@ -175,6 +188,8 @@ impl Capturer for SyntheticCapturer {
 pub struct SyntheticPlatform {
     pub displays: Vec<(u32, u32)>,
     pub on_input: Option<Arc<dyn Fn(InputEvent) + Send + Sync>>,
+    /// Counts the viewer's microphone samples; None: no microphone here.
+    pub mic_heard: Option<Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 impl HostPlatform for SyntheticPlatform {
@@ -191,11 +206,28 @@ impl HostPlatform for SyntheticPlatform {
     }
 
     fn audio(&self) -> Result<Box<dyn AudioSource>> {
-        Ok(Box::new(SyntheticTone { phase: 0 }))
+        Ok(tone())
+    }
+
+    fn mic(&self) -> Result<Box<dyn AudioSink>> {
+        let heard = self.mic_heard.clone().ok_or_else(|| anyhow::anyhow!("no microphone here"))?;
+        Ok(Box::new(CountingSink(heard)))
     }
 }
 
-/// A 440 Hz tone, delivered in 10 ms pieces at real-time pace.
+struct CountingSink(Arc<std::sync::atomic::AtomicUsize>);
+
+impl AudioSink for CountingSink {
+    fn play(&mut self, samples: &[i16]) {
+        self.0.fetch_add(samples.len(), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// A 440 Hz tone, delivered in 10 ms pieces at real-time pace (a stand-in sound or microphone).
+pub fn tone() -> Box<dyn AudioSource> {
+    Box::new(SyntheticTone { phase: 0 })
+}
+
 struct SyntheticTone {
     phase: u32,
 }

@@ -10,6 +10,8 @@ mod download;
 mod keymap;
 #[cfg(target_os = "macos")]
 mod mac;
+#[cfg(any(windows, target_os = "macos"))]
+mod sound;
 mod ui;
 #[cfg(windows)]
 mod win;

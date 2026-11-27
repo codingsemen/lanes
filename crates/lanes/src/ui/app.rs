@@ -6,7 +6,8 @@ use crate::controller::{ClientState, Controller, HostState, Level, PeerView};
 use eframe::egui::{self, Align, Align2, Color32, CornerRadius, Id, Layout, Margin, RichText, Stroke, Ui, vec2};
 use lanes_core::brand;
 use lanes_core::settings::{
-    CodecPref, DecoderPref, EncoderPref, FRAME_RATES, HostPrefs, MAX_DESKTOPS, Pacing, RESOLUTIONS,
+    CodecPref, DecoderPref, EncoderPref, FRAME_RATES, HostPrefs, MAX_DESKTOPS, Pacing, RESOLUTIONS, VIRTUAL_SIZES,
+    VirtualScreens,
 };
 use lanes_engine::trust::short_fingerprint;
 use std::time::Duration;
@@ -39,9 +40,16 @@ pub struct LanesApp {
     )>,
     #[cfg(target_os = "macos")]
     mac_note: Option<String>,
+    /// Installing BlackHole: None while running, then the outcome.
+    #[cfg(target_os = "macos")]
+    blackhole: Option<InstallState>,
     #[cfg(windows)]
     tray: Option<crate::win::tray::Tray>,
 }
+
+/// A background install's outcome: None while it runs.
+#[cfg(target_os = "macos")]
+type InstallState = std::sync::Arc<std::sync::Mutex<Option<Result<(), String>>>>;
 
 impl LanesApp {
     pub fn new(ctl: Controller, ctx: &egui::Context) -> Self {
@@ -61,6 +69,8 @@ impl LanesApp {
             mac_status: None,
             #[cfg(target_os = "macos")]
             mac_note: None,
+            #[cfg(target_os = "macos")]
+            blackhole: None,
         }
     }
 
@@ -307,6 +317,20 @@ impl LanesApp {
                     }
                 });
                 ui.add_space(4.0);
+                row(ui, "Missing screens", &mut |ui| {
+                    let current = prefs.virtual_screens;
+                    combo(ui, ("virtual", p.id), 164.0, &virtual_label(current), |ui| {
+                        let options = std::iter::once(VirtualScreens::MatchMonitor)
+                            .chain(VIRTUAL_SIZES.iter().map(|&(w, h)| VirtualScreens::Size(w, h)))
+                            .chain(std::iter::once(VirtualScreens::Off));
+                        for v in options {
+                            if ui.selectable_label(current == v, virtual_label(v)).clicked() {
+                                change = Some(HostPrefs { virtual_screens: v, ..prefs.clone() });
+                            }
+                        }
+                    });
+                });
+                ui.add_space(4.0);
                 row(ui, "Quality", &mut |ui| {
                     let fps = prefs.fps.unwrap_or(0);
                     combo(ui, ("fps", p.id), 74.0, &fps_label(fps), |ui| {
@@ -438,6 +462,11 @@ impl LanesApp {
             ui.vertical(|ui| {
                 ui.set_width(col);
                 self.this_pc_card(ui);
+                #[cfg(target_os = "macos")]
+                {
+                    ui.add_space(20.0);
+                    self.mac_extras_card(ui);
+                }
             });
             ui.add_space(20.0);
             ui.vertical(|ui| {
@@ -545,6 +574,72 @@ impl LanesApp {
                 ui.add_space(6.0);
                 ui.label(RichText::new(e.clone()).size(12.5).color(DANGER));
             }
+        });
+    }
+
+    /// Virtual screens and the microphone from the viewing PC.
+    #[cfg(target_os = "macos")]
+    fn mac_extras_card(&mut self, ui: &mut Ui) {
+        use crate::mac::{blackhole, screens};
+        card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            section_title(ui, "Screens and microphone", "What this Mac adds for the PC viewing it");
+            ui.add_space(12.0);
+            let sizes = screens::sizes();
+            let help = if sizes.is_empty() {
+                "None. Made when a PC opens more lanes than this Mac has screens (size: that PC's choice)".to_string()
+            } else {
+                let list: Vec<String> = sizes.iter().map(|(w, h)| format!("{w}×{h}")).collect();
+                format!("{}: {} (stay until Lanes quits or you remove them)", list.len(), list.join(", "))
+            };
+            setting_row(ui, "Virtual screens", &help, |ui| {
+                if !sizes.is_empty() && secondary_button(ui, "Remove").clicked() {
+                    screens::remove_all();
+                }
+            });
+            let state = self.blackhole.as_ref().map(|s| s.lock().expect("lock").clone());
+            let (help, color) = match &state {
+                _ if blackhole::installed() => {
+                    (format!("Ready: choose \"{}\" as the microphone in Teams, Zoom, …", blackhole::DEVICE), SUCCESS)
+                }
+                Some(None) => ("Installing… enter your password when macOS asks".to_string(), MUTED),
+                Some(Some(Err(e))) => (format!("BlackHole: {e}"), DANGER),
+                _ => (
+                    "Needs BlackHole, a free virtual microphone (by Existential Audio), installed once".to_string(),
+                    MUTED,
+                ),
+            };
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(ui.available_width() - 150.0);
+                    ui.label(strong("Microphone from your PC", 13.5));
+                    ui.label(RichText::new(&help).size(12.5).color(color));
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if blackhole::installed() || matches!(state, Some(None)) {
+                        return;
+                    }
+                    match blackhole::brew() {
+                        Some(brew) => {
+                            if secondary_button(ui, "Install").on_hover_text("With Homebrew").clicked() {
+                                let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+                                let (s, ctx) = (slot.clone(), ui.ctx().clone());
+                                std::thread::spawn(move || {
+                                    let r = blackhole::install_with_brew(&brew);
+                                    *s.lock().expect("lock") = Some(r);
+                                    ctx.request_repaint();
+                                });
+                                self.blackhole = Some(slot);
+                            }
+                        }
+                        None => {
+                            if secondary_button(ui, "Get BlackHole").on_hover_text(blackhole::HOMEPAGE).clicked() {
+                                open_path(std::path::Path::new(blackhole::HOMEPAGE));
+                            }
+                        }
+                    }
+                });
+            });
         });
     }
 
@@ -819,6 +914,17 @@ impl LanesApp {
                     self.ctl.update_settings(|s| s.client.sound = on);
                 }
             });
+            setting_row(
+                ui,
+                "Send my microphone",
+                "The Mac you view gets it as a microphone (BlackHole) for its calls. Use a headset: speakers echo",
+                |ui| {
+                    let mut on = self.ctl.settings().client.mic;
+                    if toggle(ui, &mut on).changed() {
+                        self.ctl.update_settings(|s| s.client.mic = on);
+                    }
+                },
+            );
             setting_row(
                 ui,
                 "Show the other PC's pointer",
@@ -1177,6 +1283,14 @@ fn fps_label(fps: u32) -> String {
 
 fn resolution_label(height: u32) -> String {
     if height == 0 { "Full size".into() } else { format!("{height}p") }
+}
+
+fn virtual_label(v: VirtualScreens) -> String {
+    match v {
+        VirtualScreens::MatchMonitor => "Virtual, like my monitor".into(),
+        VirtualScreens::Size(w, h) => format!("Virtual, {w}×{h}"),
+        VirtualScreens::Off => "Leave empty".into(),
+    }
 }
 
 fn codec_label(c: CodecPref) -> &'static str {

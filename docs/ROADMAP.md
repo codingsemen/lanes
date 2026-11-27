@@ -96,17 +96,18 @@ New ideas go to **Backlog**.
 - [ ] Mac: VideoToolbox H.264 encode (software openh264 today)
 
 ## Milestone 3 — Lanes from the app
-- [ ] Virtual displays on the shared PC per lane (IddCx driver), sized to your monitor
+- [x] Virtual screens on a shared Mac (CGVirtualDisplay) for lanes it has no screen for, sized
+      to the viewer's monitor or a fixed size; they stay until Lanes quits or they're removed
+- [ ] Virtual displays on a shared Windows PC (IddCx driver)
 - [ ] Run as a service (UAC prompts / lock screen, start with Windows)
 - [ ] Clipboard sync
 
 ## Milestone 4 — Devices
-- [ ] Microphone from the viewing PC to the host: capture (WASAPI/cpal), send like the host's
-      sound (PCM datagrams), play into a virtual audio device on the host that apps pick as
-      their microphone. Mac: BlackHole 2ch (free, signed and notarized by its makers; GPLv3, so
-      Lanes installs the official package on request instead of bundling it). An own Audio
-      Server plug-in would need the same Apple signature as a camera (current macOS rejects
-      ad-hoc signed HAL plug-ins). Echo cancellation
+- [x] Microphone from the viewing PC to a Mac: captured with cpal, sent like the host's sound,
+      played into BlackHole 2ch (free, signed by its makers; GPLv3, so Lanes installs their
+      package through Homebrew with one password prompt, or links their page). An own Audio
+      Server plug-in would need an Apple Developer ID (current macOS rejects ad-hoc HAL plug-ins)
+- [ ] Echo cancellation for the microphone (today: use a headset)
 - [ ] Camera from the viewing PC to the host as a virtual camera: frames from the local camera
       (Media Foundation), encoded like the screen. Mac: an own CoreMediaIO Camera Extension
       needs a paid Apple Developer account (restricted system-extension entitlement +
