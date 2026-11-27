@@ -50,6 +50,13 @@ unsafe extern "C" {
         size: *mut u32,
         data: *mut c_void,
     ) -> i32;
+    fn AudioObjectGetPropertyDataSize(
+        object: u32,
+        address: *const Address,
+        qualifier_size: u32,
+        qualifier: *const c_void,
+        size: *mut u32,
+    ) -> i32;
     fn AudioHardwareCreateProcessTap(description: *const AnyObject, tap: *mut u32) -> i32;
     fn AudioHardwareDestroyProcessTap(tap: u32) -> i32;
     fn AudioHardwareCreateAggregateDevice(description: *const AnyObject, device: *mut u32) -> i32;
@@ -221,6 +228,17 @@ fn ensure_device() -> Result<()> {
     Ok(())
 }
 
+/// How many input streams "Lanes Microphone" has (for diagnosing).
+#[cfg_attr(not(test), allow(dead_code))]
+fn input_streams() -> Option<u32> {
+    let device = DEVICE.lock().expect("lock").as_ref()?.device;
+    let address = Address { selector: fourcc(b"stm#"), scope: fourcc(b"inpt"), element: 0 };
+    let mut size = 0u32;
+    // SAFETY: a size query for the device's input stream list.
+    let err = unsafe { AudioObjectGetPropertyDataSize(device, &address, 0, std::ptr::null(), &mut size) };
+    (err == 0).then_some(size / 4)
+}
+
 /// Removes the device and the tap (when Lanes quits; apps then lose the microphone).
 pub fn remove() {
     if let Some(d) = DEVICE.lock().expect("lock").take() {
@@ -291,11 +309,23 @@ mod tests {
             Ok(m) => m,
             Err(e) => return eprintln!("Lanes Microphone not made: {e:#}"),
         };
-        let device = cpal::default_host()
-            .input_devices()
-            .expect("devices")
-            .find(|d| d.to_string() == NAME)
-            .expect("Lanes Microphone is listed");
+        let host = cpal::default_host();
+        let mut device = None;
+        for _ in 0..30 {
+            let all: Vec<_> = host.devices().expect("devices").collect();
+            for d in &all {
+                let ins = d.supported_input_configs().map(|c| c.count()).unwrap_or(0);
+                let outs = d.supported_output_configs().map(|c| c.count()).unwrap_or(0);
+                eprintln!("device {d}: {ins} input / {outs} output configs");
+            }
+            device = all.into_iter().find(|d| d.to_string().contains(NAME) && d.supports_input());
+            if device.is_some() {
+                break;
+            }
+            eprintln!("({NAME} with an input not listed yet; its input streams: {:?})", input_streams());
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let device = device.expect("Lanes Microphone is listed with an input");
         let config = device.default_input_config().expect("config");
         eprintln!("recording from {NAME}: {config:?}");
         let peak = std::sync::Arc::new(std::sync::Mutex::new(0f32));

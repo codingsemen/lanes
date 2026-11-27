@@ -1,0 +1,12 @@
+name: probe
+on:
+  push:
+    branches: ["probe-*"]
+jobs:
+  mac:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p lanes tap_mic -- --ignored --nocapture
