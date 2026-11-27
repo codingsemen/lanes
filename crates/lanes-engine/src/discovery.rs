@@ -36,6 +36,9 @@ struct Beacon {
     port: u16,
     sharing: bool,
     version: String,
+    /// "windows", "macos", … (empty from older versions).
+    #[serde(default)]
+    os: String,
     #[serde(default)]
     query: bool,
     #[serde(default)]
@@ -59,6 +62,8 @@ pub struct Peer {
     pub address: SocketAddr,
     pub sharing: bool,
     pub version: String,
+    /// "windows", "macos", … (empty if its Lanes is older).
+    pub os: String,
     pub last_seen: Instant,
     /// Where its beacons come from (its discovery socket), for answering directly.
     pub discovery: SocketAddr,
@@ -128,6 +133,7 @@ impl Discovery {
             port: a.port,
             sharing: a.sharing,
             version: self.version.clone(),
+            os: std::env::consts::OS.into(),
             query,
             bye,
         };
@@ -247,6 +253,7 @@ pub async fn probe(
         port: 0,
         sharing: false,
         version: "probe".into(),
+        os: std::env::consts::OS.into(),
         query: true,
         bye: false,
     };
@@ -287,6 +294,7 @@ fn update(peers: &PeerTable, id: Fingerprint, b: &Beacon, from: SocketAddr) -> b
         address,
         sharing: b.sharing,
         version: b.version.clone(),
+        os: b.os.clone(),
         last_seen: Instant::now(),
         discovery: from,
     };

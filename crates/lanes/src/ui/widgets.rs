@@ -261,3 +261,45 @@ pub fn muted(text: impl Into<String>) -> egui::RichText {
 pub fn strong(text: impl Into<String>, size: f32) -> egui::RichText {
     egui::RichText::new(text.into()).font(semibold(size)).color(TEXT)
 }
+
+/// Compact segmented choice (e.g. 1 / 2 / 3). Returns the clicked index.
+pub fn pills(ui: &mut Ui, labels: &[&str], selected: usize) -> Option<usize> {
+    let mut picked = None;
+    egui::Frame::new()
+        .fill(SURFACE_2)
+        .stroke(Stroke::new(1.0, BORDER))
+        .corner_radius(CornerRadius::same(RADIUS_SM))
+        .inner_margin(egui::Margin::same(2))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.horizontal(|ui| {
+                for (i, label) in labels.iter().enumerate() {
+                    let galley = ui.painter().layout_no_wrap(label.to_string(), semibold(12.5), TEXT);
+                    let size = vec2((galley.size().x + 18.0).max(30.0), 24.0);
+                    let (r, resp) = ui.allocate_exact_size(size, Sense::click());
+                    let sel = i == selected;
+                    if sel {
+                        ui.painter().rect_filled(r, CornerRadius::same(6), ACCENT);
+                    } else if resp.hovered() {
+                        ui.painter().rect_filled(r, CornerRadius::same(6), SURFACE_3);
+                    }
+                    let color = if sel { Color32::WHITE } else { MUTED };
+                    ui.painter().text(r.center(), Align2::CENTER_CENTER, *label, semibold(12.5), color);
+                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !sel {
+                        picked = Some(i);
+                    }
+                }
+            });
+        });
+    picked
+}
+
+/// An arrow pointing right, for "who views whom".
+pub fn arrow(ui: &mut Ui, color: Color32) {
+    let (r, _) = ui.allocate_exact_size(vec2(28.0, 16.0), Sense::hover());
+    let (a, b) = (pos2(r.left() + 3.0, r.center().y), pos2(r.right() - 3.0, r.center().y));
+    let s = Stroke::new(2.0, color);
+    ui.painter().line_segment([a, b], s);
+    ui.painter().line_segment([b, b + vec2(-6.0, -5.0)], s);
+    ui.painter().line_segment([b, b + vec2(-6.0, 5.0)], s);
+}

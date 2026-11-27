@@ -5,7 +5,7 @@ use super::widgets::*;
 use crate::controller::{ClientState, Controller, HostState, Level, PeerView};
 use eframe::egui::{self, Align, Align2, Color32, CornerRadius, Id, Layout, Margin, RichText, Stroke, Ui, vec2};
 use lanes_core::brand;
-use lanes_core::settings::MAX_DESKTOPS;
+use lanes_core::settings::{FRAME_RATES, HostPrefs, MAX_DESKTOPS, RESOLUTIONS};
 use lanes_engine::trust::short_fingerprint;
 use std::time::Duration;
 
@@ -194,24 +194,9 @@ impl LanesApp {
     fn devices_page(&mut self, ui: &mut Ui) {
         #[cfg(target_os = "macos")]
         self.mac_setup_card(ui);
-        self.session_card(ui);
-        self.guests_card(ui);
+        self.connections_card(ui);
 
-        let row = vec2(ui.available_width(), 46.0);
-        ui.allocate_ui_with_layout(row, Layout::left_to_right(Align::Center), |ui| {
-            ui.vertical(|ui| section_title(ui, "Nearby PCs", "Found automatically on your network"));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if let Some(n) = segmented(ui, self.ctl.settings().desktop_count, MAX_DESKTOPS) {
-                    self.ctl.set_lanes(n);
-                }
-                ui.add_space(4.0);
-                ui.with_layout(Layout::top_down(Align::Max), |ui| {
-                    ui.add_space(4.0);
-                    ui.label(strong("Lanes", 14.0));
-                    ui.label(RichText::new("screens per connection").size(12.0).color(MUTED));
-                });
-            });
-        });
+        section_title(ui, "Nearby PCs", "Found automatically on your network");
         ui.add_space(14.0);
 
         if let Some(e) = self.ctl.discovery_error().map(str::to_string) {
@@ -244,19 +229,15 @@ impl LanesApp {
                 });
             });
         } else {
-            let connected_to = match self.ctl.client_state() {
-                ClientState::Idle => None,
-                ClientState::Connecting { to } | ClientState::AwaitingApproval { to, .. } => Some(to.clone()),
-                ClientState::Connected { host, .. } => Some(host.clone()),
-            };
+            let viewing = self.ctl.viewing();
             let width = 300.0;
             let cols = ((ui.available_width() + 14.0) / (width + 14.0)).floor().max(1.0) as usize;
             for row in peers.chunks(cols) {
                 ui.horizontal(|ui| {
                     for p in row {
-                        ui.allocate_ui_with_layout(vec2(width, 180.0), Layout::top_down(Align::Min), |ui| {
+                        ui.allocate_ui_with_layout(vec2(width, 240.0), Layout::top_down(Align::Min), |ui| {
                             ui.set_width(width);
-                            if self.peer_card(ui, p, connected_to.as_deref() == Some(p.name.as_str())) {
+                            if self.peer_card(ui, p, viewing == Some(p.id)) {
                                 self.ctl.connect_peer(p);
                             }
                         });
@@ -268,13 +249,17 @@ impl LanesApp {
         }
     }
 
-    /// Returns true if Connect was clicked.
-    fn peer_card(&self, ui: &mut Ui, p: &PeerView, active: bool) -> bool {
+    /// One PC: what it is, whether it can be viewed, and how this PC views it (lanes, quality,
+    /// kept per PC). Returns true if Connect was clicked.
+    fn peer_card(&mut self, ui: &mut Ui, p: &PeerView, active: bool) -> bool {
         let mut clicked = false;
-        let stroke = if active { ACCENT } else { BORDER };
+        let stroke = if active { Stroke::new(2.0, ACCENT) } else { Stroke::new(1.0, BORDER) };
+        let prefs = self.ctl.host_prefs(&p.id);
+        let lanes = prefs.lanes.unwrap_or(self.ctl.settings().desktop_count);
+        let mut change: Option<HostPrefs> = None;
         egui::Frame::new()
             .fill(SURFACE)
-            .stroke(Stroke::new(1.0, stroke))
+            .stroke(stroke)
             .corner_radius(CornerRadius::same(RADIUS))
             .inner_margin(Margin::same(16))
             .show(ui, |ui| {
@@ -286,31 +271,65 @@ impl LanesApp {
                     ui.vertical(|ui| {
                         ui.add_space(2.0);
                         ui.label(strong(&p.name, 15.5));
-                        ui.label(RichText::new(p.address.ip().to_string()).size(12.5).color(MUTED));
+                        let os = match p.os.as_str() {
+                            "macos" => "macOS · ",
+                            "windows" => "Windows · ",
+                            "linux" => "Linux · ",
+                            _ => "",
+                        };
+                        ui.label(RichText::new(format!("{os}{}", p.address.ip())).size(12.5).color(MUTED));
                     });
                 });
                 ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if p.sharing {
-                        chip(ui, "Sharing", SUCCESS);
-                    } else {
-                        chip(ui, "Not sharing", FAINT);
+                let (status, color) = if active {
+                    ("You're viewing it", ACCENT_2)
+                } else if !p.sharing {
+                    ("Not sharing right now", FAINT)
+                } else if p.paired {
+                    ("Ready · paired", SUCCESS)
+                } else {
+                    ("Ready · not paired yet", WARNING)
+                };
+                ui.label(RichText::new(status).font(semibold(13.0)).color(color));
+                ui.add_space(8.0);
+
+                let row = |ui: &mut Ui, label: &str, add: &mut dyn FnMut(&mut Ui)| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(label).size(12.5).color(MUTED));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| add(ui));
+                    });
+                };
+                row(ui, "Lanes", &mut |ui| {
+                    if let Some(i) = pills(ui, &["1", "2", "3"], lanes.saturating_sub(1) as usize) {
+                        change = Some(HostPrefs { lanes: Some(i as u8 + 1), ..prefs.clone() });
                     }
-                    if p.paired {
-                        chip(ui, "Paired", ACCENT_2);
-                    } else {
-                        chip(ui, "New", WARNING);
-                    }
+                });
+                ui.add_space(4.0);
+                row(ui, "Quality", &mut |ui| {
+                    let fps = prefs.fps.unwrap_or(0);
+                    combo(ui, ("fps", p.id), 74.0, &fps_label(fps), |ui| {
+                        for f in std::iter::once(0).chain(FRAME_RATES) {
+                            if ui.selectable_label(fps == f, fps_label(f)).clicked() {
+                                change = Some(HostPrefs { fps: (f > 0).then_some(f), ..prefs.clone() });
+                            }
+                        }
+                    });
+                    combo(ui, ("res", p.id), 86.0, &resolution_label(prefs.max_height), |ui| {
+                        for h in RESOLUTIONS {
+                            if ui.selectable_label(prefs.max_height == h, resolution_label(h)).clicked() {
+                                change = Some(HostPrefs { max_height: h, ..prefs.clone() });
+                            }
+                        }
+                    });
                 });
                 ui.add_space(10.0);
                 ui.scope(|ui| {
-                    ui.spacing_mut().interact_size.x = ui.available_width();
                     let label = if active {
-                        "Connected"
+                        "Viewing"
                     } else if p.paired {
                         "Connect"
                     } else {
-                        "Pair & connect"
+                        "Pair and connect"
                     };
                     let style = if p.sharing && !active { PRIMARY } else { MUTED_STYLE };
                     let r = styled_button(ui, label, style, vec2(ui.available_width(), 36.0), 14.0);
@@ -319,92 +338,69 @@ impl LanesApp {
                     }
                 });
             });
+        if let Some(next) = change {
+            self.ctl.set_host_prefs(&p.id, |p| *p = next);
+        }
         clicked
     }
 
-    fn session_card(&mut self, ui: &mut Ui) {
+    /// Who views whom right now, both directions, with the way to end each.
+    fn connections_card(&mut self, ui: &mut Ui) {
         let state = self.ctl.client_state().clone();
-        if state == ClientState::Idle {
+        let guests = self.ctl.guests().to_vec();
+        if state == ClientState::Idle && guests.is_empty() {
             return;
         }
-        let mut disconnect = false;
-        accent_card(ui, |ui| {
-            ui.horizontal(|ui| {
-                match &state {
-                    ClientState::Connecting { to } => {
-                        spinner(ui);
-                        ui.vertical(|ui| {
-                            ui.label(strong(format!("Connecting to {to}…"), 16.0));
-                            ui.label(muted("Setting up an encrypted connection"));
-                        });
-                    }
-                    ClientState::AwaitingApproval { to, code } => {
-                        spinner(ui);
-                        ui.vertical(|ui| {
-                            ui.label(strong(format!("Waiting for {to} to allow this PC"), 16.0));
-                            ui.label(muted(format!(
-                                "First time only: check that {to} shows this code, then press Allow there."
-                            )));
-                            ui.add_space(6.0);
-                            super::widgets::code(ui, *code);
-                        });
-                    }
-                    ClientState::Connected { host, lanes, stats } => {
-                        let (tile, _) = ui.allocate_exact_size(vec2(44.0, 44.0), egui::Sense::hover());
-                        ui.painter().rect_filled(tile, CornerRadius::same(10), ACCENT.gamma_multiply(0.18));
-                        paint_monitor(ui.painter(), tile.shrink(8.0), ACCENT_2);
-                        ui.vertical(|ui| {
-                            ui.label(strong(format!("Connected to {host}"), 16.0));
-                            let s = if stats.fps > 0.0 {
-                                format!(
-                                    "{lanes} lane{} · {:.0} fps · {:.0} ms · {:.1} Mbit/s",
-                                    if *lanes == 1 { "" } else { "s" },
-                                    stats.fps,
-                                    stats.rtt_ms,
-                                    stats.kbps / 1000.0
-                                )
-                            } else {
-                                format!("{lanes} lane{} open", if *lanes == 1 { "" } else { "s" })
-                            };
-                            ui.label(muted(s));
-                            ui.label(
-                                RichText::new("Ctrl+Alt+Shift+Q in a lane window disconnects").size(12.0).color(FAINT),
-                            );
-                        });
-                    }
-                    ClientState::Idle => {}
+        let me = if cfg!(target_os = "macos") { "This Mac" } else { "This PC" };
+        let (mut disconnect, mut stop) = (false, false);
+        card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("Connections").size(12.5).color(MUTED));
+            ui.add_space(8.0);
+            let mut first = true;
+            let mut separate = |ui: &mut Ui| {
+                if !std::mem::take(&mut first) {
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(6.0);
                 }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let label = if matches!(state, ClientState::Connected { .. }) { "Disconnect" } else { "Cancel" };
-                    disconnect = danger_button(ui, label).clicked();
-                });
-            });
+            };
+            match &state {
+                ClientState::Idle => {}
+                ClientState::Connecting { to } => {
+                    separate(ui);
+                    disconnect = connection_row(ui, me, to, ACCENT, "Connecting…", "Cancel");
+                }
+                ClientState::AwaitingApproval { to, code } => {
+                    separate(ui);
+                    disconnect =
+                        connection_row(ui, me, to, ACCENT, &format!("Waiting for {to} to allow this PC"), "Cancel");
+                    ui.add_space(6.0);
+                    ui.label(muted(format!(
+                        "First time only: check that {to} shows this code, then press Allow there."
+                    )));
+                    ui.add_space(4.0);
+                    super::widgets::code(ui, *code);
+                }
+                ClientState::Connected { host, lanes, stats } => {
+                    separate(ui);
+                    let mut detail = format!("You're viewing · {lanes} lane{}", if *lanes == 1 { "" } else { "s" });
+                    if stats.fps > 0.0 {
+                        detail += &format!(" · {:.0} fps · {:.0} ms", stats.fps, stats.rtt_ms);
+                    }
+                    disconnect = connection_row(ui, me, host, ACCENT, &detail, "Disconnect");
+                }
+            }
+            for g in &guests {
+                separate(ui);
+                let detail =
+                    format!("Viewing {} · {} lane{}", me.to_lowercase(), g.lanes, if g.lanes == 1 { "" } else { "s" });
+                stop |= connection_row(ui, &g.name, me, SUCCESS, &detail, "Stop sharing");
+            }
         });
         if disconnect {
             self.ctl.disconnect();
         }
-        ui.add_space(18.0);
-    }
-
-    fn guests_card(&mut self, ui: &mut Ui) {
-        let guests = self.ctl.guests().to_vec();
-        if guests.is_empty() {
-            return;
-        }
-        let mut stop = false;
-        card(ui, |ui| {
-            ui.horizontal(|ui| {
-                dot(ui, SUCCESS);
-                let names: Vec<String> = guests
-                    .iter()
-                    .map(|g| format!("{} ({} lane{})", g.name, g.lanes, if g.lanes == 1 { "" } else { "s" }))
-                    .collect();
-                ui.label(strong(format!("{} is viewing this PC", names.join(", ")), 15.0));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    stop = secondary_button(ui, "Stop sharing").clicked();
-                });
-            });
-        });
         if stop {
             self.ctl.set_sharing(false);
         }
@@ -687,6 +683,11 @@ impl LanesApp {
             ui.set_width(ui.available_width());
             section_title(ui, "Lanes", "Each lane shows one screen of the other PC on one of your monitors");
             ui.add_space(12.0);
+            setting_row(ui, "Lanes per connection", "For PCs without their own choice (set it on a PC's card)", |ui| {
+                if let Some(n) = segmented(ui, self.ctl.settings().desktop_count, MAX_DESKTOPS) {
+                    self.ctl.set_lanes(n);
+                }
+            });
             let active = self.ctl.settings().desktop_count as usize;
             let mut changed = None;
             let w = ((ui.available_width() - 80.0) / 4.0 - 12.0).clamp(90.0, 190.0);
@@ -758,6 +759,17 @@ impl LanesApp {
                     self.ctl.update_settings(|s| s.client.fullscreen = on);
                 }
             });
+            setting_row(
+                ui,
+                "Show the other PC's pointer",
+                "Off: only this PC's pointer, which moves without delay (the other one arrives with the picture)",
+                |ui| {
+                    let mut on = self.ctl.settings().client.show_host_cursor;
+                    if toggle(ui, &mut on).changed() {
+                        self.ctl.set_show_host_cursor(on);
+                    }
+                },
+            );
         });
     }
 
@@ -1036,21 +1048,6 @@ impl LanesApp {
     }
 }
 
-fn accent_card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
-    let r = egui::Frame::new()
-        .fill(mix(SURFACE, ACCENT, 0.07))
-        .stroke(Stroke::new(1.0, mix(BORDER, ACCENT, 0.45)))
-        .corner_radius(CornerRadius::same(RADIUS))
-        .inner_margin(Margin { left: 22, right: 18, top: 16, bottom: 16 })
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            add(ui)
-        });
-    let rect = r.response.rect;
-    let bar = egui::Rect::from_min_max(rect.min + vec2(0.0, 12.0), egui::pos2(rect.left() + 3.0, rect.bottom() - 12.0));
-    ui.painter().rect_filled(bar, CornerRadius::same(2), ACCENT_2);
-}
-
 fn notice_card(ui: &mut Ui, color: Color32, title: &str, text: &str) {
     egui::Frame::new()
         .fill(color.gamma_multiply(0.08))
@@ -1094,4 +1091,30 @@ fn open_path(path: &std::path::Path) {
         "xdg-open"
     };
     let _ = std::process::Command::new(program).arg(path).spawn();
+}
+
+/// "This PC → MacBook Pro · You're viewing · …  [Disconnect]". Returns true if the button was
+/// clicked.
+fn connection_row(ui: &mut Ui, from: &str, to: &str, color: Color32, detail: &str, button: &str) -> bool {
+    let mut clicked = false;
+    ui.horizontal(|ui| {
+        let me = |name: &str| name.starts_with("This ");
+        chip(ui, from, if me(from) { MUTED } else { color });
+        arrow(ui, color);
+        chip(ui, to, if me(to) { MUTED } else { color });
+        ui.add_space(6.0);
+        ui.label(muted(detail));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            clicked = danger_button(ui, button).clicked();
+        });
+    });
+    clicked
+}
+
+fn fps_label(fps: u32) -> String {
+    if fps == 0 { "Auto".into() } else { format!("{fps} fps") }
+}
+
+fn resolution_label(height: u32) -> String {
+    if height == 0 { "Full size".into() } else { format!("{height}p") }
 }
