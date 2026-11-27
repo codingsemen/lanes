@@ -111,15 +111,31 @@ pub async fn run(
                 Err(e) => return sink.on_notice(&format!("desktop {desktop}: {e:#}")),
             };
             logging::info(format!("lane {desktop}: decoding {} with {}", codec.name(), dec.name()));
+            let mut failures = 0;
             for unit in rx {
                 let t = Instant::now();
                 match dec.decode(&unit.data) {
                     Ok(Some(frame)) => {
+                        failures = 0;
                         decode_us.store(t.elapsed().as_micros() as u64, Ordering::Relaxed);
                         sink.on_frame(desktop, frame);
                     }
                     Ok(None) => {}
-                    Err(_) => flag.store(true, Ordering::Relaxed),
+                    Err(e) => {
+                        flag.store(true, Ordering::Relaxed);
+                        failures += 1;
+                        // A hardware decoder that keeps failing: openh264 instead (H.264 only).
+                        if failures == 5
+                            && factory.is_some()
+                            && let Ok(soft) = software_decoder(codec)
+                        {
+                            logging::warn(format!(
+                                "lane {desktop}: {} keeps failing ({e:#}); using openh264",
+                                dec.name()
+                            ));
+                            dec = soft;
+                        }
+                    }
                 }
             }
         })?);
