@@ -33,6 +33,9 @@ New ideas go to **Backlog**.
       "Reset and ask again" for entries from older builds
 - [x] Firewall check with "Allow Lanes…"; discovery answers PCs directly when broadcasts only
       get through one way; `lanes diagnose` shows firewall and network
+- [x] Download page (back, without the invite dialog): PowerShell and Terminal one-liners that
+      install without SmartScreen/Gatekeeper blocks; Windows PCs hand out the Mac app
+- [x] Several installed copies ("Lanes 2.app") detected, others moved to the Bin
 - [ ] **Validate on the M2 Pro**: discovery both ways (Local Network prompt, firewall), pairing,
       picture, mouse, keyboard (German layout: ^ and < keys may be swapped on ISO Macs), 1 lane
 - [ ] Fix whatever that run shows

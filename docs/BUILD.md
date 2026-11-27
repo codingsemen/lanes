@@ -66,6 +66,9 @@ echo '{"host":{"port":47810,"name":"Studio-PC"}}' > /tmp/b/settings.json
 LANES_HOME=/tmp/b cargo run --release -- host --synthetic --accept-new  # a second "PC"
 ```
 
+Each instance serves its download page too (TCP, the host port or the next free one); `host` prints
+the address. Put a `Lanes-macOS.zip` next to the binary to see the Mac offer.
+
 
 Icons: `python3 tools/make_icons.py` regenerates `crates/lanes/assets/` (needs Pillow).
 
