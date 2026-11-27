@@ -438,9 +438,15 @@ fn stream_loop(
     let mut packetizer = Packetizer::new(req.desktop, DEFAULT_FEC_GROUP);
     let mut last = None;
     let mut next_tick = Instant::now();
-    let (mut frames, mut bytes, mut window) = (0u32, 0usize, Instant::now());
+    let (mut frames, mut bytes, mut window, mut encode_time) = (0u32, 0usize, Instant::now(), Duration::ZERO);
 
     while !stop.load(Ordering::Relaxed) && conn.close_reason().is_none() {
+        // Pace first, then take the newest frame and encode it right away (waiting after taking
+        // it would show the other PC a frame that is up to one interval old).
+        let now = Instant::now();
+        if now < next_tick {
+            std::thread::sleep(next_tick - now);
+        }
         let captured = capturer.capture(interval)?;
         let force_key = keyframe_wanted.swap(false, Ordering::Relaxed);
         if let Some(f) = captured {
@@ -449,14 +455,12 @@ fn stream_loop(
             continue; // screen unchanged: send nothing
         }
         let Some(frame) = last.as_ref() else { continue };
+        next_tick = next_tick.max(Instant::now()) + interval;
 
-        let now = Instant::now();
-        if now < next_tick {
-            std::thread::sleep(next_tick - now);
-        }
-        next_tick = next_tick.max(now) + interval;
-
-        let Some(unit) = encoder.encode(frame, force_key)? else { continue };
+        let started = Instant::now();
+        let unit = encoder.encode(frame, force_key)?;
+        encode_time += started.elapsed();
+        let Some(unit) = unit else { continue };
         let max = conn.max_datagram_size().context("peer does not accept datagrams")?;
         for dg in packetizer.packetize(&unit.data, unit.keyframe, max)? {
             if conn.send_datagram(Bytes::from(dg)).is_err() {
@@ -468,12 +472,13 @@ fn stream_loop(
         if window.elapsed() >= Duration::from_secs(5) {
             let secs = window.elapsed().as_secs_f32();
             logging::info(format!(
-                "desktop {}: {:.0} fps, {:.1} Mbit/s",
+                "desktop {}: {:.0} fps, {:.1} Mbit/s, encode {:.1} ms ({w}x{h})",
                 req.desktop,
                 frames as f32 / secs,
-                bytes as f32 * 8.0 / secs / 1e6
+                bytes as f32 * 8.0 / secs / 1e6,
+                encode_time.as_secs_f32() * 1000.0 / frames.max(1) as f32
             ));
-            (frames, bytes, window) = (0, 0, Instant::now());
+            (frames, bytes, window, encode_time) = (0, 0, Instant::now(), Duration::ZERO);
         }
     }
     Ok(())
