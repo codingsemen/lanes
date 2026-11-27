@@ -58,12 +58,16 @@ pub async fn run(
     let host_fp = trust::peer_fingerprint(&conn)?;
 
     let (mut send, mut recv) = conn.open_bi().await?;
+    // Tags this session's video (an earlier session over the same connection may still have
+    // datagrams on the way).
+    let stream_tag = (now_us() as u16) | 1;
     write_msg(
         &mut send,
         &ClientMsg::Hello(Hello {
             protocol: PROTOCOL_VERSION,
             client_name: cfg.client_name.clone(),
             desktops: cfg.desktops.clone(),
+            stream_tag,
         }),
     )
     .await?;
@@ -110,7 +114,7 @@ pub async fn run(
         })?);
     }
     let mut reassemblers: HashMap<u8, Reassembler> =
-        welcome.desktops.iter().map(|d| (d.desktop, Reassembler::new())).collect();
+        welcome.desktops.iter().map(|d| (d.desktop, Reassembler::new().with_stream(stream_tag))).collect();
 
     // Control messages are read by their own task: `read_msg` is not cancel-safe, and the select
     // loop below wakes for every video datagram.

@@ -6,7 +6,11 @@
 //! is declared lost, and decoding pauses until the next keyframe (which it requests).
 //!
 //! Datagram header (20 bytes, little endian):
-//! `magic u8 | desktop u8 | frame_id u32 | flags u8 | k u8 | index u16 | n u16 | p u16 | len u32 | reserved u16`
+//! `magic u8 | desktop u8 | frame_id u32 | flags u8 | k u8 | index u16 | n u16 | p u16 | len u32 | stream u16`
+//!
+//! `stream` tags one session's video: several sessions can run one after another over the same
+//! connection, and late datagrams of an earlier one (with higher frame ids) must not be taken
+//! for this one's.
 
 use std::collections::BTreeMap;
 
@@ -47,6 +51,7 @@ struct Header {
     n: u16,
     p: u16,
     len: u32,
+    stream: u16,
 }
 
 impl Header {
@@ -60,7 +65,7 @@ impl Header {
         out.extend_from_slice(&self.n.to_le_bytes());
         out.extend_from_slice(&self.p.to_le_bytes());
         out.extend_from_slice(&self.len.to_le_bytes());
-        out.extend_from_slice(&[0, 0]);
+        out.extend_from_slice(&self.stream.to_le_bytes());
     }
 
     fn read(d: &[u8]) -> Result<Self, VideoError> {
@@ -82,6 +87,7 @@ impl Header {
             n: u16_at(10),
             p: u16_at(12),
             len: u32_at(14),
+            stream: u16_at(18),
         };
         let payload = d.len() - HEADER_LEN;
         if h.n == 0 || h.p == 0 {
@@ -115,12 +121,19 @@ pub struct Packetizer {
     desktop: u8,
     next_frame_id: u32,
     fec_group: u8,
+    stream: u16,
 }
 
 impl Packetizer {
     /// `fec_group` = data chunks per parity chunk; 0 disables FEC.
     pub fn new(desktop: u8, fec_group: u8) -> Self {
-        Self { desktop, next_frame_id: 1, fec_group }
+        Self { desktop, next_frame_id: 1, fec_group, stream: 0 }
+    }
+
+    /// Tags the datagrams with the session's stream id (see the module docs).
+    pub fn with_stream(mut self, stream: u16) -> Self {
+        self.stream = stream;
+        self
     }
 
     /// Splits one encoded frame into datagrams no larger than `max_datagram` bytes.
@@ -149,6 +162,7 @@ impl Packetizer {
             n: n as u16,
             p: p as u16,
             len: data.len() as u32,
+            stream: self.stream,
         };
 
         let k = self.fec_group as usize;
@@ -238,6 +252,7 @@ pub struct Reassembler {
     waiting_for_key: bool,
     key_request: bool,
     stats: ReassemblyStats,
+    stream: u16,
 }
 
 impl Default for Reassembler {
@@ -255,7 +270,14 @@ impl Reassembler {
             waiting_for_key: true,
             key_request: false,
             stats: ReassemblyStats::default(),
+            stream: 0,
         }
+    }
+
+    /// Takes only datagrams with this stream id (others belong to an earlier session).
+    pub fn with_stream(mut self, stream: u16) -> Self {
+        self.stream = stream;
+        self
     }
 
     pub fn stats(&self) -> ReassemblyStats {
@@ -275,6 +297,9 @@ impl Reassembler {
 
     pub fn push(&mut self, datagram: &[u8]) -> Result<Option<EncodedFrame>, VideoError> {
         let h = Header::read(datagram)?;
+        if h.stream != self.stream {
+            return Ok(None); // an earlier session's late datagram
+        }
         if h.frame_id <= self.last_out {
             return Ok(None); // late or duplicate
         }
@@ -480,5 +505,21 @@ mod tests {
             dgs.remove(0);
             assert_eq!(deliver(&mut r, &dgs)[0].data, data, "len {len}");
         }
+    }
+
+    #[test]
+    fn late_datagrams_of_an_earlier_session_are_ignored() {
+        // The earlier session got far (high frame ids); its late datagrams arrive first.
+        let mut old = Packetizer::new(1, 4).with_stream(7);
+        for _ in 0..500 {
+            old.packetize(&frame(100, 0), false, 300).unwrap();
+        }
+        let late = old.packetize(&frame(900, 1), true, 300).unwrap();
+        let mut r = Reassembler::new().with_stream(8);
+        assert!(deliver(&mut r, &late).is_empty(), "not this session's");
+        let mut new = Packetizer::new(1, 4).with_stream(8);
+        let got = deliver(&mut r, &new.packetize(&frame(900, 2), true, 300).unwrap());
+        assert_eq!(got.len(), 1, "the new session's first frame still comes through");
+        assert_eq!(got[0].data, frame(900, 2));
     }
 }

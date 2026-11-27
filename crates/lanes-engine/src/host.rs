@@ -330,11 +330,11 @@ async fn session_on(
         key_flags.insert(req.desktop, flag.clone());
         displays.insert(req.desktop, req.source_display);
         let (conn, stop, platform, stats) = (conn.clone(), stop.clone(), platform.clone(), stats_tx.clone());
-        threads.push(
-            std::thread::Builder::new()
-                .name(format!("stream-{}", req.desktop))
-                .spawn(move || stream_desktop(conn, cap, platform, req, flag, stop, stats))?,
-        );
+        let tag = hello.stream_tag;
+        threads.push(std::thread::Builder::new().name(format!("stream-{}", req.desktop)).spawn(move || {
+            let lane = Lane { req, stream_tag: tag, keyframe_wanted: flag, stop, stats };
+            stream_desktop(conn, cap, platform, lane)
+        })?);
     }
     drop(stats_tx);
 
@@ -436,18 +436,24 @@ async fn pair(
     Ok(None)
 }
 
-/// Capture → encode → packetize → send, paced to the requested fps.
+/// What one streaming thread works with.
+struct Lane {
+    req: DesktopRequest,
+    stream_tag: u16,
+    keyframe_wanted: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    stats: mpsc::UnboundedSender<StreamStats>,
+}
+
+/// Capture → encode → packetize → send, as frames arrive (at most the requested fps).
 fn stream_desktop(
     conn: quinn::Connection,
     mut capturer: Box<dyn Capturer>,
     platform: Arc<dyn HostPlatform>,
-    req: DesktopRequest,
-    keyframe_wanted: Arc<AtomicBool>,
-    stop: Arc<AtomicBool>,
-    stats: mpsc::UnboundedSender<StreamStats>,
+    lane: Lane,
 ) {
-    if let Err(e) = stream_loop(&conn, capturer.as_mut(), platform.as_ref(), &req, &keyframe_wanted, &stop, &stats) {
-        logging::error(format!("desktop {}: {e:#}", req.desktop));
+    if let Err(e) = stream_loop(&conn, capturer.as_mut(), platform.as_ref(), &lane) {
+        logging::error(format!("desktop {}: {e:#}", lane.req.desktop));
     }
 }
 
@@ -455,28 +461,25 @@ fn stream_loop(
     conn: &quinn::Connection,
     capturer: &mut dyn Capturer,
     platform: &dyn HostPlatform,
-    req: &DesktopRequest,
-    keyframe_wanted: &AtomicBool,
-    stop: &AtomicBool,
-    stats: &mpsc::UnboundedSender<StreamStats>,
+    lane: &Lane,
 ) -> Result<()> {
+    let Lane { req, stream_tag, keyframe_wanted, stop, stats } = lane;
+    let stream_tag = *stream_tag;
     let (w, h) = capturer.size();
     let fps = req.fps.clamp(1, 240);
     let interval = Duration::from_secs_f64(1.0 / fps as f64);
     let mut encoder = platform.encoder(w, h, fps, req.bitrate_kbps)?;
     logging::info(format!("desktop {}: {w}x{h} at up to {fps} fps with {}", req.desktop, encoder.name()));
-    let mut packetizer = Packetizer::new(req.desktop, DEFAULT_FEC_GROUP);
+    let mut packetizer = Packetizer::new(req.desktop, DEFAULT_FEC_GROUP).with_stream(stream_tag);
     let mut last = None;
-    let mut next_tick = Instant::now();
+    // Frames are encoded the moment they arrive; only a frame that comes sooner than the
+    // requested rate allows waits (the capture is capped to that rate, so that's rare), and then
+    // the newest one is taken after the wait.
+    let min_gap = interval.mul_f32(0.85);
+    let mut last_sent: Option<Instant> = None;
     let (mut frames, mut bytes, mut window, mut encode_time) = (0u32, 0usize, Instant::now(), Duration::ZERO);
 
     while !stop.load(Ordering::Relaxed) && conn.close_reason().is_none() {
-        // Pace first, then take the newest frame and encode it right away (waiting after taking
-        // it would show the other PC a frame that is up to one interval old).
-        let now = Instant::now();
-        if now < next_tick {
-            std::thread::sleep(next_tick - now);
-        }
         let captured = capturer.capture(interval)?;
         let force_key = keyframe_wanted.swap(false, Ordering::Relaxed);
         if let Some(f) = captured {
@@ -484,8 +487,14 @@ fn stream_loop(
         } else if !force_key {
             continue; // screen unchanged: send nothing
         }
+        if let Some(early) = last_sent.map(|t| t + min_gap).filter(|t| *t > Instant::now()) {
+            std::thread::sleep(early - Instant::now());
+            if let Some(newer) = capturer.capture(Duration::ZERO)? {
+                last = Some(newer);
+            }
+        }
         let Some(frame) = last.as_ref() else { continue };
-        next_tick = next_tick.max(Instant::now()) + interval;
+        last_sent = Some(Instant::now());
 
         let started = Instant::now();
         let unit = encoder.encode(frame, force_key)?;

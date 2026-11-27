@@ -3,7 +3,7 @@
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u16 = 3;
+pub const PROTOCOL_VERSION: u16 = 4;
 /// Upper bound for one control message; protects against garbage lengths.
 pub const MAX_MESSAGE: usize = 64 * 1024;
 
@@ -25,6 +25,8 @@ pub struct Hello {
     pub protocol: u16,
     pub client_name: String,
     pub desktops: Vec<DesktopRequest>,
+    /// Tags this session's video datagrams (`video::Packetizer::with_stream`).
+    pub stream_tag: u16,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -190,6 +192,7 @@ mod tests {
                 max_height: 1080,
                 show_cursor: false,
             }],
+            stream_tag: 7,
         }));
         round_trip(ClientMsg::Input(InputEvent::MouseMove { desktop: 2, x: 65535, y: 0 }));
         round_trip(ClientMsg::Input(InputEvent::Key { scancode: 0x1D, extended: true, down: false }));
