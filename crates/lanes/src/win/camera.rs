@@ -17,8 +17,6 @@ use windows::Win32::Media::MediaFoundation::{
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
 use windows::core::{Interface, PWSTR};
 
-/// Largest size picked (the stream is a webcam picture, not a screen).
-const MAX: (u32, u32) = (1280, 720);
 const STREAM: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 
 pub struct Camera {
@@ -32,8 +30,9 @@ pub struct Camera {
 unsafe impl Send for Camera {}
 
 impl Camera {
-    /// Opens the camera named `wanted` (None or not found: the first one).
-    pub fn open(wanted: Option<&str>) -> Result<Self> {
+    /// Opens the camera named `wanted` (None or not found: the first one) at its largest
+    /// picture up to `max_height` (16:9 wide at most).
+    pub fn open(wanted: Option<&str>, max_height: u32) -> Result<Self> {
         // SAFETY: COM/MF initialization for this thread; every call gets valid arguments and
         // the device list is freed with CoTaskMemFree.
         unsafe {
@@ -61,7 +60,8 @@ impl Camera {
             rattrs.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?;
             let reader = MFCreateSourceReaderFromMediaSource(&source, &rattrs)?;
             // The camera's own format closest to MAX, then BGRA of that size.
-            let native = best_native_type(&reader)?;
+            let max_height = max_height.clamp(360, 2160);
+            let native = best_native_type(&reader, (max_height * 16 / 9, max_height))?;
             reader.SetCurrentMediaType(STREAM, None, &native).context("camera format")?;
             let packed = native.GetUINT64(&MF_MT_FRAME_SIZE)?;
             let size = ((packed >> 32) as u32, packed as u32);
@@ -160,11 +160,11 @@ unsafe fn video_devices() -> Result<Vec<IMFActivate>> {
     }
 }
 
-/// The camera's format with the largest picture up to `MAX` at 25 fps or more (else the first).
+/// The camera's format with the largest picture up to `max` at 25 fps or more (else the first).
 ///
 /// # Safety
 /// `reader` must be valid on this thread.
-unsafe fn best_native_type(reader: &IMFSourceReader) -> Result<IMFMediaType> {
+unsafe fn best_native_type(reader: &IMFSourceReader, max: (u32, u32)) -> Result<IMFMediaType> {
     let mut best: Option<(u64, IMFMediaType)> = None;
     let mut first = None;
     for i in 0.. {
@@ -178,7 +178,7 @@ unsafe fn best_native_type(reader: &IMFSourceReader) -> Result<IMFMediaType> {
         if first.is_none() {
             first = Some(t.clone());
         }
-        if w == 0 || w > MAX.0 || h > MAX.1 || fps < 24.5 {
+        if w == 0 || w > max.0 || h > max.1 || fps < 24.5 {
             continue;
         }
         let area = w as u64 * h as u64;

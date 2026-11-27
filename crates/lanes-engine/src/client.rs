@@ -43,9 +43,13 @@ pub struct ClientConfig {
 pub type MicSource = Arc<dyn Fn() -> Result<Box<dyn AudioSource>> + Send + Sync>;
 pub type CameraSource = Arc<dyn Fn() -> Result<Box<dyn Capturer>> + Send + Sync>;
 
-/// The camera's frame rate and bit rate.
+/// The camera's frame rate.
 const CAMERA_FPS: u32 = 30;
-const CAMERA_KBPS: u32 = 3000;
+
+/// Bit rate for a camera picture: 3 Mbit/s at 720p, more for bigger ones.
+fn camera_kbps(w: u32, h: u32) -> u32 {
+    ((w as u64 * h as u64 * 3000 / (1280 * 720)) as u32).clamp(1500, 20_000)
+}
 
 pub type StandbyLookup = Arc<dyn Fn() -> Option<quinn::Connection> + Send + Sync>;
 
@@ -333,7 +337,7 @@ pub async fn run(
 fn send_camera(conn: &quinn::Connection, mut camera: Box<dyn Capturer>, tag: u16, stop: &AtomicBool) -> Result<()> {
     use lanes_proto::video::{CAMERA, DEFAULT_FEC_GROUP, Packetizer};
     let (w, h) = camera.size();
-    let mut encoder = H264Encoder::new(w & !1, h & !1, CAMERA_FPS, CAMERA_KBPS)?;
+    let mut encoder = H264Encoder::new(w & !1, h & !1, CAMERA_FPS, camera_kbps(w, h))?;
     let mut packetizer = Packetizer::new(CAMERA, DEFAULT_FEC_GROUP).with_stream(tag);
     logging::info(format!("camera: sending {w}x{h} with {}", encoder.name()));
     let mut n = 0u32;

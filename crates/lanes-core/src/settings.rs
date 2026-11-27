@@ -203,6 +203,8 @@ pub struct ClientSettings {
     pub mic_device: String,
     /// Which camera to send (its name; empty: the first one).
     pub camera_device: String,
+    /// Largest camera picture height sent (720, 1080, 2160); the camera's nearest size below.
+    pub camera_height: u32,
     pub decoder: DecoderPref,
     pub pacing: Pacing,
 }
@@ -246,6 +248,7 @@ impl Default for ClientSettings {
             camera: false,
             mic_device: String::new(),
             camera_device: String::new(),
+            camera_height: 1080,
             decoder: DecoderPref::Auto,
             pacing: Pacing::LowestLatency,
         }

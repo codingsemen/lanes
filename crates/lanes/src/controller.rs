@@ -610,7 +610,7 @@ impl Controller {
                 .settings
                 .client
                 .camera
-                .then(|| camera_source(self.settings.client.camera_device.clone()))
+                .then(|| camera_source(self.settings.client.camera_device.clone(), self.settings.client.camera_height))
                 .flatten(),
             via: expected.map(|fp| {
                 let (from, out) = (self.standby.clone(), self.standby_out.clone());
@@ -1120,16 +1120,17 @@ fn install_update(file: &std::path::Path) -> anyhow::Result<String> {
 }
 
 /// Opens this PC's camera for a session.
-fn camera_source(device: String) -> Option<lanes_engine::client::CameraSource> {
+fn camera_source(device: String, max_height: u32) -> Option<lanes_engine::client::CameraSource> {
     #[cfg(windows)]
     {
         Some(Arc::new(move || {
-            Ok(Box::new(crate::win::camera::Camera::open(Some(&device))?) as Box<dyn lanes_engine::media::Capturer>)
+            Ok(Box::new(crate::win::camera::Camera::open(Some(&device), max_height)?)
+                as Box<dyn lanes_engine::media::Capturer>)
         }))
     }
     #[cfg(not(windows))]
     {
-        let _ = device;
+        let _ = (device, max_height);
         None
     }
 }

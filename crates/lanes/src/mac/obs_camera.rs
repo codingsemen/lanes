@@ -217,9 +217,18 @@ pub fn running(device: u32) -> (bool, bool) {
     (get(RUNNING_SOMEWHERE), get(RUNNING_HERE))
 }
 
+/// The same for a stream (the camera's picture stream that apps read is the first one), where
+/// the property exists: None otherwise.
+fn stream_running(stream: u32) -> Option<(bool, bool)> {
+    let get = |sel| property::<u32>(stream, sel).first().map(|&v| v != 0);
+    Some((get(RUNNING_SOMEWHERE)?, get(RUNNING_HERE).unwrap_or(false)))
+}
+
 pub struct ObsCamera {
     device: u32,
     stream: u32,
+    /// The stream apps read (for finding out whether one does).
+    source: Option<u32>,
     /// When the device's state was logged last.
     logged: std::time::Instant,
     queue: Ref,
@@ -263,7 +272,8 @@ impl ObsCamera {
             lanes_core::logging::info(format!(
                 "camera: OBS Virtual Camera before feeding: running somewhere {somewhere}, here {here}"
             ));
-            let camera = Self { device, stream, logged: std::time::Instant::now(), queue, format, pool };
+            let source = property::<u32>(device, DEVICE_STREAMS).first().copied();
+            let camera = Self { device, stream, source, logged: std::time::Instant::now(), queue, format, pool };
             if format.is_null() || pool.is_null() {
                 bail!("can't make pictures for it");
             }
@@ -333,8 +343,10 @@ impl VideoSink for ObsCamera {
             // SAFETY: plain queue reads.
             let (count, capacity) =
                 unsafe { (CMSimpleQueueGetCount(self.queue), CMSimpleQueueGetCapacity(self.queue)) };
+            let source = self.source.map(|s| (s, stream_running(s)));
             lanes_core::logging::info(format!(
-                "camera: OBS Virtual Camera running somewhere {somewhere}, here {here}, queue {count}/{capacity}"
+                "camera: OBS Virtual Camera running somewhere {somewhere}, here {here}, queue {count}/{capacity}; \
+                 apps' stream {source:?}"
             ));
         }
         // SAFETY: the pixel buffer is locked while written; the scale reads `frame.data`

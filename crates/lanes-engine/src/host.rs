@@ -100,13 +100,7 @@ pub async fn serve(
     let cfg = Arc::new(cfg);
     let current: Arc<Mutex<Option<quinn::Connection>>> = Arc::default();
     if cfg.standby_to.is_some() {
-        tokio::spawn(standby_dialer(
-            endpoint.clone(),
-            cfg.clone(),
-            platform.clone(),
-            current.clone(),
-            shutdown.clone(),
-        ));
+        tokio::spawn(standby_dialer(cfg.clone(), platform.clone(), current.clone(), shutdown.clone()));
     }
 
     loop {
@@ -178,7 +172,6 @@ async fn keep_standby(
 /// Keeps a standby connection open to every PC in `standby_to` and serves the sessions they
 /// start over it, one after another.
 async fn standby_dialer(
-    endpoint: quinn::Endpoint,
     cfg: Arc<HostConfig>,
     platform: Arc<dyn HostPlatform>,
     current: Arc<Mutex<Option<quinn::Connection>>>,
@@ -187,11 +180,32 @@ async fn standby_dialer(
     let Some(targets) = cfg.standby_to.clone() else { return };
     let links: StandbyRegistry = cfg.standby_out.clone().unwrap_or_default();
     let dialing: Arc<Mutex<std::collections::HashSet<Fingerprint>>> = Arc::default();
+    // Dialed from a port of its own (not the host's): after Lanes restarts, the same addresses
+    // and ports again would meet whatever a VPN's filter still remembers of the old process
+    // (Citrix let nothing through for a minute). Failing dials move to a fresh port.
+    let new_endpoint = || -> Result<quinn::Endpoint> {
+        let bind: SocketAddr = "0.0.0.0:0".parse().expect("valid");
+        let socket = crate::lan::udp_socket(bind, cfg.pin_to_lan)?;
+        socket.bind(&bind.into())?;
+        Ok(quinn::Endpoint::new(quinn::EndpointConfig::default(), None, socket.into(), Arc::new(quinn::TokioRuntime))?)
+    };
+    let mut endpoint = match new_endpoint() {
+        Ok(e) => e,
+        Err(e) => return logging::warn(format!("standby connections: {e:#}")),
+    };
+    let failures = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let mut tick = tokio::time::interval(STANDBY_EVERY);
     loop {
         tokio::select! {
             _ = tick.tick() => {}
             _ = shutdown.changed() => if *shutdown.borrow() { break },
+        }
+        if failures.load(Ordering::Relaxed) >= 2 {
+            failures.store(0, Ordering::Relaxed);
+            match new_endpoint() {
+                Ok(e) => endpoint = e,
+                Err(e) => logging::warn(format!("standby connections: {e:#}")),
+            }
         }
         let wanted = targets.borrow().clone();
         links.lock().expect("lock").retain(|fp, c| c.close_reason().is_none() && wanted.iter().any(|(_, w)| w == fp));
@@ -203,7 +217,7 @@ async fn standby_dialer(
                 continue;
             }
             let (endpoint, cfg, platform, current) = (endpoint.clone(), cfg.clone(), platform.clone(), current.clone());
-            let (links, dialing) = (links.clone(), dialing.clone());
+            let (links, dialing, failures) = (links.clone(), dialing.clone(), failures.clone());
             tokio::spawn(async move {
                 let link = async {
                     let client = net::client_config_for(&cfg.identity, Some(fp), net::ALPN_STANDBY)?;
@@ -213,8 +227,12 @@ async fn standby_dialer(
                 .await;
                 dialing.lock().expect("lock").remove(&fp);
                 let conn = match link {
-                    Ok(c) => c,
+                    Ok(c) => {
+                        failures.store(0, Ordering::Relaxed);
+                        c
+                    }
                     Err(e) => {
+                        failures.fetch_add(1, Ordering::Relaxed);
                         // Not reachable or not listening: next round. Logged every 10 s at most.
                         static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
                         let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());

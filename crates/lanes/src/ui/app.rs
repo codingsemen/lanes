@@ -1160,13 +1160,33 @@ impl LanesApp {
                 );
             }
             #[cfg(windows)]
-            setting_row(ui, "Camera", "The one that's sent (up to 1280×720)", |ui| {
+            setting_row(ui, "Camera", "The one that's sent, and its largest picture", |ui| {
                 let current = self.ctl.settings().client.camera_device.clone();
+                let height = self.ctl.settings().client.camera_height;
                 let default = cameras.first().cloned().unwrap_or_else(|| "none found".into());
                 let label = if self.camera_test.running() { "Stop" } else { "Preview" };
                 if secondary_button(ui, label).on_hover_text("A live picture for 20 seconds").clicked() {
-                    self.camera_test.toggle(current.clone(), ui.ctx());
+                    self.camera_test.toggle(current.clone(), height, ui.ctx());
                 }
+                let size_label = |h: u32| match h {
+                    2160 => "4K",
+                    1080 => "1080p",
+                    _ => "720p",
+                };
+                combo(ui, "camera-size", 70.0, size_label(height), |ui| {
+                    for (h, hint) in [
+                        (720, "Light on both PCs"),
+                        (1080, "What OBS Virtual Camera shows"),
+                        (
+                            2160,
+                            "Heavy: encoded in software here, decoded in software on the Mac; OBS Virtual Camera shows 1080p",
+                        ),
+                    ] {
+                        if ui.selectable_label(height == h, size_label(h)).on_hover_text(hint).clicked() {
+                            self.ctl.update_settings(|s| s.client.camera_height = h);
+                        }
+                    }
+                });
                 if let Some(n) = device_combo(ui, "camera-device", &current, &default, &cameras) {
                     self.ctl.update_settings(|s| s.client.camera_device = n);
                 }

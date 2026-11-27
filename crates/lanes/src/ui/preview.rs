@@ -88,7 +88,7 @@ impl CameraTest {
         self.error.lock().expect("lock").clone()
     }
 
-    pub fn toggle(&mut self, device: String, ctx: &egui::Context) {
+    pub fn toggle(&mut self, device: String, max_height: u32, ctx: &egui::Context) {
         if let Some(r) = self.running.take() {
             r.store(false, Ordering::Relaxed);
             return;
@@ -98,7 +98,7 @@ impl CameraTest {
         let (frame, error, ctx) = (self.frame.clone(), self.error.clone(), ctx.clone());
         *error.lock().expect("lock") = None;
         std::thread::spawn(move || {
-            let mut camera = match crate::win::camera::Camera::open(Some(&device)) {
+            let mut camera = match crate::win::camera::Camera::open(Some(&device), max_height) {
                 Ok(c) => c,
                 Err(e) => {
                     *error.lock().expect("lock") = Some(format!("{e:#}"));
