@@ -36,6 +36,8 @@ New ideas go to **Backlog**.
 - [x] Download page (back, without the invite dialog): PowerShell and Terminal one-liners that
       install without SmartScreen/Gatekeeper blocks; Windows PCs hand out the Mac app
 - [x] Several installed copies ("Lanes 2.app") detected, others moved to the Bin
+- [x] Sockets pinned to the LAN adapter on macOS (VPN routes can't take Lanes' replies);
+      Check this Mac shows the route and compares pinned vs. unpinned
 - [ ] **Validate on the M2 Pro**: discovery both ways (Local Network prompt, firewall), pairing,
       picture, mouse, keyboard (German layout: ^ and < keys may be swapped on ISO Macs), 1 lane
 - [ ] Fix whatever that run shows
