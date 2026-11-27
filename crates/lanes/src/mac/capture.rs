@@ -65,6 +65,10 @@ impl HostPlatform for MacPlatform {
         Ok(Box::new(super::blackhole::BlackHoleMic::open()?))
     }
 
+    fn camera(&self, from: &str) -> Result<Box<dyn lanes_engine::media::VideoSink>> {
+        Ok(Box::new(super::camera::NdiCamera::open(from)?))
+    }
+
     /// VideoToolbox (the Mac's media engine) unless software is asked for; if it can't do the
     /// codec, H.264; if it can't start at all, openh264.
     fn encoder(&self, spec: EncoderSpec) -> Result<Box<dyn VideoEncoder>> {

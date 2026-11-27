@@ -1,7 +1,8 @@
 //! Client side: connect, authenticate, receive and decode desktops, send input.
 
 use crate::codec::{DecoderFactory, software_decoder};
-use crate::media::{AudioSource, FrameSink, SessionStats};
+use crate::codec::{H264Encoder, VideoEncoder};
+use crate::media::{AudioSource, Capturer, FrameSink, SessionStats};
 use crate::net::{self, now_us, read_msg, write_msg};
 use crate::trust::{self, Fingerprint, Identity, TrustStore};
 use crate::{DesktopRequest, InputEvent};
@@ -35,9 +36,16 @@ pub struct ClientConfig {
     pub decoders: Option<DecoderFactory>,
     /// Opens this PC's microphone, to send it to the host; `None`: don't.
     pub mic: Option<MicSource>,
+    /// Opens this PC's camera, to send it to the host; `None`: don't.
+    pub camera: Option<CameraSource>,
 }
 
 pub type MicSource = Arc<dyn Fn() -> Result<Box<dyn AudioSource>> + Send + Sync>;
+pub type CameraSource = Arc<dyn Fn() -> Result<Box<dyn Capturer>> + Send + Sync>;
+
+/// The camera's frame rate and bit rate.
+const CAMERA_FPS: u32 = 30;
+const CAMERA_KBPS: u32 = 3000;
 
 pub type StandbyLookup = Arc<dyn Fn() -> Option<quinn::Connection> + Send + Sync>;
 
@@ -78,6 +86,7 @@ pub async fn run(
             stream_tag,
             audio: cfg.audio,
             mic: cfg.mic.is_some(),
+            camera: cfg.camera.is_some(),
         }),
     )
     .await?;
@@ -153,6 +162,16 @@ pub async fn run(
         threads.push(std::thread::Builder::new().name("mic-send".into()).spawn(move || match make() {
             Ok(source) => crate::host::send_audio(&conn, source, stream_tag, &stop),
             Err(e) => sink.on_notice(&format!("{e:#}")),
+        })?);
+    }
+    if let Some(make) = cfg.camera.clone() {
+        let (conn, stop, sink) = (conn.clone(), mic_stop.clone(), sink.clone());
+        threads.push(std::thread::Builder::new().name("camera-send".into()).spawn(move || {
+            let sent = make().and_then(|camera| send_camera(&conn, camera, stream_tag, &stop));
+            if let Err(e) = sent {
+                logging::warn(format!("camera: {e:#}"));
+                sink.on_notice(&format!("Camera: {e:#}"));
+            }
         })?);
     }
     let mut reassemblers: HashMap<u8, Reassembler> =
@@ -307,6 +326,29 @@ pub async fn run(
         endpoint.wait_idle().await;
     }
     Ok(ended)
+}
+
+/// Camera → H.264 → datagrams (`video::CAMERA`), until `stop` or the connection ends. A keyframe
+/// every second: the host has no way to ask for one, and a lost picture heals within a second.
+fn send_camera(conn: &quinn::Connection, mut camera: Box<dyn Capturer>, tag: u16, stop: &AtomicBool) -> Result<()> {
+    use lanes_proto::video::{CAMERA, DEFAULT_FEC_GROUP, Packetizer};
+    let (w, h) = camera.size();
+    let mut encoder = H264Encoder::new(w & !1, h & !1, CAMERA_FPS, CAMERA_KBPS)?;
+    let mut packetizer = Packetizer::new(CAMERA, DEFAULT_FEC_GROUP).with_stream(tag);
+    logging::info(format!("camera: sending {w}x{h} with {}", encoder.name()));
+    let mut n = 0u32;
+    while !stop.load(Ordering::Relaxed) && conn.close_reason().is_none() {
+        let Some(frame) = camera.capture(Duration::from_millis(200))? else { continue };
+        let Some(unit) = encoder.encode(&frame, n.is_multiple_of(CAMERA_FPS))? else { continue };
+        n = n.wrapping_add(1);
+        let max = conn.max_datagram_size().context("the host doesn't accept datagrams")?;
+        for dg in packetizer.packetize(&unit.data, unit.keyframe, max)? {
+            if conn.send_datagram(bytes::Bytes::from(dg)).is_err() {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A connection to the host: a standby connection if there is one, else directly, while also

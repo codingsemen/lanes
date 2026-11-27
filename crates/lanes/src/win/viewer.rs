@@ -72,6 +72,7 @@ struct MenuState {
     show_cursor: bool,
     sound: bool,
     mic: bool,
+    camera: bool,
     virtual_screens: VirtualScreens,
     encoder: EncoderPref,
     codec: CodecPref,
@@ -298,6 +299,7 @@ impl LaneSession {
             show_cursor: settings.client.show_host_cursor,
             sound: settings.client.sound,
             mic: settings.client.mic,
+            camera: settings.client.camera,
             virtual_screens: prefs.virtual_screens,
             encoder: prefs.encoder,
             codec: prefs.codec,
@@ -1256,6 +1258,7 @@ fn panel_layout(shared: &Shared, button: Rect, area: Rect, fullscreen: bool) -> 
     for (label, on, action) in [
         ("Sound", m.sound, choice(OverlayChoice::Sound(!m.sound))),
         ("Send my microphone", m.mic, choice(OverlayChoice::Mic(!m.mic))),
+        ("Send my camera", m.camera, choice(OverlayChoice::Camera(!m.camera))),
         ("Show the other PC's pointer", m.show_cursor, choice(OverlayChoice::ShowHostCursor(!m.show_cursor))),
         ("Show stats", showing, PanelAction::Stats),
         ("Full screen  (Ctrl+Alt+Shift+F)", fullscreen, PanelAction::Fullscreen),
@@ -1471,6 +1474,7 @@ mod tests {
                 show_cursor: false,
                 sound: true,
                 mic: false,
+                camera: false,
                 virtual_screens: VirtualScreens::MatchMonitor,
                 encoder: EncoderPref::Auto,
                 codec: CodecPref::H264,
@@ -1494,7 +1498,7 @@ mod tests {
         let (_, items) = panel_layout(&s, Rect::new(16, 16, BUTTON, BUTTON), Rect::new(0, 0, 1920, 1080), false);
         let clickable: Vec<_> = items.iter().filter_map(|it| it.action().map(|a| (it.rect, a))).collect();
         // Unselected buttons (2 + 3 + 3 + 1 + 2 + 2 + 1), 4 switches, Disconnect.
-        assert_eq!(clickable.len(), 25);
+        assert_eq!(clickable.len(), 26);
         for (r, action) in clickable {
             let (x, y) = (r.left + r.width() / 2, r.top + r.height() / 2);
             assert!(panel_hit(&items, x, y) == Some(action), "control at {x},{y}");

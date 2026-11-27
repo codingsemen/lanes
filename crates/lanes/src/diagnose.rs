@@ -51,6 +51,17 @@ pub fn report(checks: Checks, out: &mut dyn FnMut(&str)) -> bool {
                 "BlackHole missing (no Homebrew: Settings → Get BlackHole)"
             }
         ));
+        say(format!(
+            "camera:           NDI runtime {}, NDI Virtual Input {}",
+            crate::ndi::runtime_path().map_or("missing".into(), |p| format!("at {}", p.display())),
+            if crate::mac::camera::virtual_input().is_some() { "installed" } else { "missing" }
+        ));
+        if crate::ndi::available() {
+            match crate::ndi::sources(std::time::Duration::from_secs(2)) {
+                Ok(s) => say(format!("NDI sources:      {}", if s.is_empty() { "none".into() } else { s.join(", ") })),
+                Err(e) => say(format!("NDI sources:      {e:#}")),
+            }
+        }
         let fw = crate::mac::firewall::status();
         say(format!(
             "firewall:         {}",

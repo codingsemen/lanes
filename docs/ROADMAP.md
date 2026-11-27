@@ -108,11 +108,13 @@ New ideas go to **Backlog**.
       package through Homebrew with one password prompt, or links their page). An own Audio
       Server plug-in would need an Apple Developer ID (current macOS rejects ad-hoc HAL plug-ins)
 - [ ] Echo cancellation for the microphone (today: use a headset)
-- [ ] Camera from the viewing PC to the host as a virtual camera: frames from the local camera
-      (Media Foundation), encoded like the screen. Mac: an own CoreMediaIO Camera Extension
-      needs a paid Apple Developer account (restricted system-extension entitlement +
-      notarization); instead publish the camera as an NDI source and let NDI Virtual Input
-      (free NDI Tools, signed camera extension) turn it into a webcam
+- [x] Camera from the viewing PC to a Mac: Media Foundation capture (up to 720p), H.264 over the
+      session (keyframe every second), decoded on the Mac and offered as the NDI® source "Lanes
+      Camera"; NDI Virtual Input (free NDI Tools, signed camera extension) makes it a webcam.
+      Lanes loads the NDI runtime the user installed (nothing bundled). An own Camera Extension
+      would need an Apple Developer ID. Fallback if NDI Virtual Input fails: OBS (window/NDI
+      source → OBS Virtual Camera)
+- [ ] Camera choice (several cameras), resolution choice; send the camera without viewing
 - [ ] USB forwarding: only via VirtualHere/FlexiHub-style tools; on Apple silicon their kernel
       extensions need Reduced Security (Recovery mode), unlikely on a managed Mac. Cameras and
       microphones go the device-class way above

@@ -189,6 +189,8 @@ pub struct ClientSettings {
     pub sound: bool,
     /// Send this PC's microphone to the PC being viewed (it plays it into a virtual microphone).
     pub mic: bool,
+    /// Send this PC's camera to the PC being viewed (a Mac offers it to NDI Virtual Input).
+    pub camera: bool,
     pub decoder: DecoderPref,
     pub pacing: Pacing,
 }
@@ -229,6 +231,7 @@ impl Default for ClientSettings {
             show_host_cursor: false,
             sound: true,
             mic: false,
+            camera: false,
             decoder: DecoderPref::Auto,
             pacing: Pacing::LowestLatency,
         }

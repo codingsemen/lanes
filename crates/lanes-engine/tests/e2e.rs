@@ -52,6 +52,8 @@ struct Host {
     requests: Arc<Mutex<Vec<u32>>>,
     /// Microphone samples the host played.
     mic_heard: Arc<AtomicUsize>,
+    /// Camera pictures the host showed.
+    camera_seen: Arc<AtomicUsize>,
 }
 
 #[derive(Clone, Copy)]
@@ -85,10 +87,12 @@ async fn start_host_with(
     let inputs: Arc<Mutex<Vec<InputEvent>>> = Arc::default();
     let sink = inputs.clone();
     let mic_heard = Arc::new(AtomicUsize::new(0));
+    let camera_seen = Arc::new(AtomicUsize::new(0));
     let platform = SyntheticPlatform {
         displays,
         on_input: Some(Arc::new(move |e| sink.lock().unwrap().push(e))),
         mic_heard: Some(mic_heard.clone()),
+        camera_seen: Some(camera_seen.clone()),
     };
     let identity = Identity::load_or_create(&dir.join("host")).unwrap();
     let fingerprint = identity.fingerprint;
@@ -118,7 +122,7 @@ async fn start_host_with(
     let (stop, stop_rx) = watch::channel(false);
     let (ready_tx, ready_rx) = oneshot::channel();
     let task = tokio::spawn(host::serve(cfg, Arc::new(platform), stop_rx, Some(ready_tx)));
-    Host { addr: ready_rx.await.unwrap(), stop, task, inputs, dir, fingerprint, requests, mic_heard }
+    Host { addr: ready_rx.await.unwrap(), stop, task, inputs, dir, fingerprint, requests, mic_heard, camera_seen }
 }
 
 fn client_cfg(host: &Host, name: &str, desktops: &[(u8, u32)]) -> ClientConfig {
@@ -147,6 +151,7 @@ fn client_cfg(host: &Host, name: &str, desktops: &[(u8, u32)]) -> ClientConfig {
         audio: false,
         decoders: None,
         mic: None,
+        camera: None,
     }
 }
 
@@ -250,6 +255,24 @@ async fn the_viewers_microphone_reaches_the_host() {
     let client = tokio::spawn(client::run(cfg, sink.clone(), input_rx, stop_rx));
     // A quarter second of 48 kHz stereo.
     wait_for("microphone", Duration::from_secs(10), || host.mic_heard.load(Ordering::Relaxed) >= 24_000).await;
+    stop.send(true).unwrap();
+    assert_eq!(client.await.unwrap().unwrap(), Ended::Local);
+    host.stop.send(true).unwrap();
+    host.task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_viewers_camera_reaches_the_host() {
+    let host = start_host("camera", vec![(320, 180)]).await;
+    let sink = Arc::new(Collect::default());
+    let (_input_tx, input_rx) = mpsc::unbounded_channel();
+    let (stop, stop_rx) = watch::channel(false);
+    let mut cfg = client_cfg(&host, "laptop", &[(1, 0)]);
+    cfg.camera = Some(Arc::new(|| {
+        Ok(Box::new(lanes_engine::media::SyntheticCapturer::new(640, 360)) as Box<dyn lanes_engine::media::Capturer>)
+    }));
+    let client = tokio::spawn(client::run(cfg, sink.clone(), input_rx, stop_rx));
+    wait_for("camera pictures", Duration::from_secs(15), || host.camera_seen.load(Ordering::Relaxed) >= 10).await;
     stop.send(true).unwrap();
     assert_eq!(client.await.unwrap().unwrap(), Ended::Local);
     host.stop.send(true).unwrap();

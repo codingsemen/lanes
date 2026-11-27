@@ -104,6 +104,11 @@ pub trait AudioSink: Send {
     fn play(&mut self, samples: &[i16]);
 }
 
+/// Pictures arriving from the viewer (its camera).
+pub trait VideoSink: Send {
+    fn show(&mut self, frame: &BgraFrame);
+}
+
 /// What the host needs from the operating system.
 pub trait HostPlatform: Send + Sync + 'static {
     fn open_display(&self, index: u32, options: CaptureOptions) -> Result<Box<dyn Capturer>>;
@@ -116,6 +121,12 @@ pub trait HostPlatform: Send + Sync + 'static {
     /// is shown to the viewer.
     fn mic(&self) -> Result<Box<dyn AudioSink>> {
         anyhow::bail!("this PC can't use your microphone yet")
+    }
+    /// Where the viewer's camera goes (a camera other apps can pick); `from` names the viewer.
+    /// The error is shown to the viewer.
+    fn camera(&self, from: &str) -> Result<Box<dyn VideoSink>> {
+        let _ = from;
+        anyhow::bail!("this PC can't use your camera yet")
     }
     /// The video encoder for a lane. Platforms with a hardware encoder use it unless software is
     /// asked for; without one (or for a codec it can't do) it's openh264, H.264. The encoder
@@ -190,6 +201,8 @@ pub struct SyntheticPlatform {
     pub on_input: Option<Arc<dyn Fn(InputEvent) + Send + Sync>>,
     /// Counts the viewer's microphone samples; None: no microphone here.
     pub mic_heard: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    /// Counts the viewer's camera pictures; None: no camera here.
+    pub camera_seen: Option<Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 impl HostPlatform for SyntheticPlatform {
@@ -212,6 +225,17 @@ impl HostPlatform for SyntheticPlatform {
     fn mic(&self) -> Result<Box<dyn AudioSink>> {
         let heard = self.mic_heard.clone().ok_or_else(|| anyhow::anyhow!("no microphone here"))?;
         Ok(Box::new(CountingSink(heard)))
+    }
+
+    fn camera(&self, _from: &str) -> Result<Box<dyn VideoSink>> {
+        let seen = self.camera_seen.clone().ok_or_else(|| anyhow::anyhow!("no camera here"))?;
+        Ok(Box::new(CountingSink(seen)))
+    }
+}
+
+impl VideoSink for CountingSink {
+    fn show(&mut self, _frame: &BgraFrame) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 

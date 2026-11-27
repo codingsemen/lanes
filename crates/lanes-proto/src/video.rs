@@ -22,6 +22,8 @@ const FLAG_PARITY: u8 = 2;
 const STALE_AFTER: u32 = 4;
 const MAX_PENDING: usize = 32;
 pub const DEFAULT_FEC_GROUP: u8 = 8;
+/// The "desktop" number of the viewer's camera (sent from the viewer to the host).
+pub const CAMERA: u8 = 0xCA;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VideoError {

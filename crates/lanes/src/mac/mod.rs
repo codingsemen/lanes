@@ -3,6 +3,7 @@
 
 pub mod audio;
 pub mod blackhole;
+pub mod camera;
 pub mod capture;
 pub mod encode;
 pub mod firewall;

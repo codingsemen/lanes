@@ -64,6 +64,7 @@ pub enum OverlayChoice {
     ShowHostCursor(bool),
     Sound(bool),
     Mic(bool),
+    Camera(bool),
     VirtualScreens(VirtualScreens),
     Encoder(EncoderPref),
     Codec(CodecPref),
@@ -560,6 +561,7 @@ impl Controller {
             // a VPN): the one it opened, else the one this PC opened; also if one opens meanwhile.
             audio: self.settings.client.sound,
             mic: self.settings.client.mic.then(mic_source).flatten(),
+            camera: self.settings.client.camera.then(camera_source).flatten(),
             via: expected.map(|fp| {
                 let (from, out) = (self.standby.clone(), self.standby_out.clone());
                 Arc::new(move || host::standby_connection(&from, &fp).or_else(|| host::standby_connection(&out, &fp)))
@@ -736,6 +738,7 @@ impl Controller {
                         (OverlayChoice::ShowHostCursor(on), _) => self.set_show_host_cursor(on),
                         (OverlayChoice::Sound(on), _) => self.update_settings(|s| s.client.sound = on),
                         (OverlayChoice::Mic(on), _) => self.update_settings(|s| s.client.mic = on),
+                        (OverlayChoice::Camera(on), _) => self.update_settings(|s| s.client.camera = on),
                         (OverlayChoice::VirtualScreens(v), Some(fp)) => {
                             self.set_host_prefs(&fp, |p| p.virtual_screens = v)
                         }
@@ -936,6 +939,16 @@ fn local_monitors() -> Vec<geometry::Monitor> {
     Vec::new()
 }
 
+/// Opens this PC's camera for a session.
+fn camera_source() -> Option<lanes_engine::client::CameraSource> {
+    #[cfg(windows)]
+    {
+        Some(Arc::new(|| Ok(Box::new(crate::win::camera::Camera::open()?) as Box<dyn lanes_engine::media::Capturer>)))
+    }
+    #[cfg(not(windows))]
+    None
+}
+
 /// Opens this PC's microphone for a session.
 fn mic_source() -> Option<lanes_engine::client::MicSource> {
     #[cfg(any(windows, target_os = "macos"))]
@@ -1035,6 +1048,7 @@ pub fn test_pattern_platform() -> Arc<dyn HostPlatform> {
         displays: vec![(1280, 720), (1280, 720), (1280, 720)],
         on_input: None,
         mic_heard: None,
+        camera_seen: None,
     })
 }
 

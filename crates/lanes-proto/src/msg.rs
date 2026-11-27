@@ -32,6 +32,9 @@ pub struct Hello {
     /// The viewer sends its microphone (`audio` datagrams, same stream tag); the host plays it
     /// into a virtual microphone.
     pub mic: bool,
+    /// The viewer sends its camera (video datagrams for `video::CAMERA`, same stream tag); the
+    /// host shows it as a camera other apps can pick.
+    pub camera: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -242,6 +245,7 @@ mod tests {
             stream_tag: 7,
             audio: true,
             mic: true,
+            camera: true,
         }));
         round_trip(HostMsg::Notice { text: "Microphone: install BlackHole".into() });
         round_trip(ClientMsg::Input(InputEvent::MouseMove { desktop: 2, x: 65535, y: 0 }));

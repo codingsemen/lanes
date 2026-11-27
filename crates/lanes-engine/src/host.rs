@@ -4,7 +4,9 @@
 //! (you switch from laptop to tablet without disconnecting by hand).
 
 use crate::codec::VideoEncoder;
-use crate::media::{AudioSource, CaptureOptions, Capturer, EncoderSpec, HostPlatform, InputInjector};
+use crate::media::{
+    AudioSink, AudioSource, CaptureOptions, Capturer, EncoderSpec, HostPlatform, InputInjector, VideoSink,
+};
 use crate::net::{self, read_msg, write_msg};
 use crate::trust::{self, Fingerprint, Identity, TrustStore};
 use crate::{DesktopInfo, DesktopRequest, InputEvent, Welcome};
@@ -12,7 +14,7 @@ use anyhow::{Context, Result};
 use bytes::Bytes;
 use lanes_core::logging;
 use lanes_proto::msg::{ClientMsg, HostMsg, PROTOCOL_VERSION, StreamStats};
-use lanes_proto::video::{DEFAULT_FEC_GROUP, Packetizer};
+use lanes_proto::video::{CAMERA, DEFAULT_FEC_GROUP, EncodedFrame, Packetizer, Reassembler, peek_desktop};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -367,29 +369,63 @@ async fn session_on(
             std::thread::Builder::new().name("audio".into()).spawn(move || stream_audio(conn, platform, tag, stop))?,
         );
     }
-    // The viewer's microphone: its datagrams go to the platform's virtual microphone.
-    let mut mic_task = None;
+    // The viewer's microphone and camera arrive as datagrams: the microphone goes to the
+    // platform's virtual microphone, the camera (decoded on its own thread) to its camera.
+    let mut mic_out: Option<Box<dyn AudioSink>> = None;
     if hello.mic {
         let p = platform.clone();
         match tokio::task::spawn_blocking(move || p.mic()).await? {
-            Ok(mut out) => {
+            Ok(out) => {
                 logging::info(format!("microphone: playing {}'s microphone", hello.client_name));
-                let (conn, tag) = (conn.clone(), hello.stream_tag);
-                mic_task = Some(tokio::spawn(async move {
-                    while let Ok(dg) = conn.read_datagram().await {
-                        if let Some((t, _, samples)) = lanes_proto::audio::parse(&dg)
-                            && t == tag
-                        {
-                            out.play(&samples);
-                        }
-                    }
-                }));
+                mic_out = Some(out);
             }
             Err(e) => {
                 logging::info(format!("microphone: {e:#}"));
                 write_msg(&mut send, &HostMsg::Notice { text: format!("Microphone: {e:#}") }).await?;
             }
         }
+    }
+    let mut camera_tx: Option<std::sync::mpsc::SyncSender<EncodedFrame>> = None;
+    if hello.camera {
+        let (p, from) = (platform.clone(), hello.client_name.clone());
+        match tokio::task::spawn_blocking(move || p.camera(&from)).await? {
+            Ok(out) => {
+                logging::info(format!("camera: showing {}'s camera", hello.client_name));
+                let (tx, rx) = std::sync::mpsc::sync_channel(3);
+                threads.push(std::thread::Builder::new().name("camera".into()).spawn(move || show_camera(rx, out))?);
+                camera_tx = Some(tx);
+            }
+            Err(e) => {
+                logging::info(format!("camera: {e:#}"));
+                write_msg(&mut send, &HostMsg::Notice { text: format!("Camera: {e:#}") }).await?;
+            }
+        }
+    }
+    let mut datagram_task = None;
+    if mic_out.is_some() || camera_tx.is_some() {
+        let (conn, tag) = (conn.clone(), hello.stream_tag);
+        datagram_task = Some(tokio::spawn(async move {
+            let mut camera = Reassembler::new().with_stream(tag);
+            while let Ok(dg) = conn.read_datagram().await {
+                if lanes_proto::audio::is_audio(&dg) {
+                    if let Some(out) = mic_out.as_mut()
+                        && let Some((t, _, samples)) = lanes_proto::audio::parse(&dg)
+                        && t == tag
+                    {
+                        out.play(&samples);
+                    }
+                } else if peek_desktop(&dg) == Some(CAMERA)
+                    && let Some(tx) = &camera_tx
+                {
+                    if let Ok(Some(frame)) = camera.push(&dg)
+                        && tx.try_send(frame).is_err()
+                    {
+                        camera.resync(); // the decoder is behind: wait for the next keyframe
+                    }
+                    let _ = camera.take_keyframe_request(); // one comes every second anyway
+                }
+            }
+        }));
     }
 
     // Client messages arrive through a channel: reading a message isn't safe to interrupt, and
@@ -444,7 +480,7 @@ async fn session_on(
 
     stop.store(true, Ordering::Relaxed);
     reader.abort();
-    if let Some(t) = mic_task {
+    if let Some(t) = datagram_task {
         t.abort();
     }
     injector.lock().expect("lock").inject(&InputEvent::ReleaseAll, None);
@@ -524,6 +560,23 @@ pub(crate) fn send_audio(conn: &quinn::Connection, mut source: Box<dyn AudioSour
             (seq, sent) = (seq.wrapping_add(1), sent + SAMPLES_PER_PACKET);
         }
         pending.drain(..sent);
+    }
+}
+
+/// Decodes the viewer's camera and hands the pictures to the platform's camera.
+fn show_camera(units: std::sync::mpsc::Receiver<EncodedFrame>, mut out: Box<dyn VideoSink>) {
+    let mut decoder = match crate::codec::software_decoder(crate::Codec::H264) {
+        Ok(d) => d,
+        Err(e) => return logging::warn(format!("camera: {e:#}")),
+    };
+    let mut warned = false;
+    for unit in units {
+        match decoder.decode(&unit.data) {
+            Ok(Some(frame)) => out.show(&frame),
+            Ok(None) => {}
+            Err(e) if !std::mem::replace(&mut warned, true) => logging::warn(format!("camera: {e:#}")),
+            Err(_) => {}
+        }
     }
 }
 
