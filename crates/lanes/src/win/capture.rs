@@ -3,7 +3,7 @@
 use crate::win::input::WinInjector;
 use anyhow::{Context, Result, anyhow};
 use lanes_core::geometry::Rect;
-use lanes_engine::media::{BgraFrame, Capturer, HostPlatform, InputInjector};
+use lanes_engine::media::{BgraFrame, CaptureOptions, Capturer, HostPlatform, InputInjector};
 use std::time::Duration;
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
@@ -22,7 +22,8 @@ use windows::core::Interface;
 pub struct WinPlatform;
 
 impl HostPlatform for WinPlatform {
-    fn open_display(&self, index: u32) -> Result<Box<dyn Capturer>> {
+    /// Desktop Duplication never draws the pointer and doesn't scale: `options` don't apply.
+    fn open_display(&self, index: u32, _options: CaptureOptions) -> Result<Box<dyn Capturer>> {
         Ok(Box::new(DxgiCapturer::open(index)?))
     }
 

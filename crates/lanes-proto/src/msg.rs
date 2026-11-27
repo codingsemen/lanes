@@ -3,7 +3,7 @@
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
 /// Upper bound for one control message; protects against garbage lengths.
 pub const MAX_MESSAGE: usize = 64 * 1024;
 
@@ -35,6 +35,28 @@ pub struct DesktopRequest {
     pub source_display: u32,
     pub fps: u32,
     pub bitrate_kbps: u32,
+    /// Largest picture height the client wants (the host scales down, keeping the aspect);
+    /// 0 = the display's own size.
+    pub max_height: u32,
+    /// Draw the host's mouse pointer into the picture. Off: the viewer's own pointer is the
+    /// only one (it moves instantly; the host's arrives one round trip late).
+    pub show_cursor: bool,
+}
+
+/// How a desktop's stream is doing on the host, sent every few seconds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamStats {
+    pub desktop: u8,
+    /// Frames sent per second × 10.
+    pub fps_x10: u32,
+    /// Frames the screen capture delivered per second × 10 (0 if the platform can't tell).
+    pub captured_fps_x10: u32,
+    /// Average encode time in microseconds.
+    pub encode_us: u32,
+    pub width: u32,
+    pub height: u32,
+    /// "VideoToolbox", "openh264", …
+    pub encoder: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,6 +77,7 @@ pub enum HostMsg {
         desktop: u8,
         reason: String,
     },
+    Stats(StreamStats),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -159,7 +182,14 @@ mod tests {
         round_trip(ClientMsg::Hello(Hello {
             protocol: PROTOCOL_VERSION,
             client_name: "laptop".into(),
-            desktops: vec![DesktopRequest { desktop: 1, source_display: 0, fps: 60, bitrate_kbps: 20_000 }],
+            desktops: vec![DesktopRequest {
+                desktop: 1,
+                source_display: 0,
+                fps: 60,
+                bitrate_kbps: 20_000,
+                max_height: 1080,
+                show_cursor: false,
+            }],
         }));
         round_trip(ClientMsg::Input(InputEvent::MouseMove { desktop: 2, x: 65535, y: 0 }));
         round_trip(ClientMsg::Input(InputEvent::Key { scancode: 0x1D, extended: true, down: false }));

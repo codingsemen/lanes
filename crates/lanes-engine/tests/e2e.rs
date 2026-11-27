@@ -117,7 +117,14 @@ fn client_cfg(host: &Host, name: &str, desktops: &[(u8, u32)]) -> ClientConfig {
         client_name: name.into(),
         desktops: desktops
             .iter()
-            .map(|&(desktop, source_display)| DesktopRequest { desktop, source_display, fps: 30, bitrate_kbps: 4000 })
+            .map(|&(desktop, source_display)| DesktopRequest {
+                desktop,
+                source_display,
+                fps: 30,
+                bitrate_kbps: 4000,
+                max_height: 0,
+                show_cursor: true,
+            })
             .collect(),
         identity: Identity::load_or_create(&dir).unwrap(),
         trust: TrustStore::shared(dir.join("trusted.json")).unwrap(),

@@ -26,6 +26,28 @@ pub trait Capturer: Send {
     fn size(&self) -> (u32, u32);
     /// Waits up to `timeout` for a new image. `None` = the screen did not change.
     fn capture(&mut self, timeout: Duration) -> Result<Option<BgraFrame>>;
+    /// Images the system delivered since the last call (some may have been replaced by newer
+    /// ones before `capture` took them); `None` if the platform can't tell.
+    fn delivered(&mut self) -> Option<u32> {
+        None
+    }
+}
+
+/// How a display should be captured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaptureOptions {
+    /// Largest height (aspect kept); 0 = the display's own size. Platforms that can't scale
+    /// cheaply may ignore it.
+    pub max_height: u32,
+    pub fps: u32,
+    /// Draw the mouse pointer into the image.
+    pub show_cursor: bool,
+}
+
+impl Default for CaptureOptions {
+    fn default() -> Self {
+        Self { max_height: 0, fps: 60, show_cursor: true }
+    }
 }
 
 pub trait InputInjector: Send {
@@ -35,7 +57,7 @@ pub trait InputInjector: Send {
 
 /// What the host needs from the operating system.
 pub trait HostPlatform: Send + Sync + 'static {
-    fn open_display(&self, index: u32) -> Result<Box<dyn Capturer>>;
+    fn open_display(&self, index: u32, options: CaptureOptions) -> Result<Box<dyn Capturer>>;
     fn input(&self) -> Box<dyn InputInjector>;
     /// The video encoder: openh264 (software) unless the platform has a hardware one.
     fn encoder(&self, width: u32, height: u32, fps: u32, bitrate_kbps: u32) -> Result<Box<dyn VideoEncoder>> {
@@ -51,6 +73,8 @@ pub struct SessionStats {
     pub frames_lost: u64,
     pub chunks_recovered: u64,
     pub decode_ms: f32,
+    /// The host's average encode time (slowest lane).
+    pub encode_ms: f32,
 }
 
 /// Where the client puts what it receives. Called from network/decoder threads.
@@ -105,7 +129,7 @@ pub struct SyntheticPlatform {
 }
 
 impl HostPlatform for SyntheticPlatform {
-    fn open_display(&self, index: u32) -> Result<Box<dyn Capturer>> {
+    fn open_display(&self, index: u32, _options: CaptureOptions) -> Result<Box<dyn Capturer>> {
         let (w, h) = *self
             .displays
             .get(index as usize)

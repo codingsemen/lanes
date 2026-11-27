@@ -74,7 +74,7 @@ pub async fn run(
             Some(HostMsg::Rejected { reason }) => bail!("{reason}"),
             Some(HostMsg::PairingRequired { code }) => sink.on_pairing(code),
             Some(HostMsg::DesktopError { desktop, reason }) => sink.on_notice(&format!("desktop {desktop}: {reason}")),
-            Some(HostMsg::Pong { .. }) => {}
+            Some(HostMsg::Pong { .. } | HostMsg::Stats(_)) => {}
             None => bail!("host closed the connection during setup"),
         }
     };
@@ -129,7 +129,9 @@ pub async fn run(
     let mut ping = tokio::time::interval(Duration::from_secs(1));
     let (mut rx_bytes, mut rx_frames, mut window, mut rtt_ms) = (0usize, 0u32, Instant::now(), 0f32);
     // The same numbers in the log every few seconds (the viewing side's view of the session).
-    let (mut log_bytes, mut log_frames, mut log_window, mut decoder_behind) = (0usize, 0u32, Instant::now(), 0u32);
+    let (mut log_bytes, mut log_window, mut decoder_behind) = (0usize, Instant::now(), 0u32);
+    let mut lane_frames: HashMap<u8, u32> = HashMap::new();
+    let mut host_stats: HashMap<u8, lanes_proto::msg::StreamStats> = HashMap::new();
 
     let ended = loop {
         tokio::select! {
@@ -149,6 +151,7 @@ pub async fn run(
                 }
                 if let Ok(Some(frame)) = r.push(&dg) {
                     rx_frames += 1;
+                    *lane_frames.entry(desktop).or_default() += 1;
                     if decoders[&desktop].try_send(frame).is_err() {
                         decoder_behind += 1;
                         r.resync(); // decoder is behind: skip to the next keyframe
@@ -171,6 +174,9 @@ pub async fn run(
             msg = host_rx.recv() => match msg {
                 Some(Ok(Some(HostMsg::Pong { client_time_us }))) => rtt_ms = now_us().saturating_sub(client_time_us) as f32 / 1000.0,
                 Some(Ok(Some(HostMsg::DesktopError { desktop, reason }))) => sink.on_notice(&format!("desktop {desktop}: {reason}")),
+                Some(Ok(Some(HostMsg::Stats(s)))) => {
+                    host_stats.insert(s.desktop, s);
+                }
                 Some(Ok(Some(_))) => {}
                 _ => break Ended::Remote(conn.close_reason().map(|r| r.to_string()).unwrap_or_else(|| "host closed the session".into())),
             },
@@ -188,20 +194,42 @@ pub async fn run(
                     frames_lost: lost,
                     chunks_recovered: recovered,
                     decode_ms: decode_us.load(Ordering::Relaxed) as f32 / 1000.0,
+                    encode_ms: host_stats.values().map(|s| s.encode_us as f32 / 1000.0).fold(0.0, f32::max),
                 });
-                (log_bytes, log_frames) = (log_bytes + rx_bytes, log_frames + rx_frames);
+                log_bytes += rx_bytes;
                 (rx_bytes, rx_frames, window) = (0, 0, Instant::now());
                 if log_window.elapsed() >= Duration::from_secs(5) {
                     let secs = log_window.elapsed().as_secs_f32();
+                    let mut lanes: Vec<_> = reassemblers.keys().copied().collect();
+                    lanes.sort_unstable();
+                    let per_lane: Vec<String> = lanes
+                        .iter()
+                        .map(|d| {
+                            let got = lane_frames.get(d).copied().unwrap_or(0) as f32 / secs;
+                            match host_stats.get(d) {
+                                Some(s) => format!(
+                                    "lane {d} {got:.0} fps (host sent {:.0}, captured {:.0}, {} {:.1} ms, {}x{})",
+                                    s.fps_x10 as f32 / 10.0,
+                                    s.captured_fps_x10 as f32 / 10.0,
+                                    s.encoder,
+                                    s.encode_us as f32 / 1000.0,
+                                    s.width,
+                                    s.height
+                                ),
+                                None => format!("lane {d} {got:.0} fps"),
+                            }
+                        })
+                        .collect();
                     logging::info(format!(
-                        "viewing: {:.0} fps per lane, {:.1} Mbit/s, decode {:.1} ms, round trip {:.1} ms, \
-                         frames lost {lost}, decoder behind {decoder_behind}",
-                        log_frames as f32 / secs / reassemblers.len().max(1) as f32,
+                        "viewing: {}; {:.1} Mbit/s, decode {:.1} ms, round trip {:.1} ms, frames lost {lost}, decoder behind {decoder_behind}",
+                        per_lane.join("; "),
                         log_bytes as f32 * 8.0 / secs / 1e6,
                         decode_us.load(Ordering::Relaxed) as f32 / 1000.0,
                         rtt_ms,
                     ));
-                    (log_bytes, log_frames, log_window, decoder_behind) = (0, 0, Instant::now(), 0);
+                    (log_bytes, log_window, decoder_behind) = (0, Instant::now(), 0);
+                    lane_frames.clear();
+                    host_stats.clear();
                 }
             }
             _ = shutdown.changed() => if *shutdown.borrow() { break Ended::Local },

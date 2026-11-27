@@ -10,7 +10,7 @@ use anyhow::{Result, anyhow, bail};
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchRetained};
 use lanes_engine::codec::{H264Encoder, VideoEncoder};
-use lanes_engine::media::{BgraFrame, Capturer, HostPlatform, InputInjector};
+use lanes_engine::media::{BgraFrame, CaptureOptions, Capturer, HostPlatform, InputInjector};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{AllocAnyThread, DefinedClass, define_class, msg_send};
@@ -38,8 +38,8 @@ const MAX_SIZE: (u32, u32) = (2560, 1600);
 pub struct MacPlatform;
 
 impl HostPlatform for MacPlatform {
-    fn open_display(&self, index: u32) -> Result<Box<dyn Capturer>> {
-        Ok(Box::new(SckCapturer::open(index)?))
+    fn open_display(&self, index: u32, options: CaptureOptions) -> Result<Box<dyn Capturer>> {
+        Ok(Box::new(SckCapturer::open(index, options)?))
     }
 
     fn input(&self) -> Box<dyn InputInjector> {
@@ -73,13 +73,14 @@ pub fn displays() -> Vec<(CGDirectDisplayID, CGRect)> {
 }
 
 /// Pixel size of a display, shrunk to fit `MAX_SIZE` (even numbers, aspect kept).
-fn capture_size(id: CGDirectDisplayID, bounds: CGRect) -> (u32, u32) {
+fn capture_size(id: CGDirectDisplayID, bounds: CGRect, max_height: u32) -> (u32, u32) {
     let mode = CGDisplayCopyDisplayMode(id);
     let (mut w, mut h) = (CGDisplayMode::pixel_width(mode.as_deref()), CGDisplayMode::pixel_height(mode.as_deref()));
     if w == 0 || h == 0 {
         (w, h) = (bounds.size.width as usize, bounds.size.height as usize);
     }
-    let scale = (MAX_SIZE.0 as f64 / w as f64).min(MAX_SIZE.1 as f64 / h as f64).min(1.0);
+    let limit_h = if max_height > 0 { MAX_SIZE.1.min(max_height) } else { MAX_SIZE.1 };
+    let scale = (MAX_SIZE.0 as f64 / w as f64).min(limit_h as f64 / h as f64).min(1.0);
     let even = |v: f64| ((v.round() as u32) & !1).max(2);
     (even(w as f64 * scale), even(h as f64 * scale))
 }
@@ -94,6 +95,8 @@ struct Shared {
 struct State {
     frame: Option<BgraFrame>,
     stopped: Option<String>,
+    /// Images ScreenCaptureKit delivered since `delivered` was last asked.
+    delivered: u32,
 }
 
 define_class!(
@@ -113,7 +116,10 @@ define_class!(
             }
             if let Some(frame) = copy_frame(sample) {
                 let shared = self.ivars();
-                shared.state.lock().unwrap_or_else(|e| e.into_inner()).frame = Some(frame);
+                let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.frame = Some(frame);
+                st.delivered += 1;
+                drop(st);
                 shared.ready.notify_one();
             }
         }
@@ -214,7 +220,7 @@ pub struct SckCapturer {
 unsafe impl Send for SckCapturer {}
 
 impl SckCapturer {
-    pub fn open(index: u32) -> Result<Self> {
+    pub fn open(index: u32, options: CaptureOptions) -> Result<Self> {
         let all = displays();
         let &(id, bounds) = all
             .get(index as usize)
@@ -229,7 +235,7 @@ impl SckCapturer {
             .iter()
             .find(|d| unsafe { d.displayID() } == id)
             .ok_or_else(|| anyhow!("ScreenCaptureKit doesn't list display {index}"))?;
-        let size = capture_size(id, bounds);
+        let size = capture_size(id, bounds, options.max_height);
 
         let shared = Arc::new(Shared::default());
         let output = FrameOutput::new(shared.clone());
@@ -243,8 +249,8 @@ impl SckCapturer {
             config.setWidth(size.0 as usize);
             config.setHeight(size.1 as usize);
             config.setPixelFormat(kCVPixelFormatType_32BGRA);
-            config.setShowsCursor(true);
-            config.setMinimumFrameInterval(CMTime::new(1, 60));
+            config.setShowsCursor(options.show_cursor);
+            config.setMinimumFrameInterval(CMTime::new(1, options.fps.clamp(1, 240) as i32));
             config.setQueueDepth(5);
             let stream = SCStream::initWithFilter_configuration_delegate(
                 SCStream::alloc(),
@@ -301,6 +307,10 @@ impl Capturer for SckCapturer {
             }
             st = self.shared.ready.wait_timeout(st, left).unwrap_or_else(|e| e.into_inner()).0;
         }
+    }
+
+    fn delivered(&mut self) -> Option<u32> {
+        Some(std::mem::take(&mut self.shared.state.lock().unwrap_or_else(|e| e.into_inner()).delivered))
     }
 }
 

@@ -66,7 +66,7 @@ pub fn report(checks: Checks, out: &mut dyn FnMut(&str)) -> bool {
     let mut captured = 0;
     for index in 0..lanes_core::settings::MAX_DESKTOPS as u32 {
         let started = Instant::now();
-        let mut cap = match platform.open_display(index) {
+        let mut cap = match platform.open_display(index, Default::default()) {
             Ok(c) => c,
             Err(e) if index > 0 && e.to_string().contains("does not exist") => break,
             Err(e) => {

@@ -3,14 +3,14 @@
 //! One client session at a time; a new authenticated client replaces the previous one
 //! (you switch from laptop to tablet without disconnecting by hand).
 
-use crate::media::{Capturer, HostPlatform, InputInjector};
+use crate::media::{CaptureOptions, Capturer, HostPlatform, InputInjector};
 use crate::net::{self, read_msg, write_msg};
 use crate::trust::{self, Fingerprint, Identity, TrustStore};
 use crate::{DesktopInfo, DesktopRequest, InputEvent, Welcome};
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use lanes_core::logging;
-use lanes_proto::msg::{ClientMsg, HostMsg, PROTOCOL_VERSION};
+use lanes_proto::msg::{ClientMsg, HostMsg, PROTOCOL_VERSION, StreamStats};
 use lanes_proto::video::{DEFAULT_FEC_GROUP, Packetizer};
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -294,8 +294,11 @@ async fn session_on(
     let mut infos = Vec::new();
     for req in &hello.desktops {
         let p = platform.clone();
-        let display = req.source_display;
-        match tokio::task::spawn_blocking(move || p.open_display(display)).await? {
+        let (display, options) = (
+            req.source_display,
+            CaptureOptions { max_height: req.max_height, fps: req.fps.clamp(1, 240), show_cursor: req.show_cursor },
+        );
+        match tokio::task::spawn_blocking(move || p.open_display(display, options)).await? {
             Ok(cap) => {
                 let (w, h) = cap.size();
                 infos.push(DesktopInfo { desktop: req.desktop, width: w & !1, height: h & !1, fps: req.fps });
@@ -321,24 +324,46 @@ async fn session_on(
     let mut key_flags: HashMap<u8, Arc<AtomicBool>> = HashMap::new();
     let mut displays: HashMap<u8, u32> = HashMap::new();
     let mut threads = Vec::new();
+    let (stats_tx, mut stats_rx) = mpsc::unbounded_channel::<StreamStats>();
     for (req, cap) in desktops {
         let flag = Arc::new(AtomicBool::new(false));
         key_flags.insert(req.desktop, flag.clone());
         displays.insert(req.desktop, req.source_display);
-        let (conn, stop, platform) = (conn.clone(), stop.clone(), platform.clone());
+        let (conn, stop, platform, stats) = (conn.clone(), stop.clone(), platform.clone(), stats_tx.clone());
         threads.push(
             std::thread::Builder::new()
                 .name(format!("stream-{}", req.desktop))
-                .spawn(move || stream_desktop(conn, cap, platform, req, flag, stop))?,
+                .spawn(move || stream_desktop(conn, cap, platform, req, flag, stop, stats))?,
         );
     }
+    drop(stats_tx);
 
-    // Control loop: input, keyframe requests, pings.
+    // Client messages arrive through a channel: reading a message isn't safe to interrupt, and
+    // the loop also sends the streams' stats.
+    let (msg_tx, mut msg_rx) = mpsc::unbounded_channel();
+    let reader = tokio::spawn(async move {
+        loop {
+            let m = read_msg::<ClientMsg>(&mut recv).await;
+            let last = !matches!(m, Ok(Some(_)));
+            if msg_tx.send(m).is_err() || last {
+                break;
+            }
+        }
+    });
+
+    // Control loop: input, keyframe requests, pings, stats.
     let injector: Arc<Mutex<Box<dyn InputInjector>>> = Arc::new(Mutex::new(platform.input()));
     let mut last_desktop = 1u8;
     let result = loop {
         let msg = tokio::select! {
-            m = read_msg::<ClientMsg>(&mut recv) => m,
+            m = msg_rx.recv() => match m {
+                Some(m) => m,
+                None => break Ok(()),
+            },
+            Some(s) = stats_rx.recv() => {
+                write_msg(&mut send, &HostMsg::Stats(s)).await?;
+                continue;
+            }
             _ = conn.closed() => break Ok(()),
         };
         match msg {
@@ -364,6 +389,7 @@ async fn session_on(
     };
 
     stop.store(true, Ordering::Relaxed);
+    reader.abort();
     injector.lock().expect("lock").inject(&InputEvent::ReleaseAll, None);
     for t in threads {
         let _ = tokio::task::spawn_blocking(move || t.join()).await;
@@ -418,8 +444,9 @@ fn stream_desktop(
     req: DesktopRequest,
     keyframe_wanted: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
+    stats: mpsc::UnboundedSender<StreamStats>,
 ) {
-    if let Err(e) = stream_loop(&conn, capturer.as_mut(), platform.as_ref(), &req, &keyframe_wanted, &stop) {
+    if let Err(e) = stream_loop(&conn, capturer.as_mut(), platform.as_ref(), &req, &keyframe_wanted, &stop, &stats) {
         logging::error(format!("desktop {}: {e:#}", req.desktop));
     }
 }
@@ -431,6 +458,7 @@ fn stream_loop(
     req: &DesktopRequest,
     keyframe_wanted: &AtomicBool,
     stop: &AtomicBool,
+    stats: &mpsc::UnboundedSender<StreamStats>,
 ) -> Result<()> {
     let (w, h) = capturer.size();
     let fps = req.fps.clamp(1, 240);
@@ -471,15 +499,27 @@ fn stream_loop(
         }
         frames += 1;
         bytes += unit.data.len();
-        if window.elapsed() >= Duration::from_secs(5) {
+        if window.elapsed() >= Duration::from_secs(3) {
             let secs = window.elapsed().as_secs_f32();
+            let delivered = capturer.delivered();
+            let encode_us = encode_time.as_micros() as u32 / frames.max(1);
             logging::info(format!(
-                "desktop {}: {:.0} fps, {:.1} Mbit/s, encode {:.1} ms ({w}x{h})",
+                "desktop {}: {:.0} fps ({} captured), {:.1} Mbit/s, encode {:.1} ms ({w}x{h})",
                 req.desktop,
                 frames as f32 / secs,
+                delivered.map_or("?".into(), |d| format!("{:.0}", d as f32 / secs)),
                 bytes as f32 * 8.0 / secs / 1e6,
-                encode_time.as_secs_f32() * 1000.0 / frames.max(1) as f32
+                encode_us as f32 / 1000.0
             ));
+            let _ = stats.send(StreamStats {
+                desktop: req.desktop,
+                fps_x10: (frames as f32 * 10.0 / secs) as u32,
+                captured_fps_x10: delivered.map_or(0, |d| (d as f32 * 10.0 / secs) as u32),
+                encode_us,
+                width: w,
+                height: h,
+                encoder: encoder.name().to_string(),
+            });
             (frames, bytes, window, encode_time) = (0, 0, Instant::now(), Duration::ZERO);
         }
     }
