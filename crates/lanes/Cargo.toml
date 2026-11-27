@@ -12,7 +12,8 @@ embed-resource = "3"
 lanes-core = { path = "../lanes-core" }
 lanes-engine = { path = "../lanes-engine" }
 anyhow = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "net", "io-util", "fs"] }
+ring = "0.17"
 if-addrs = "0.15"
 eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts"] }
 

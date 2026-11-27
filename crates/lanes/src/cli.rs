@@ -108,8 +108,17 @@ pub fn run(cmd: Command) -> i32 {
 }
 
 fn controller(synthetic: bool) -> Result<Controller> {
+    make_controller(synthetic, false)
+}
+
+/// `page`: also serve the download page (only `host` does; quick commands shouldn't).
+fn make_controller(synthetic: bool, page: bool) -> Result<Controller> {
     let platform = if synthetic { controller::test_pattern_platform() } else { native_platform() };
-    Controller::new(Options::standard(platform, Box::new(controller::HeadlessViewer)), Arc::new(|| {}))
+    let mut opts = Options::standard(platform, Box::new(controller::HeadlessViewer));
+    if !page {
+        opts.page_program = None;
+    }
+    Controller::new(opts, Arc::new(|| {}))
 }
 
 #[cfg(windows)]
@@ -220,6 +229,12 @@ fn diagnose(input: bool) -> Result<()> {
         let yes = |b: bool| if b { "allowed" } else { "NOT allowed" };
         println!("screen recording: {}", yes(p.screen_recording));
         println!("accessibility:    {}", yes(p.accessibility));
+        let copies: Vec<String> = crate::mac::installed_copies().iter().map(|p| p.display().to_string()).collect();
+        println!(
+            "running:          {}",
+            crate::mac::firewall::app_path().map(|p| p.display().to_string()).unwrap_or_default()
+        );
+        println!("installed copies: {}", if copies.is_empty() { "none".into() } else { copies.join(", ") });
         let fw = crate::mac::firewall::status();
         println!(
             "firewall:         {}",
@@ -301,7 +316,7 @@ fn diagnose(input: bool) -> Result<()> {
 }
 
 fn host(synthetic: bool, accept_new: bool) -> Result<()> {
-    let mut ctl = controller(synthetic)?;
+    let mut ctl = make_controller(synthetic, true)?;
     if !ctl.settings().host.enabled {
         ctl.set_sharing(true);
     }
@@ -311,6 +326,11 @@ fn host(synthetic: bool, accept_new: bool) -> Result<()> {
         ctl.name(),
         ctl.settings().host.port
     );
+    match (ctl.download_page_url(), ctl.download_page_error()) {
+        (Some(url), _) => println!("Download page for your other PCs: {url}"),
+        (None, Some(e)) => println!("{e}"),
+        _ => {}
+    }
     let stop = ctrl_c();
     let answers = stdin_lines();
     let mut asked = std::collections::HashSet::new();

@@ -22,7 +22,12 @@ pub struct LanesApp {
     hidden: bool,
     quitting: bool,
     #[cfg(target_os = "macos")]
-    mac_status: Option<(std::time::Instant, crate::mac::permissions::Status, crate::mac::firewall::Status)>,
+    mac_status: Option<(
+        std::time::Instant,
+        crate::mac::permissions::Status,
+        crate::mac::firewall::Status,
+        Vec<std::path::PathBuf>,
+    )>,
     #[cfg(target_os = "macos")]
     mac_note: Option<String>,
     #[cfg(windows)]
@@ -213,6 +218,14 @@ impl LanesApp {
                         "Open {} on another PC in the same network. It shows up here on its own.",
                         brand::NAME
                     )));
+                    if let Some(url) = self.ctl.download_page_url() {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(format!("Lanes not on it yet? Open {url} there to get it."))
+                                .size(12.5)
+                                .color(FAINT),
+                        );
+                    }
                     ui.add_space(10.0);
                 });
             });
@@ -457,7 +470,33 @@ impl LanesApp {
                     }
                 });
             }
-            setting_row(ui, "Port", "UDP, for connections (discovery uses 47801)", |ui| {
+            if !cfg!(target_os = "macos") {
+                let url = self.ctl.download_page_url();
+                let help = match &url {
+                    Some(u) if self.ctl.download_page_has_mac_app() => format!("{u} — Lanes for Windows and Mac"),
+                    Some(u) => format!("{u} — open it on another PC to get Lanes"),
+                    None => "A page your other PCs open in a browser to get Lanes".into(),
+                };
+                setting_row(ui, "Download page", &help, |ui| {
+                    let mut on = self.ctl.settings().download_page.enabled;
+                    if toggle(ui, &mut on).changed() {
+                        self.ctl.update_settings(|s| s.download_page.enabled = on);
+                    }
+                    if let Some(u) = &url {
+                        if secondary_button(ui, "Open").clicked() {
+                            open_path(std::path::Path::new(u));
+                        }
+                        if secondary_button(ui, "Copy").clicked() {
+                            ui.ctx().copy_text(u.clone());
+                        }
+                    }
+                });
+                if let Some(e) = self.ctl.download_page_error() {
+                    ui.label(RichText::new(e).size(12.5).color(DANGER));
+                    ui.add_space(6.0);
+                }
+            }
+            setting_row(ui, "Port", "UDP for connections, TCP for the download page", |ui| {
                 let mut port = self.ctl.settings().host.port;
                 if ui.add(egui::DragValue::new(&mut port).range(1024..=65535)).changed() {
                     self.ctl.update_settings(|s| s.host.port = port);
@@ -489,11 +528,11 @@ impl LanesApp {
             return;
         }
         let now = std::time::Instant::now();
-        if self.mac_status.as_ref().is_none_or(|(at, _, _)| now.duration_since(*at) > Duration::from_secs(2)) {
-            self.mac_status = Some((now, permissions::status(), firewall::status()));
+        if self.mac_status.as_ref().is_none_or(|(at, ..)| now.duration_since(*at) > Duration::from_secs(2)) {
+            self.mac_status = Some((now, permissions::status(), firewall::status(), crate::mac::installed_copies()));
         }
-        let (_, perms, fw) = self.mac_status.clone().expect("just set");
-        if perms.screen_recording && perms.accessibility && !fw.blocks_lanes() {
+        let (_, perms, fw, copies) = self.mac_status.clone().expect("just set");
+        if perms.screen_recording && perms.accessibility && !fw.blocks_lanes() && copies.len() <= 1 {
             return;
         }
         notice_card(
@@ -506,6 +545,30 @@ impl LanesApp {
         let mut refresh = false;
         card(ui, |ui| {
             ui.set_width(ui.available_width());
+            if copies.len() > 1 {
+                let names: Vec<String> =
+                    copies.iter().map(|c| c.file_name().unwrap_or_default().to_string_lossy().to_string()).collect();
+                let running = crate::mac::firewall::app_path()
+                    .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+                    .unwrap_or_else(|| "this one".into());
+                let mut trash = false;
+                setting_row(
+                    ui,
+                    &format!("{} copies of Lanes", copies.len()),
+                    &format!(
+                        "{}. macOS treats each copy as its own app with its own permissions. This window is {running}.",
+                        names.join(", ")
+                    ),
+                    |ui| trash = secondary_button(ui, "Move the others to the Bin").clicked(),
+                );
+                if trash {
+                    self.mac_note = Some(match crate::mac::trash_other_copies() {
+                        Ok(n) => format!("Moved {n} other cop{} to the Bin.", if n == 1 { "y" } else { "ies" }),
+                        Err(e) => format!("Couldn't move them ({e}). Drag the other copies to the Bin in Finder."),
+                    });
+                    refresh = true;
+                }
+            }
             let row = |ui: &mut Ui, ok: bool, title: &str, help: &str, action: &str| -> bool {
                 let mut clicked = false;
                 setting_row(ui, title, help, |ui| {
@@ -544,6 +607,8 @@ impl LanesApp {
                     "Firewall",
                     if fw.block_all {
                         "The firewall blocks all incoming connections, so your PCs can't reach this Mac."
+                    } else if fw.lanes_allowed {
+                        "Lanes may accept connections from your PCs."
                     } else {
                         "Your PCs see this Mac but can't connect until Lanes may accept connections."
                     },
@@ -923,6 +988,12 @@ fn combo(
 }
 
 fn open_path(path: &std::path::Path) {
-    let program = if cfg!(windows) { "explorer.exe" } else { "xdg-open" };
+    let program = if cfg!(windows) {
+        "explorer.exe"
+    } else if cfg!(target_os = "macos") {
+        "/usr/bin/open"
+    } else {
+        "xdg-open"
+    };
     let _ = std::process::Command::new(program).arg(path).spawn();
 }

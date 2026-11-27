@@ -1,10 +1,10 @@
 //! Lanes talks to PCs on the local network only (same rule as LANPARTY). Local means: this PC, the
 //! private ranges (10/8, 172.16/12, 192.168/16, fc00::/7), link-local addresses, and any address
 //! inside a network this PC is directly attached to (some campus or hall networks hand out public
-//! addresses). Everything else is refused: incoming connections, discovery beacons and typed
-//! addresses.
+//! addresses). Everything else is refused: incoming connections, discovery beacons, the
+//! download page and typed addresses.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -61,6 +61,25 @@ fn attached_networks() -> Vec<Network> {
     }
     *c = Some((Instant::now(), nets.clone()));
     nets
+}
+
+/// This PC's own addresses.
+pub fn local_addresses() -> Vec<IpAddr> {
+    if_addrs::get_if_addrs().unwrap_or_default().into_iter().map(|i| i.ip()).collect()
+}
+
+/// The address other PCs reach this one at (the interface of the default route), if any.
+pub fn preferred_lan_ip() -> Option<Ipv4Addr> {
+    // A UDP "connect" only picks a route; nothing is sent. 192.0.2.1 is a documentation address.
+    let s = UdpSocket::bind("0.0.0.0:0").ok()?;
+    s.connect("192.0.2.1:9").ok()?;
+    match s.local_addr().ok()? {
+        SocketAddr::V4(a) if !a.ip().is_loopback() && !a.ip().is_unspecified() => Some(*a.ip()),
+        _ => if_addrs::get_if_addrs().ok()?.into_iter().find_map(|i| match i.addr {
+            if_addrs::IfAddr::V4(v4) if !v4.ip.is_loopback() && !v4.ip.is_link_local() => Some(v4.ip),
+            _ => None,
+        }),
+    }
 }
 
 #[cfg(test)]

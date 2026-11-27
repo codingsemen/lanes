@@ -4,6 +4,7 @@
 //! the client session. The UI calls verbs (`connect_peer`, `set_lanes`, …) and renders `view()`;
 //! everything long-running happens on a tokio runtime and wakes the UI through `repaint`.
 
+use crate::download::{self, PageInfo};
 use anyhow::{Context, Result};
 use lanes_core::logging;
 use lanes_core::settings::{DISCOVERY_PORT, Settings};
@@ -14,7 +15,7 @@ use lanes_engine::host::{self, HostConfig, HostEvent, PairingRequest};
 use lanes_engine::media::{BgraFrame, FrameSink, HostPlatform, SessionStats};
 use lanes_engine::trust::{Fingerprint, Identity, TrustStore, TrustedDevice};
 use lanes_engine::{DesktopRequest, Welcome};
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -62,6 +63,10 @@ pub struct Options {
     pub platform: Arc<dyn HostPlatform>,
     pub viewer: Box<dyn Viewer>,
     pub machine_name: String,
+    /// The program the download page hands out (`None` = no page: Macs, short CLI commands).
+    pub page_program: Option<PathBuf>,
+    /// Where the download page listens (all interfaces normally).
+    pub page_ip: IpAddr,
 }
 
 impl Options {
@@ -73,6 +78,9 @@ impl Options {
             platform,
             viewer,
             machine_name: machine_name(),
+            // A Mac can't hand out anything useful yet (its own app would need zipping).
+            page_program: if cfg!(target_os = "macos") { None } else { std::env::current_exe().ok() },
+            page_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         }
     }
 }
@@ -167,6 +175,14 @@ pub struct Guest {
     pub lanes: usize,
 }
 
+struct PageRunner {
+    stop: watch::Sender<bool>,
+    task: tokio::task::JoinHandle<Result<()>>,
+    /// The port asked for (the host port); `port` is what it got.
+    wanted: u16,
+    port: u16,
+}
+
 struct HostRunner {
     stop: watch::Sender<bool>,
     task: tokio::task::JoinHandle<Result<()>>,
@@ -206,6 +222,12 @@ pub struct Controller {
     client_target: Option<(String, Option<Fingerprint>, String)>,
 
     toasts: Vec<Toast>,
+
+    page: Option<PageRunner>,
+    page_info: watch::Sender<PageInfo>,
+    page_program: Option<PathBuf>,
+    page_ip: IpAddr,
+    page_error: Option<String>,
 }
 
 const TOAST_TTL: Duration = Duration::from_secs(6);
@@ -252,7 +274,17 @@ impl Controller {
             }
         };
 
+        let page_info = watch::channel(PageInfo {
+            name: settings.display_name(&opts.machine_name),
+            version: crate::cli::VERSION.to_string(),
+        })
+        .0;
         let mut me = Self {
+            page: None,
+            page_info,
+            page_program: opts.page_program,
+            page_ip: opts.page_ip,
+            page_error: None,
             rt,
             opts_viewer: opts.viewer,
             platform: opts.platform,
@@ -281,6 +313,7 @@ impl Controller {
             toasts: Vec::new(),
         };
         me.apply_host();
+        me.apply_page();
         Ok(me)
     }
 
@@ -332,6 +365,22 @@ impl Controller {
             .collect()
     }
 
+    /// Address of this PC's download page (`None` while it's off or on a Mac).
+    pub fn download_page_url(&self) -> Option<String> {
+        let port = self.page.as_ref()?.port;
+        download::server::url(port).or_else(|| Some(format!("http://{}:{port}", self.page_ip)))
+    }
+
+    /// The download page can't run (port problem); `None` when it runs or is off.
+    pub fn download_page_error(&self) -> Option<&str> {
+        self.page_error.as_deref()
+    }
+
+    /// Whether this PC can offer the Mac app (`Lanes-macOS.zip` next to the program).
+    pub fn download_page_has_mac_app(&self) -> bool {
+        self.page_program.as_ref().is_some_and(|p| download::server::mac_zip_path(p).is_file())
+    }
+
     pub fn trusted_devices(&self) -> Vec<TrustedDevice> {
         self.trust.lock().expect("lock").devices()
     }
@@ -367,6 +416,7 @@ impl Controller {
 
     fn applied(&mut self, old: &Settings) {
         self.apply_host();
+        self.apply_page();
         self.announce.send_if_modified(|a| {
             let next = Announcement {
                 name: self.settings.display_name(&self.machine),
@@ -598,7 +648,46 @@ impl Controller {
         }
     }
 
+    fn apply_page(&mut self) {
+        let wanted = self.settings.download_page.enabled && self.page_program.is_some();
+        let port = self.settings.host.port;
+        let name = self.settings.display_name(&self.machine);
+        self.page_info.send_if_modified(|i| std::mem::replace(&mut i.name, name.clone()) != name);
+        if self.page.as_ref().is_some_and(|p| !wanted || p.wanted != port || p.task.is_finished()) {
+            let p = self.page.take().expect("checked");
+            let _ = p.stop.send(true);
+            let _ = self.rt.block_on(async { tokio::time::timeout(Duration::from_secs(2), p.task).await });
+        }
+        if !wanted {
+            self.page_error = None;
+            return;
+        }
+        if self.page.is_some() {
+            return;
+        }
+        let Some(program) = self.page_program.clone() else { return };
+        // Turning a std listener into a tokio one needs the runtime context.
+        let _guard = self.rt.enter();
+        match download::server::bind(self.page_ip, port) {
+            Ok(listener) => {
+                let got = listener.local_addr().map(|a| a.port()).unwrap_or(port);
+                let (stop, stop_rx) = watch::channel(false);
+                let task =
+                    self.rt.spawn(download::server::serve(listener, self.page_info.subscribe(), program, stop_rx));
+                self.page = Some(PageRunner { stop, task, wanted: port, port: got });
+                self.page_error = None;
+            }
+            Err(e) => {
+                logging::error(format!("download page unavailable: {e}"));
+                self.page_error = Some(format!("Can't open the download page (TCP {port}): {e}"));
+            }
+        }
+    }
+
     pub fn shutdown(&mut self) {
+        if let Some(p) = self.page.take() {
+            let _ = p.stop.send(true);
+        }
         self.stop_client();
         let _ = self.discovery_stop.send(true);
         if let Some(h) = self.host.take() {
@@ -759,6 +848,8 @@ mod tests {
             platform: test_pattern_platform(),
             viewer: Box::new(HeadlessViewer),
             machine_name: "test".into(),
+            page_program: None,
+            page_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
         };
         let mut opts = opts;
         tweak(&mut opts);
@@ -843,6 +934,31 @@ mod tests {
         a.ctl.shutdown();
         let _ = std::fs::remove_dir_all(&a.dir);
         let _ = std::fs::remove_dir_all(&b.dir);
+    }
+
+    #[test]
+    fn download_page_serves_this_program_and_can_be_turned_off() {
+        let pdir = std::env::temp_dir().join(format!("lanes-ctl-program-{}", std::process::id()));
+        std::fs::create_dir_all(&pdir).unwrap();
+        let program = pdir.join("lanes");
+        std::fs::write(&program, b"MZ the lanes program").unwrap();
+        let p = program.clone();
+        let mut a =
+            pc_with("dl", "Desk PC", free_udp_port(), free_udp_port(), vec![], move |o| o.page_program = Some(p));
+        let url = a.ctl.download_page_url().expect("on by default");
+        let port: u16 = url.rsplit(':').next().unwrap().parse().unwrap();
+        let page = SocketAddr::from(([127, 0, 0, 1], port));
+        let (status, _, body) =
+            download::server::get(page, "GET", &format!("/download/{}", download::page::DOWNLOAD_NAME), "");
+        assert_eq!((status.as_str(), &body[..]), ("HTTP/1.1 200 OK", &b"MZ the lanes program"[..]));
+        assert!(!a.ctl.download_page_has_mac_app());
+
+        a.ctl.update_settings(|s| s.download_page.enabled = false);
+        assert_eq!(a.ctl.download_page_url(), None);
+        assert!(std::net::TcpStream::connect(page).is_err(), "page closed");
+        a.ctl.shutdown();
+        let _ = std::fs::remove_dir_all(&a.dir);
+        let _ = std::fs::remove_dir_all(pdir);
     }
 
     #[test]
