@@ -28,6 +28,7 @@ USAGE:
   lanes devices                       list paired devices
   lanes forget NAME                   unpair a device
   lanes set-lanes <1-3>               number of lanes (a running window applies it live)
+  lanes remember ADDRESS              ask that PC directly from now on (e.g. through a VPN)
   lanes diagnose [--input]            check screen capture, permissions and the encoder here
                                       (--input: also move the pointer to check mouse control)
   lanes settings-path | --version | --help";
@@ -43,6 +44,7 @@ pub enum Command {
     SetLanes(u8),
     SettingsPath,
     Diagnose { input: bool },
+    Remember(String),
     Version,
     Help,
 }
@@ -80,6 +82,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             .map(Command::SetLanes)
             .ok_or_else(|| format!("lanes must be {MIN_DESKTOPS}..={MAX_DESKTOPS}")),
         Some("settings-path") => Ok(Command::SettingsPath),
+        Some("remember") => Ok(Command::Remember(a.get(1).ok_or("remember needs a PC address")?.to_string())),
         Some("diagnose") => {
             known_flags(&a[1..], &["--input"])?;
             Ok(Command::Diagnose { input: flag("--input") })
@@ -155,6 +158,14 @@ fn execute(cmd: Command) -> Result<()> {
         Command::Window { .. } => unreachable!("handled by main"),
         Command::Version => println!("{} {VERSION}", brand::NAME),
         Command::Diagnose { input } => diagnose(input)?,
+        Command::Remember(address) => {
+            let mut store = SettingsStore::new(SettingsStore::default_path());
+            let (mut s, _) = store.load()?;
+            s.discovery.addresses.insert(0, address.clone());
+            s.normalize();
+            store.save(&s)?;
+            println!("{} asks {address} directly from now on.", brand::NAME);
+        }
         Command::Help => println!("{USAGE}"),
         Command::SettingsPath => println!("{}", SettingsStore::default_path().display()),
         Command::SetLanes(n) => {
@@ -361,6 +372,8 @@ mod tests {
         assert!(p(&["host", "--fast"]).is_err());
         assert_eq!(p(&["diagnose"]), Ok(Command::Diagnose { input: false }));
         assert_eq!(p(&["diagnose", "--input"]), Ok(Command::Diagnose { input: true }));
+        assert_eq!(p(&["remember", "192.168.1.20"]), Ok(Command::Remember("192.168.1.20".into())));
+        assert!(p(&["remember"]).is_err());
         assert!(p(&["discover", "--seconds", "x"]).is_err());
         assert!(p(&["bogus"]).is_err());
     }

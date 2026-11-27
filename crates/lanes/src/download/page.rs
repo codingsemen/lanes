@@ -240,10 +240,13 @@ for old in "$dest"/Lanes\ *.app; do
 done
 mv "$tmp/Lanes.app" "$dest/"
 xattr -dr com.apple.quarantine "$dest/Lanes.app" 2>/dev/null || true
+# Remember this PC: the Mac asks it directly (gets through VPNs that drop what it didn't ask for).
+"$dest/Lanes.app/Contents/MacOS/lanes" remember {pc} >/dev/null 2>&1 || true
 open "$dest/Lanes.app"
 printf 'Lanes is starting from %s. %s shows up under Nearby PCs.\n' "$dest" {name}
 "#,
         from_comment = from.replace('\n', " "),
+        pc = q(authority.rsplit_once(':').map_or(authority, |(h, _)| h)),
         from = q(&from),
         url = q(&url),
         name = q(&clean(name)),
@@ -520,6 +523,7 @@ mod tests {
         ));
         assert!(sh.contains(r"'Bob'\''s PC'\''; rm -rf ~ #'"), "{sh}");
         assert!(sh.contains("xattr -dr com.apple.quarantine"));
+        assert!(sh.contains("/Contents/MacOS/lanes\" remember '192.168.1.20'"), "the Mac remembers this PC: {sh}");
     }
 
     #[test]

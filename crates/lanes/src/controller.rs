@@ -11,7 +11,7 @@ use lanes_core::settings::{DISCOVERY_PORT, Settings};
 use lanes_core::store::{SettingsStore, data_dir, migrate_legacy_data_dir};
 use lanes_engine::client::{self, ClientConfig, Ended};
 use lanes_engine::discovery::{self, Announcement, Discovery, PeerTable, Targets};
-use lanes_engine::host::{self, HostConfig, HostEvent, PairingRequest};
+use lanes_engine::host::{self, HostConfig, HostEvent, PairingRequest, StandbyRegistry};
 use lanes_engine::media::{BgraFrame, FrameSink, HostPlatform, SessionStats};
 use lanes_engine::trust::{Fingerprint, Identity, TrustStore, TrustedDevice};
 use lanes_engine::{DesktopRequest, Welcome};
@@ -228,6 +228,12 @@ pub struct Controller {
     toasts: Vec<Toast>,
 
     pin_to_lan: bool,
+    /// Remembered PCs that discovery asks directly.
+    direct_tx: watch::Sender<Vec<SocketAddr>>,
+    /// PCs the host keeps a standby connection to (see `host::HostConfig::standby_to`).
+    standby_tx: watch::Sender<Vec<(SocketAddr, Fingerprint)>>,
+    /// Standby connections other PCs opened to this one.
+    standby: StandbyRegistry,
     page: Option<PageRunner>,
     page_info: watch::Sender<PageInfo>,
     page_program: Option<PathBuf>,
@@ -254,6 +260,7 @@ impl Controller {
         let name = settings.display_name(&opts.machine_name);
         let (announce, announce_rx) =
             watch::channel(Announcement { name, port: settings.host.port, sharing: settings.host.enabled });
+        let (direct_tx, direct_rx) = watch::channel(direct_addresses(&settings));
         let (discovery_stop, stop_rx) = watch::channel(false);
         let peers: PeerTable = Arc::default();
         let discovery_error = match discovery::bind_with(opts.discovery_bind, opts.pin_to_lan) {
@@ -263,7 +270,7 @@ impl Controller {
                     targets: opts.discovery_targets.clone(),
                     my_id: identity.fingerprint,
                     version: crate::cli::VERSION.to_string(),
-                    direct: Vec::new(),
+                    direct: direct_rx,
                 };
                 let (peers, wake) = (peers.clone(), wake.clone());
                 rt.spawn(async move {
@@ -286,6 +293,9 @@ impl Controller {
         .0;
         let mut me = Self {
             pin_to_lan: opts.pin_to_lan,
+            direct_tx,
+            standby_tx: watch::channel(Vec::new()).0,
+            standby: StandbyRegistry::default(),
             page: None,
             page_info,
             page_program: opts.page_program,
@@ -387,6 +397,12 @@ impl Controller {
         self.page_program.as_ref().is_some_and(|p| download::server::mac_zip_path(p).is_file())
     }
 
+    /// That PC opened a standby connection to this one (it may not be reachable otherwise).
+    #[cfg(test)]
+    pub fn has_standby_from(&self, id: &Fingerprint) -> bool {
+        host::standby_connection(&self.standby, id).is_some()
+    }
+
     pub fn trusted_devices(&self) -> Vec<TrustedDevice> {
         self.trust.lock().expect("lock").devices()
     }
@@ -421,6 +437,8 @@ impl Controller {
     }
 
     fn applied(&mut self, old: &Settings) {
+        let direct = direct_addresses(&self.settings);
+        self.direct_tx.send_if_modified(|d| std::mem::replace(d, direct.clone()) != direct);
         self.apply_host();
         self.apply_page();
         self.announce.send_if_modified(|a| {
@@ -462,8 +480,14 @@ impl Controller {
             desktops: desktop_requests(&self.settings),
             identity: self.identity.clone(),
             trust: self.trust.clone(),
+            // That PC dialed this one (it can't be reached, e.g. behind a VPN): use its connection.
+            via: expected.and_then(|fp| host::standby_connection(&self.standby, &fp)),
         };
-        logging::info(format!("connecting to {label} ({target}), {} lane(s)", cfg.desktops.len()));
+        logging::info(format!(
+            "connecting to {label} ({target}), {} lane(s){}",
+            cfg.desktops.len(),
+            if cfg.via.is_some() { ", over the connection it opened" } else { "" }
+        ));
         self.client = Some(self.opts_viewer.start(self.rt.handle(), &self.settings, cfg, self.wake.clone()));
         self.client_state = ClientState::Connecting { to: label.clone() };
         self.client_target = Some((target, expected, label));
@@ -580,6 +604,12 @@ impl Controller {
             self.toast(Level::Error, format!("Sharing stopped: {why}"));
         }
 
+        // Keep a standby connection to every PC we see that's sharing: if it can't reach this one
+        // (VPN), it can still start a session over the connection we opened.
+        let targets: Vec<(SocketAddr, Fingerprint)> =
+            discovery::snapshot(&self.peers).into_iter().filter(|p| p.sharing).map(|p| (p.address, p.id)).collect();
+        self.standby_tx.send_if_modified(|t| std::mem::replace(t, targets.clone()) != targets);
+
         self.pump_client();
         self.toasts.retain(|t| t.at.elapsed() < TOAST_TTL);
     }
@@ -638,6 +668,8 @@ impl Controller {
                 trust: self.trust.clone(),
                 pairing: Some(self.pairing_tx.clone()),
                 events: Some(self.host_events_tx.clone()),
+                standby_to: Some(self.standby_tx.subscribe()),
+                standby_from: Some(self.standby.clone()),
                 pin_to_lan: self.pin_to_lan,
             };
             let (stop, stop_rx) = watch::channel(false);
@@ -704,6 +736,23 @@ impl Controller {
         // Give discovery a moment to say goodbye.
         self.rt.block_on(async { tokio::time::sleep(Duration::from_millis(100)).await });
     }
+}
+
+/// Discovery addresses of the remembered PCs (names are looked up; unknown ones skipped).
+fn direct_addresses(settings: &Settings) -> Vec<SocketAddr> {
+    use std::net::ToSocketAddrs;
+    settings
+        .discovery
+        .addresses
+        .iter()
+        .filter_map(|a| {
+            let host = a
+                .rsplit_once(':')
+                .filter(|(h, p)| !h.contains(':') && p.parse::<u16>().is_ok())
+                .map_or(a.as_str(), |(h, _)| h);
+            (host, DISCOVERY_PORT).to_socket_addrs().ok()?.find(|s| s.is_ipv4())
+        })
+        .collect()
 }
 
 pub fn desktop_requests(settings: &Settings) -> Vec<DesktopRequest> {
@@ -898,6 +947,10 @@ mod tests {
         assert!(!desk.paired);
         assert_eq!(desk.address.port(), qa);
 
+        // Both share, so each keeps a standby connection to the other; connecting uses it.
+        until("standby connections both ways", &mut [&mut a, &mut b], |p| {
+            p[0].ctl.has_standby_from(&p[1].ctl.fingerprint()) && p[1].ctl.has_standby_from(&p[0].ctl.fingerprint())
+        });
         b.ctl.connect_peer(&desk);
         until("pairing prompt on desk pc", &mut [&mut a, &mut b], |p| !p[0].ctl.incoming().is_empty());
         let req = &a.ctl.incoming()[0];

@@ -23,8 +23,21 @@ pub struct Settings {
     pub host: HostSettings,
     pub client: ClientSettings,
     pub download_page: DownloadPageSettings,
+    pub discovery: DiscoverySettings,
     pub ui: UiSettings,
 }
+
+/// Finding other PCs beyond broadcasts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiscoverySettings {
+    /// PCs to ask directly (IP or name), e.g. the PC this Mac got Lanes from. Their answers get
+    /// through even where a VPN drops what this machine didn't ask for.
+    pub addresses: Vec<String>,
+}
+
+/// At most this many remembered addresses.
+pub const MAX_ADDRESSES: usize = 16;
 
 /// The page other PCs and Macs open in a browser to get Lanes from this PC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,6 +142,7 @@ impl Default for Settings {
             host: HostSettings::default(),
             client: ClientSettings::default(),
             download_page: DownloadPageSettings::default(),
+            discovery: DiscoverySettings::default(),
             ui: UiSettings::default(),
         }
     }
@@ -175,6 +189,11 @@ impl Settings {
             }
             self.schema = SCHEMA_VERSION;
         }
+
+        let mut seen = std::collections::BTreeSet::new();
+        self.discovery.addresses.retain(|a| !a.trim().is_empty() && seen.insert(a.trim().to_lowercase()));
+        self.discovery.addresses.iter_mut().for_each(|a| *a = a.trim().to_string());
+        self.discovery.addresses.truncate(MAX_ADDRESSES);
 
         let clamped = self.desktop_count.clamp(MIN_DESKTOPS, MAX_DESKTOPS);
         if clamped != self.desktop_count {
