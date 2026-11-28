@@ -432,6 +432,7 @@ impl LaneSession {
             match create_window(&title, mon.rect, place.fullscreen, Some(place.normal)) {
                 Ok(hwnd) => {
                     self.shared.frames.lock().expect("lock").entry(d.desktop).or_insert((0, None)).0 = hwnd.0 as isize;
+                    super::keyhook::register(hwnd, self.input.clone());
                     VIEWERS.with(|v| {
                         v.borrow_mut().insert(
                             hwnd.0 as isize,
@@ -487,6 +488,7 @@ impl LaneSession {
     fn close_windows(&mut self) {
         self.shared.audio.lock().expect("lock").take(); // stops the sound with the windows
         for hwnd in self.windows.drain(..) {
+            super::keyhook::unregister(hwnd);
             if let Some(v) = VIEWERS.with(|v| v.borrow_mut().remove(&(hwnd.0 as isize))) {
                 let place = current_place(&v, hwnd);
                 PLACES.with(|p| p.borrow_mut().insert(v.desktop, place));

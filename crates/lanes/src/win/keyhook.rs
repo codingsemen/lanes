@@ -1,0 +1,120 @@
+//! Windows' own shortcuts go to the other PC while a lane window is in front: the Windows key
+//! (⌘ on a Mac) and everything pressed with it, Alt+Tab, Alt+Esc and Ctrl+Esc. Windows acts on
+//! those before any window sees them, so a low-level keyboard hook takes them first and sends
+//! them to the lane's session. Ctrl+Alt+Del and Windows+L stay with Windows (it doesn't let
+//! anyone take them), and so does Ctrl+Shift+Esc (Task Manager, a way out).
+//!
+//! The hook runs on its own thread (Windows drops a hook that answers slowly, and the lane
+//! windows' thread also draws).
+
+use lanes_engine::InputEvent;
+use std::sync::{Mutex, Once};
+use tokio::sync::mpsc::UnboundedSender;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_RWIN, VK_SHIFT, VK_TAB,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, GetForegroundWindow, GetMessageW, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, LLKHF_EXTENDED, LLKHF_INJECTED,
+    LLKHF_UP, MSG, SetWindowsHookExW, WH_KEYBOARD_LL,
+};
+
+/// Lane windows and where their keys go.
+static LANES: Mutex<Vec<(isize, UnboundedSender<InputEvent>)>> = Mutex::new(Vec::new());
+/// Keys whose press was taken (their release is taken too, wherever the focus is by then).
+static TAKEN: Mutex<[bool; 256]> = Mutex::new([false; 256]);
+
+/// Sends this lane window's shortcuts to `input` while it's in front.
+pub fn register(hwnd: HWND, input: UnboundedSender<InputEvent>) {
+    static START: Once = Once::new();
+    START.call_once(|| {
+        let _ = std::thread::Builder::new().name("keyboard-hook".into()).spawn(run);
+    });
+    LANES.lock().expect("lock").push((hwnd.0 as isize, input));
+}
+
+pub fn unregister(hwnd: HWND) {
+    LANES.lock().expect("lock").retain(|(h, _)| *h != hwnd.0 as isize);
+}
+
+fn run() {
+    // SAFETY: the hook procedure is 'static; this thread pumps messages for as long as the
+    // process runs (a low-level hook is called through its installing thread's message loop).
+    unsafe {
+        let module = GetModuleHandleW(None).ok().map(|m| m.into());
+        if let Err(e) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook), module, 0) {
+            lanes_core::logging::warn(format!("keyboard: Windows' shortcuts stay on this PC ({e})"));
+            return;
+        }
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {}
+    }
+}
+
+/// Whether a key press goes to the other PC instead of Windows (`win`: a Windows key is held).
+fn takes(vk: u16, win: bool, alt: bool, ctrl: bool, shift: bool) -> bool {
+    let is = |k: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY| vk == k.0;
+    is(VK_LWIN) || is(VK_RWIN) || win || (alt && (is(VK_TAB) || is(VK_ESCAPE))) || (ctrl && !shift && is(VK_ESCAPE))
+}
+
+unsafe extern "system" fn hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 {
+        // SAFETY: for WH_KEYBOARD_LL, lparam points to a KBDLLHOOKSTRUCT.
+        let k = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+        if k.flags.0 & LLKHF_INJECTED.0 == 0 && k.vkCode < 256 {
+            let (vk, up) = (k.vkCode as usize, k.flags.0 & LLKHF_UP.0 != 0);
+            let event =
+                InputEvent::Key { scancode: k.scanCode as u16, extended: k.flags.0 & LLKHF_EXTENDED.0 != 0, down: !up };
+            let mut taken = TAKEN.lock().expect("lock");
+            let target = if up {
+                std::mem::take(&mut taken[vk]).then(|| foreground_lane().or_else(any_lane)).flatten()
+            } else {
+                // SAFETY: plain key state reads.
+                let held = |k: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY| unsafe {
+                    GetAsyncKeyState(k.0 as i32) < 0
+                };
+                let win = taken[VK_LWIN.0 as usize] || taken[VK_RWIN.0 as usize];
+                let alt = k.flags.0 & LLKHF_ALTDOWN.0 != 0;
+                foreground_lane()
+                    .filter(|_| taken[vk] || takes(vk as u16, win, alt, held(VK_CONTROL), held(VK_SHIFT)))
+                    .inspect(|_| taken[vk] = true)
+            };
+            if let Some(input) = target {
+                let _ = input.send(event);
+                return LRESULT(1); // Windows doesn't see it
+            }
+        }
+    }
+    // SAFETY: passes the event on as every hook must.
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+/// The session of the lane window in front, if one is.
+fn foreground_lane() -> Option<UnboundedSender<InputEvent>> {
+    // SAFETY: plain Win32 call.
+    let front = unsafe { GetForegroundWindow() }.0 as isize;
+    LANES.lock().expect("lock").iter().find(|(h, _)| *h == front).map(|(_, tx)| tx.clone())
+}
+
+/// Any lane's session (a release after the focus moved away still goes where its press went).
+fn any_lane() -> Option<UnboundedSender<InputEvent>> {
+    LANES.lock().expect("lock").first().map(|(_, tx)| tx.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_shortcuts_are_taken_and_task_manager_is_not() {
+        let (lwin, tab, esc, c) = (VK_LWIN.0, VK_TAB.0, VK_ESCAPE.0, b'C' as u16);
+        assert!(takes(lwin, false, false, false, false), "the Windows key itself");
+        assert!(takes(c, true, false, false, false), "Windows+C");
+        assert!(takes(tab, false, true, false, false), "Alt+Tab");
+        assert!(takes(esc, false, false, true, false), "Ctrl+Esc");
+        assert!(!takes(esc, false, false, true, true), "Ctrl+Shift+Esc stays");
+        assert!(!takes(c, false, false, true, false), "Ctrl+C goes the normal way");
+        assert!(!takes(tab, false, false, false, false));
+    }
+}
