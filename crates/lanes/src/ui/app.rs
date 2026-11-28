@@ -543,6 +543,114 @@ impl LanesApp {
             });
             ui.add_space(10.0);
 
+            // Its choices (kept for this PC) in two rows, and Connect: beside them when there's
+            // room, else under them. They come first, so their menus open downwards.
+            let (text, style) = if active {
+                ("Viewing", MUTED_STYLE)
+            } else if !p.sharing {
+                ("Not sharing", MUTED_STYLE)
+            } else if p.paired {
+                ("Connect", PRIMARY)
+            } else {
+                ("Pair and connect", PRIMARY)
+            };
+            let width = ui.available_width();
+            let beside = width >= 820.0;
+            let mut choices = |ui: &mut Ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                    ui.horizontal(|ui| {
+                        ui.horizontal(|ui| {
+                            field(ui, "Lanes");
+                            if let Some(i) = pills(ui, &["1", "2", "3"], lanes.saturating_sub(1)) {
+                                change = Some(HostPrefs { lanes: Some(i as u8 + 1), ..prefs.clone() });
+                            }
+                        });
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            field(ui, "Its screen");
+                            let own = |v: bool| if v { "Mirrors lane 1" } else { "Used as a lane" };
+                            combo(ui, ("own", p.id), 130.0, own(prefs.virtual_only), |ui| {
+                                for v in [false, true] {
+                                    if ui.selectable_label(prefs.virtual_only == v, own(v)).clicked() {
+                                        change = Some(HostPrefs { virtual_only: v, ..prefs.clone() });
+                                    }
+                                }
+                            });
+                        });
+                        ui.horizontal(|ui| {
+                            field(ui, "Missing");
+                            combo(ui, ("virtual", p.id), 170.0, &virtual_label(prefs.virtual_screens), |ui| {
+                                let options = std::iter::once(VirtualScreens::MatchMonitor)
+                                    .chain(VIRTUAL_SIZES.iter().map(|&(w, h)| VirtualScreens::Size(w, h)))
+                                    .chain(std::iter::once(VirtualScreens::Off));
+                                for v in options {
+                                    if ui.selectable_label(prefs.virtual_screens == v, virtual_label(v)).clicked() {
+                                        change = Some(HostPrefs { virtual_screens: v, ..prefs.clone() });
+                                    }
+                                }
+                            });
+                        });
+                    });
+                    ui.horizontal(|ui| {
+                        ui.horizontal(|ui| {
+                            field(ui, "Size");
+                            combo(ui, ("res", p.id), 90.0, &resolution_label(prefs.max_height), |ui| {
+                                for h in RESOLUTIONS {
+                                    if ui.selectable_label(prefs.max_height == h, resolution_label(h)).clicked() {
+                                        change = Some(HostPrefs { max_height: h, ..prefs.clone() });
+                                    }
+                                }
+                            });
+                        });
+                        ui.horizontal(|ui| {
+                            field(ui, "Fps");
+                            let fps = prefs.fps.unwrap_or(0);
+                            combo(ui, ("fps", p.id), 90.0, &fps_label(fps), |ui| {
+                                for f in std::iter::once(0).chain(FRAME_RATES) {
+                                    if ui.selectable_label(fps == f, fps_label(f)).clicked() {
+                                        change = Some(HostPrefs { fps: (f > 0).then_some(f), ..prefs.clone() });
+                                    }
+                                }
+                            });
+                        });
+                        ui.horizontal(|ui| {
+                            field(ui, "Codec");
+                            combo(ui, ("codec", p.id), 74.0, codec_label(prefs.codec), |ui| {
+                                for c in [CodecPref::H264, CodecPref::Hevc] {
+                                    if ui.selectable_label(prefs.codec == c, codec_label(c)).clicked() {
+                                        change = Some(HostPrefs { codec: c, ..prefs.clone() });
+                                    }
+                                }
+                            });
+                        });
+                        ui.horizontal(|ui| {
+                            field(ui, "Encoder");
+                            combo(ui, ("enc", p.id), 100.0, encoder_label(prefs.encoder), |ui| {
+                                for e in [EncoderPref::Auto, EncoderPref::Hardware, EncoderPref::Software] {
+                                    if ui.selectable_label(prefs.encoder == e, encoder_label(e)).clicked() {
+                                        change = Some(HostPrefs { encoder: e, ..prefs.clone() });
+                                    }
+                                }
+                            });
+                        });
+                    });
+                });
+            };
+            if beside {
+                ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::right_to_left(Align::Max), |ui| {
+                    let r = styled_button(ui, text, style, vec2(150.0, 44.0), 13.0);
+                    connect = p.sharing && !active && r.clicked();
+                    ui.add_space(12.0);
+                    ui.with_layout(Layout::left_to_right(Align::Min), |ui| choices(ui));
+                });
+            } else {
+                choices(ui);
+                ui.add_space(10.0);
+                let r = styled_button(ui, text, style, vec2(width, 44.0), 13.0);
+                connect = p.sharing && !active && r.clicked();
+            }
+            ui.add_space(18.0);
             // Their screens (left) → your monitors (right), one line per lane.
             let theirs: Vec<String> = (0..lanes)
                 .map(|i| {
@@ -660,115 +768,6 @@ impl LanesApp {
                 // monitor carries the same lane number.
                 let end = egui::pos2(mon_area.left() - 14.0, src.center().y);
                 paint_arrow(&painter, src.right_center() + vec2(10.0, 0.0), end, if i == 0 { ACCENT_2 } else { MUTED });
-            }
-            ui.add_space(12.0);
-
-            // Its choices (kept for this PC) in two rows, and Connect: beside them when there's
-            // room, else under them.
-            let (text, style) = if active {
-                ("Viewing", MUTED_STYLE)
-            } else if !p.sharing {
-                ("Not sharing", MUTED_STYLE)
-            } else if p.paired {
-                ("Connect", PRIMARY)
-            } else {
-                ("Pair and connect", PRIMARY)
-            };
-            let width = ui.available_width();
-            let beside = width >= 820.0;
-            let mut choices = |ui: &mut Ui| {
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                    ui.horizontal(|ui| {
-                        ui.horizontal(|ui| {
-                            field(ui, "Lanes");
-                            if let Some(i) = pills(ui, &["1", "2", "3"], lanes.saturating_sub(1)) {
-                                change = Some(HostPrefs { lanes: Some(i as u8 + 1), ..prefs.clone() });
-                            }
-                        });
-                        ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            field(ui, "Its screen");
-                            let own = |v: bool| if v { "Mirrors lane 1" } else { "Used as a lane" };
-                            combo(ui, ("own", p.id), 130.0, own(prefs.virtual_only), |ui| {
-                                for v in [false, true] {
-                                    if ui.selectable_label(prefs.virtual_only == v, own(v)).clicked() {
-                                        change = Some(HostPrefs { virtual_only: v, ..prefs.clone() });
-                                    }
-                                }
-                            });
-                        });
-                        ui.horizontal(|ui| {
-                            field(ui, "Missing");
-                            combo(ui, ("virtual", p.id), 170.0, &virtual_label(prefs.virtual_screens), |ui| {
-                                let options = std::iter::once(VirtualScreens::MatchMonitor)
-                                    .chain(VIRTUAL_SIZES.iter().map(|&(w, h)| VirtualScreens::Size(w, h)))
-                                    .chain(std::iter::once(VirtualScreens::Off));
-                                for v in options {
-                                    if ui.selectable_label(prefs.virtual_screens == v, virtual_label(v)).clicked() {
-                                        change = Some(HostPrefs { virtual_screens: v, ..prefs.clone() });
-                                    }
-                                }
-                            });
-                        });
-                    });
-                    ui.horizontal(|ui| {
-                        ui.horizontal(|ui| {
-                            field(ui, "Size");
-                            combo(ui, ("res", p.id), 90.0, &resolution_label(prefs.max_height), |ui| {
-                                for h in RESOLUTIONS {
-                                    if ui.selectable_label(prefs.max_height == h, resolution_label(h)).clicked() {
-                                        change = Some(HostPrefs { max_height: h, ..prefs.clone() });
-                                    }
-                                }
-                            });
-                        });
-                        ui.horizontal(|ui| {
-                            field(ui, "Fps");
-                            let fps = prefs.fps.unwrap_or(0);
-                            combo(ui, ("fps", p.id), 90.0, &fps_label(fps), |ui| {
-                                for f in std::iter::once(0).chain(FRAME_RATES) {
-                                    if ui.selectable_label(fps == f, fps_label(f)).clicked() {
-                                        change = Some(HostPrefs { fps: (f > 0).then_some(f), ..prefs.clone() });
-                                    }
-                                }
-                            });
-                        });
-                        ui.horizontal(|ui| {
-                            field(ui, "Codec");
-                            combo(ui, ("codec", p.id), 74.0, codec_label(prefs.codec), |ui| {
-                                for c in [CodecPref::H264, CodecPref::Hevc] {
-                                    if ui.selectable_label(prefs.codec == c, codec_label(c)).clicked() {
-                                        change = Some(HostPrefs { codec: c, ..prefs.clone() });
-                                    }
-                                }
-                            });
-                        });
-                        ui.horizontal(|ui| {
-                            field(ui, "Encoder");
-                            combo(ui, ("enc", p.id), 100.0, encoder_label(prefs.encoder), |ui| {
-                                for e in [EncoderPref::Auto, EncoderPref::Hardware, EncoderPref::Software] {
-                                    if ui.selectable_label(prefs.encoder == e, encoder_label(e)).clicked() {
-                                        change = Some(HostPrefs { encoder: e, ..prefs.clone() });
-                                    }
-                                }
-                            });
-                        });
-                    });
-                });
-            };
-            if beside {
-                ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::right_to_left(Align::Max), |ui| {
-                    let r = styled_button(ui, text, style, vec2(150.0, 44.0), 13.0);
-                    connect = p.sharing && !active && r.clicked();
-                    ui.add_space(12.0);
-                    ui.with_layout(Layout::left_to_right(Align::Min), |ui| choices(ui));
-                });
-            } else {
-                choices(ui);
-                ui.add_space(10.0);
-                let r = styled_button(ui, text, style, vec2(width, 44.0), 13.0);
-                connect = p.sharing && !active && r.clicked();
             }
         });
         if let Some(next) = change {
