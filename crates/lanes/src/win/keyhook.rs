@@ -31,14 +31,24 @@ use windows::Win32::UI::WindowsAndMessaging::{
 /// not the "foreground window" (which didn't match the lane in practice), says whose keys these are.
 static FOCUSED: AtomicIsize = AtomicIsize::new(0);
 
+/// A line for the keyboard trace in the log (the first 200 of these).
+pub fn trace(text: String) {
+    static TOLD: AtomicU32 = AtomicU32::new(0);
+    if TOLD.fetch_add(1, Ordering::Relaxed) < 200 {
+        note(format!("keyboard: {text}"));
+    }
+}
+
 /// A lane window got the keyboard focus.
 pub fn focused(hwnd: HWND) {
+    trace(format!("lane {:#x} has the keyboard", hwnd.0 as isize));
     FOCUSED.store(hwnd.0 as isize, Ordering::Relaxed);
     renew(); // in case Windows dropped the hook
 }
 
 /// A lane window lost it.
 pub fn unfocused(hwnd: HWND) {
+    trace(format!("lane {:#x} lost the keyboard", hwnd.0 as isize));
     let _ = FOCUSED.compare_exchange(hwnd.0 as isize, 0, Ordering::Relaxed, Ordering::Relaxed);
 }
 
@@ -155,12 +165,11 @@ unsafe extern "system" fn hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRE
                     .filter(|_| taken[vk] || takes(vk as u16, win, alt, held(VK_CONTROL), held(VK_SHIFT)))
                     .inspect(|_| taken[vk] = true)
             };
-            // Windows key presses are noted (the first 40), to see why one isn't taken.
+            // A trace of the keys that matter here (the Windows keys, C, Tab, Space; the first
+            // 200), to see what Windows does around them. No other keys are noted.
             static TOLD: AtomicU32 = AtomicU32::new(0);
-            if !up
-                && (vk == VK_LWIN.0 as usize || vk == VK_RWIN.0 as usize)
-                && TOLD.fetch_add(1, Ordering::Relaxed) < 40
-            {
+            let traced = [VK_LWIN.0, VK_RWIN.0, b'C' as u16, VK_TAB.0, 0x20];
+            if traced.contains(&(vk as u16)) && TOLD.fetch_add(1, Ordering::Relaxed) < 200 {
                 // SAFETY: plain Win32 calls; the class name goes into a local buffer.
                 let (front, class) = unsafe {
                     let front = GetForegroundWindow();
@@ -168,12 +177,18 @@ unsafe extern "system" fn hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRE
                     let n = GetClassNameW(front, &mut buf).max(0) as usize;
                     (front.0 as isize, String::from_utf16_lossy(&buf[..n]))
                 };
-                let lanes: Vec<isize> = LANES.lock().expect("lock").iter().map(|(h, _)| *h).collect();
+                let name = match vk as u16 {
+                    v if v == VK_LWIN.0 => "Win",
+                    v if v == VK_RWIN.0 => "RWin",
+                    v if v == b'C' as u16 => "C",
+                    v if v == VK_TAB.0 => "Tab",
+                    _ => "Space",
+                };
                 note(format!(
-                    "keyboard: Windows key: lane with the focus {:#x}, window in front {front:#x} ({class}), lane windows \
-                     {lanes:x?}, from other software {}, sent to the other PC {}",
+                    "keyboard: {name} {}: lane with the focus {:#x}, in front {front:#x} ({class}){}, to the Mac {}",
+                    if up { "up" } else { "down" },
                     FOCUSED.load(Ordering::Relaxed),
-                    k.flags.0 & LLKHF_INJECTED.0 != 0,
+                    if k.flags.0 & LLKHF_INJECTED.0 != 0 { ", from other software" } else { "" },
                     target.is_some()
                 ));
             }

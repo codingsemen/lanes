@@ -50,8 +50,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowPlacement, HWND_TOP, IDC_ARROW, LoadCursorW, LoadIconW, RegisterClassExW, SIZE_MAXIMIZED, SIZE_RESTORED,
     SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
     SetForegroundWindow, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WINDOWPLACEMENT, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_KEYUP,
-    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+    WINDOW_STYLE, WINDOWPLACEMENT, WM_ACTIVATE, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_KEYDOWN,
+    WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN,
     WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
 };
@@ -669,6 +669,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         super::keyhook::focused(hwnd);
     } else if msg == WM_KILLFOCUS {
         super::keyhook::unfocused(hwnd);
+    } else if msg == WM_ACTIVATE {
+        super::keyhook::trace(format!(
+            "lane {:#x} {}",
+            hwnd.0 as isize,
+            if wparam.0 & 0xFFFF == 0 { "deactivated" } else { "activated" }
+        ));
     }
     // try_borrow: Win32 calls inside `handle` (SetCapture, ReleaseCapture) send messages
     // synchronously, re-entering this procedure; those nested messages get default handling.
