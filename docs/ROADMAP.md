@@ -22,7 +22,7 @@ New ideas go to **Backlog**.
 
 ## Milestone 1.6 — Share a Mac (current: Windows PC views the Mac)
 - [x] Screen capture with ScreenCaptureKit (macOS 12.3+), Retina screens up to 2560×1600
-- [x] Mouse and keyboard with CGEvent: PC keys by position, Windows key→⌘, Ctrl→⌃, Alt→⌥,
+- [x] Mouse and keyboard with CGEvent: PC keys by position, Ctrl→⌘, Windows key→⌃, Alt→⌥,
       double-clicks, scrolling, modifier flags on every event
 - [x] Screen Recording / Accessibility: checked, macOS prompts, permission card with
       "Open System Settings" and "Restart Lanes"

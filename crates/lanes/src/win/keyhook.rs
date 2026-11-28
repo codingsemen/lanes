@@ -1,5 +1,5 @@
 //! Windows' own shortcuts go to the other PC while a lane window is in front: the Windows key
-//! (⌘ on a Mac) and everything pressed with it, Alt+Tab, Alt+Esc and Ctrl+Esc. Windows acts on
+//! (⌃ on a Mac) and everything pressed with it, Alt+Tab, Alt+Esc and Ctrl+Esc. Windows acts on
 //! those before any window sees them, so a low-level keyboard hook takes them first and sends
 //! them to the lane's session. Ctrl+Alt+Del and Windows+L stay with Windows (it doesn't let
 //! anyone take them); Ctrl+Shift+Esc (Task Manager, a way out) is left alone on purpose.

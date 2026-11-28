@@ -945,13 +945,13 @@ impl LanesApp {
             ));
             ui.add_space(12.0);
             let keys: [(&str, &str, f32, bool); 7] = [
-                ("Ctrl", "⌃ Control", 1.3, false),
-                ("Win", "⌘ Command", 1.0, true),
+                ("Ctrl", "⌘ Command", 1.3, true),
+                ("Win", "⌃ Control", 1.0, true),
                 ("Alt", "⌥ Option", 1.0, false),
                 ("Space", "Space", 4.0, false),
                 ("Alt Gr", "⌥ Option", 1.0, false),
                 ("Menu", "Right-click", 1.0, false),
-                ("Ctrl", "⌃ Control", 1.3, false),
+                ("Ctrl", "⌘ Command", 1.3, true),
             ];
             let total: f32 = keys.iter().map(|k| k.2).sum();
             let width = ui.available_width() - 6.0 * 6.0;
@@ -977,11 +977,11 @@ impl LanesApp {
             });
             ui.add_space(18.0);
             let to_mac = [
-                ("Win + C / V", "Copy and paste"),
-                ("Win + Tab", "Switch apps"),
-                ("Win + Space", "Spotlight"),
-                ("Win + Q", "Quit the app"),
-                ("Ctrl + C", "Stop a command in Terminal"),
+                ("Ctrl + C / V", "Copy and paste"),
+                ("Ctrl + Tab", "Switch apps"),
+                ("Ctrl + Space", "Spotlight"),
+                ("Ctrl + Q", "Quit the app"),
+                ("Win + C", "Stop a command in Terminal"),
                 ("Alt + Tab", "Option + Tab"),
             ];
             let here = [

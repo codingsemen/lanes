@@ -2,7 +2,7 @@
 //!
 //! Needs the Accessibility permission (macOS drops the events silently without it; the first
 //! session shows macOS's prompt). Keys arrive as PC scan codes and go through `keymap`
-//! (Windows key → ⌘, Ctrl → ⌃, Alt → ⌥). Modifier flags are set on every event ourselves, since
+//! (Ctrl → ⌘, Windows key → ⌃, Alt → ⌥). Modifier flags are set on every event ourselves, since
 //! synthesized key events don't pick up earlier synthesized modifier presses everywhere.
 
 use super::permissions;
