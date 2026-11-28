@@ -42,18 +42,20 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_CONTROL,
+    GetAsyncKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_CONTROL,
     VK_MENU, VK_SHIFT,
 };
+use windows::Win32::UI::Input::{GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTHEADER, RID_INPUT, RIM_TYPEKEYBOARD};
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_STYLE, GetClientRect,
-    GetWindowPlacement, HWND_TOP, IDC_ARROW, LoadCursorW, LoadIconW, RegisterClassExW, SIZE_MAXIMIZED, SIZE_RESTORED,
-    SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WINDOWPLACEMENT, WM_ACTIVATE, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_KEYDOWN,
-    WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN,
-    WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+    GetWindowPlacement, HWND_TOP, IDC_ARROW, LoadCursorW, LoadIconW, RI_KEY_BREAK, RI_KEY_E0, RI_KEY_E1,
+    RegisterClassExW, SIZE_MAXIMIZED, SIZE_RESTORED, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, SWP_FRAMECHANGED,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPlacement,
+    SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WINDOWPLACEMENT, WM_ACTIVATE, WM_CLOSE, WM_DESTROY,
+    WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SETFOCUS, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW,
+    WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -659,7 +661,66 @@ fn client_rect(hwnd: HWND) -> Rect {
 
 fn key_down(vk: u16) -> bool {
     // SAFETY: plain Win32 call.
-    unsafe { GetKeyState(vk as i32) < 0 }
+    unsafe { GetAsyncKeyState(vk as i32) < 0 }
+}
+
+/// A key from raw input: (scan code, extended, pressed, virtual key). `None` for other devices
+/// and Windows' made-up keys (the extra Shift around the arrow keys, Pause's prefix).
+fn raw_key(lparam: LPARAM) -> Option<(u16, bool, bool, usize)> {
+    let mut raw = RAWINPUT::default();
+    let mut size = size_of::<RAWINPUT>() as u32;
+    // SAFETY: the buffer is a RAWINPUT of the size given; the handle comes with WM_INPUT.
+    let n = unsafe {
+        GetRawInputData(
+            HRAWINPUT(lparam.0 as *mut _),
+            RID_INPUT,
+            Some(&mut raw as *mut RAWINPUT as *mut _),
+            &mut size,
+            size_of::<RAWINPUTHEADER>() as u32,
+        )
+    };
+    if n == u32::MAX || n == 0 || raw.header.dwType != RIM_TYPEKEYBOARD.0 {
+        return None;
+    }
+    // SAFETY: a keyboard's input fills the keyboard part.
+    let k = unsafe { raw.data.keyboard };
+    let flags = k.Flags as u32;
+    let extended = flags & RI_KEY_E0 != 0;
+    if flags & RI_KEY_E1 != 0 || k.MakeCode == 0 || k.MakeCode == 0xFF || k.VKey == 0xFF {
+        return None;
+    }
+    if extended && (k.MakeCode == 0x2A || k.MakeCode == 0x36) {
+        return None; // the Shift Windows adds around arrow keys with Num Lock
+    }
+    Some((k.MakeCode, extended, flags & RI_KEY_BREAK == 0, k.VKey as usize))
+}
+
+/// A key press or release in the lane: Lanes' own shortcuts, or off to the other PC.
+fn key(v: &mut LaneWindow, hwnd: HWND, scancode: u16, extended: bool, down: bool, vk: usize) {
+    if v.panel.is_some() && vk == 0x1B {
+        return; // Esc closes the lane's panel (WM_KEYDOWN does it), it isn't for the Mac
+    }
+    let chord = key_down(VK_CONTROL.0) && key_down(VK_MENU.0) && key_down(VK_SHIFT.0);
+    if down && chord && vk == 'F' as usize {
+        let on = !v.fullscreen;
+        set_fullscreen(v, hwnd, on);
+        return;
+    }
+    if down && chord && vk == 'Q' as usize {
+        v.shared.disconnect.store(true, Ordering::Relaxed);
+        (v.shared.wake)();
+        return;
+    }
+    if matches!(vk, 0x5B | 0x5C | 0x43) {
+        super::keyhook::trace(format!(
+            "the lane got {} {}",
+            if vk == 0x43 { "C" } else { "Win" },
+            if down { "down" } else { "up" }
+        ));
+    }
+    if !super::keyhook::sent_by_hook(vk, down) {
+        let _ = v.input.send(InputEvent::Key { scancode, extended, down });
+    }
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -838,33 +899,18 @@ fn handle(v: &mut LaneWindow, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
             send(InputEvent::Wheel { delta: ((wparam.0 >> 16) & 0xFFFF) as i16, horizontal: msg == WM_MOUSEHWHEEL });
             Some(LRESULT(0))
         }
+        WM_INPUT => {
+            if let Some((scancode, extended, down, vk)) = raw_key(lparam) {
+                key(v, hwnd, scancode, extended, down, vk);
+            }
+            None // the default handling cleans up after raw input
+        }
         WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => {
-            let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
-            let chord = key_down(VK_CONTROL.0) && key_down(VK_MENU.0) && key_down(VK_SHIFT.0);
-            if down && chord && wparam.0 == 'F' as usize {
-                let on = !v.fullscreen;
-                set_fullscreen(v, hwnd, on);
-                return Some(LRESULT(0));
-            }
-            if down && wparam.0 == 'Q' as usize && chord {
-                v.shared.disconnect.store(true, Ordering::Relaxed);
-                (v.shared.wake)();
-                return Some(LRESULT(0));
-            }
-            let scancode = ((lparam.0 >> 16) & 0xFF) as u16;
-            let extended = (lparam.0 >> 24) & 1 == 1;
-            if matches!(wparam.0, 0x5B | 0x5C | 0x43) {
-                super::keyhook::trace(format!(
-                    "the lane window got {} {}",
-                    match wparam.0 {
-                        0x43 => "C",
-                        _ => "Win",
-                    },
-                    if down { "down" } else { "up" }
-                ));
-            }
-            if !super::keyhook::sent_by_hook(wparam.0, down) {
-                send(InputEvent::Key { scancode, extended, down });
+            if !super::keyhook::raw_keys(hwnd) {
+                let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+                let scancode = ((lparam.0 >> 16) & 0xFF) as u16;
+                let extended = (lparam.0 >> 24) & 1 == 1;
+                key(v, hwnd, scancode, extended, down, wparam.0);
             }
             Some(LRESULT(0)) // never let Windows act on keys locally (Alt menu, Alt+F4)
         }

@@ -69,12 +69,23 @@ fn hotkeys_off(lane: Option<HWND>) {
     };
     // SAFETY: one plain struct of the size given.
     let done = unsafe { RegisterRawInputDevices(&[device], size_of::<RAWINPUTDEVICE>() as u32) };
+    RAW.store(if done.is_ok() { lane.map_or(0, |h| h.0 as isize) } else { 0 }, Ordering::Relaxed);
     if let Err(e) = done {
         note(format!(
             "keyboard: Windows' shortcuts can't be turned {} ({e})",
             if lane.is_some() { "off" } else { "on" }
         ));
     }
+}
+
+/// The lane window that gets raw keyboard input (0: none).
+static RAW: AtomicIsize = AtomicIsize::new(0);
+
+/// Whether this lane window gets its keys as raw input. Then they come from there only: with
+/// Explorer's shortcuts off, Windows doesn't send a window the press of a key held with the
+/// Windows key (Windows+C's C), only its release; raw input has both.
+pub fn raw_keys(hwnd: HWND) -> bool {
+    RAW.load(Ordering::Relaxed) == hwnd.0 as isize
 }
 
 /// When the hook sent each key's last press and release to a lane (ms; 0: never), so the lane
