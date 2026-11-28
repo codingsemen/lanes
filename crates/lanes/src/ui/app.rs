@@ -3,7 +3,7 @@
 use super::theme::*;
 use super::widgets::*;
 use crate::controller::{ClientState, Controller, HostState, Level, PeerView};
-use eframe::egui::{self, Align, Align2, Color32, CornerRadius, Id, Layout, Margin, RichText, Stroke, Ui, vec2};
+use eframe::egui::{self, Align, Align2, Color32, CornerRadius, Id, Layout, Margin, Rect, RichText, Stroke, Ui, vec2};
 use lanes_core::brand;
 use lanes_core::settings::{
     CodecPref, DecoderPref, EncoderPref, FRAME_RATES, HostPrefs, MAX_DESKTOPS, Pacing, RESOLUTIONS, VIRTUAL_SIZES,
@@ -14,7 +14,10 @@ use std::time::Duration;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
+    Pcs,
+    Lanes,
     Devices,
+    Keys,
     Settings,
 }
 
@@ -31,6 +34,13 @@ pub struct LanesApp {
     check: Option<CheckState>,
     /// Newest pairing request the window was brought forward for.
     surfaced_request: Option<u64>,
+    /// The PC picked in the list (its route and choices show under it).
+    selected: Option<lanes_engine::trust::Fingerprint>,
+    /// Frames per second of the session, once a second (the last minute).
+    fps: std::collections::VecDeque<f32>,
+    /// When `fps` got its last number, and when the session began.
+    sampled: Option<std::time::Instant>,
+    since: Option<std::time::Instant>,
     #[cfg(target_os = "macos")]
     mac_status: Option<(
         std::time::Instant,
@@ -120,12 +130,16 @@ impl LanesApp {
             #[cfg(windows)]
             tray: crate::win::tray::Tray::new(ctx).ok(),
             ctl,
-            page: Page::Devices,
+            page: Page::Pcs,
             name_edit,
             hidden: background && cfg!(windows),
             quitting: false,
             check: None,
             surfaced_request: None,
+            selected: None,
+            fps: Default::default(),
+            sampled: None,
+            since: None,
             #[cfg(target_os = "macos")]
             mac_status: None,
             #[cfg(target_os = "macos")]
@@ -188,6 +202,21 @@ impl eframe::App for LanesApp {
             self.quitting = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
+        // The session's frame rate, once a second, for the PCs page.
+        if let ClientState::Connected { stats, .. } = self.ctl.client_state() {
+            let fps = stats.fps;
+            self.since.get_or_insert_with(std::time::Instant::now);
+            if self.sampled.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+                self.sampled = Some(std::time::Instant::now());
+                self.fps.push_back(fps);
+                while self.fps.len() > 60 {
+                    self.fps.pop_front();
+                }
+            }
+        } else {
+            (self.since, self.sampled) = (None, None);
+            self.fps.clear();
+        }
         ctx.request_repaint_after(Duration::from_millis(500));
     }
 
@@ -207,21 +236,27 @@ impl eframe::App for LanesApp {
         }
 
         egui::Panel::top("top")
-            .exact_size(64.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(SURFACE)
-                    .inner_margin(Margin::symmetric(22, 0))
-                    .stroke(Stroke::new(1.0, BORDER)),
-            )
+            .exact_size(48.0)
+            .frame(egui::Frame::new().fill(BG).inner_margin(Margin::symmetric(20, 0)).stroke(Stroke::new(1.0, BORDER)))
             .show(ui, |ui| self.top_bar(ui));
+        egui::Panel::bottom("footer")
+            .exact_size(30.0)
+            .frame(egui::Frame::new().fill(BG).inner_margin(Margin::symmetric(20, 0)).stroke(Stroke::new(1.0, BORDER)))
+            .show(ui, |ui| self.footer(ui));
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(BG).inner_margin(Margin { left: 28, right: 28, top: 24, bottom: 16 }))
+            .frame(egui::Frame::new().fill(BG).inner_margin(Margin { left: 24, right: 24, top: 20, bottom: 14 }))
             .show(ui, |ui| {
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match self.page {
-                    Page::Devices => self.devices_page(ui),
-                    Page::Settings => self.settings_page(ui),
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    // Room on the right for the scroll bar, which floats over the content.
+                    ui.set_max_width(ui.available_width() - 12.0);
+                    match self.page {
+                        Page::Pcs => self.pcs_page(ui),
+                        Page::Lanes => self.lanes_page(ui),
+                        Page::Devices => self.devices_page(ui),
+                        Page::Keys => self.keys_page(ui),
+                        Page::Settings => self.settings_page(ui),
+                    }
                 });
             });
 
@@ -239,307 +274,645 @@ impl LanesApp {
     fn top_bar(&mut self, ui: &mut Ui) {
         ui.horizontal_centered(|ui| {
             brand(ui);
-            ui.add_space(28.0);
-            for (page, label) in [(Page::Devices, "Devices"), (Page::Settings, "Settings")] {
+            ui.add_space(22.0);
+            ui.spacing_mut().item_spacing.x = 2.0;
+            for (page, name) in [
+                (Page::Pcs, "PCs"),
+                (Page::Lanes, "Lanes"),
+                (Page::Devices, "Devices"),
+                (Page::Keys, "Keys"),
+                (Page::Settings, "Settings"),
+            ] {
                 let selected = self.page == page;
-                let text = RichText::new(label).font(semibold(14.5)).color(if selected { TEXT } else { MUTED });
-                let r = ui.add(egui::Label::new(text).sense(egui::Sense::click()));
-                if selected {
-                    let y = ui.max_rect().bottom() - 1.5;
-                    ui.painter().line_segment(
-                        [egui::pos2(r.rect.left(), y), egui::pos2(r.rect.right(), y)],
-                        Stroke::new(3.0, ACCENT),
-                    );
-                }
-                if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                let text = RichText::new(name.to_uppercase())
+                    .font(mono(12.0))
+                    .extra_letter_spacing(1.0)
+                    .color(if selected { BG } else { MUTED });
+                let button = egui::Button::new(text)
+                    .fill(if selected { TEXT } else { Color32::TRANSPARENT })
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::ZERO)
+                    .min_size(vec2(0.0, 28.0));
+                if ui.add(button).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     self.page = page;
                 }
-                ui.add_space(18.0);
             }
-
+            ui.spacing_mut().item_spacing.x = 10.0;
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let mut sharing = self.ctl.settings().host.enabled;
-                if toggle(ui, &mut sharing).changed() {
+                if toggle(ui, &mut sharing).on_hover_text("Share this PC with your other PCs").changed() {
                     self.ctl.set_sharing(sharing);
                 }
                 ui.add_space(6.0);
-                let (status, color) = match self.ctl.host_state() {
-                    HostState::Sharing => ("Visible to your PCs", SUCCESS),
-                    HostState::Starting => ("Starting…", WARNING),
-                    HostState::Failed(_) => ("Sharing failed", DANGER),
-                    HostState::Off => ("Hidden", FAINT),
-                };
-                ui.label(RichText::new(status).size(12.5).color(color));
-                dot(ui, color);
+                ui.label(RichText::new(self.ctl.name()).font(mono(12.0)).color(TEXT_2));
                 ui.add_space(6.0);
-                ui.label(strong(self.ctl.name(), 14.0));
-                ui.label(RichText::new("This PC").size(12.5).color(FAINT));
+                let (status, color) = match self.ctl.host_state() {
+                    HostState::Sharing => ("Sharing", SUCCESS),
+                    HostState::Starting => ("Starting", WARNING),
+                    HostState::Failed(_) => ("Sharing failed", DANGER),
+                    HostState::Off => ("Hidden", MUTED),
+                };
+                ui.label(RichText::new(status.to_uppercase()).font(mono(12.0)).extra_letter_spacing(1.0).color(color));
+                if color == MUTED { dot_off(ui) } else { dot(ui, color) }
             });
         });
     }
 
-    // ----- Devices --------------------------------------------------------------------------
+    fn footer(&mut self, ui: &mut Ui) {
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 22.0;
+            let small =
+                |t: String| RichText::new(t.to_uppercase()).font(mono(11.0)).extra_letter_spacing(0.6).color(MUTED);
+            ui.label(small(format!("UDP {}", self.ctl.settings().host.port)));
+            if let Some(url) = self.ctl.download_page_url() {
+                ui.label(small("Get Lanes ·".into()));
+                ui.add_space(-16.0);
+                ui.add(egui::Label::new(RichText::new(&url).font(mono(11.0)).color(MUTED)).truncate());
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let version = crate::cli::VERSION;
+                let build = version.split('+').nth(1).and_then(|h| h.split('.').next()).unwrap_or(version);
+                ui.label(small(format!("Build {build}"))).on_hover_text(format!("Lanes {version}"));
+            });
+        });
+    }
 
-    fn devices_page(&mut self, ui: &mut Ui) {
+    // ----- PCs -------------------------------------------------------------------------------
+
+    fn pcs_page(&mut self, ui: &mut Ui) {
         #[cfg(target_os = "macos")]
         self.mac_setup_card(ui);
-        self.connections_card(ui);
+        self.session_card(ui);
 
-        section_title(ui, "Nearby PCs");
-        ui.add_space(14.0);
-
+        let peers = self.ctl.peers();
+        ui.horizontal(|ui| {
+            let n = peers.len();
+            ui.label(label(format!("Network — {n} PC{} found", if n == 1 { "" } else { "s" })));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(label("Looking all the time")));
+        });
+        ui.add_space(6.0);
         if let Some(e) = self.ctl.discovery_error().map(str::to_string) {
             notice_card(ui, WARNING, "Can't search the network", &e);
             ui.add_space(12.0);
         }
-
-        let peers = self.ctl.peers();
         if peers.is_empty() {
             card(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.vertical_centered(|ui| {
-                    ui.add_space(10.0);
-                    radar(ui, 120.0);
-                    ui.add_space(8.0);
-                    ui.label(strong("Looking for other PCs…", 16.0));
-                    ui.label(muted(format!(
-                        "Open {} on another PC in the same network. It shows up here on its own.",
-                        brand::NAME
-                    )));
-                    if let Some(url) = self.ctl.download_page_url() {
-                        ui.add_space(6.0);
-                        ui.label(
-                            RichText::new(format!("Lanes not on it yet? Open {url} there to get it."))
-                                .size(12.5)
-                                .color(FAINT),
-                        );
-                    }
-                    ui.add_space(10.0);
-                });
+                ui.add_space(8.0);
+                ui.label(strong("No other PCs yet", 15.0));
+                ui.label(muted(format!(
+                    "Open {} on another PC in this network. It shows up here on its own.",
+                    brand::NAME
+                )));
+                if let Some(url) = self.ctl.download_page_url() {
+                    ui.label(muted(format!("Not on it yet? Open {url} there to get it.")));
+                }
+                ui.add_space(12.0);
+                radar(ui, (ui.available_width() / 2.0).min(220.0));
+                ui.add_space(8.0);
             });
-        } else {
-            let viewing = self.ctl.viewing();
-            // As many columns as fit at 320 px or more; the cards share the width.
-            let avail = ui.available_width() - 4.0;
-            let cols = ((avail + 14.0) / (320.0 + 14.0)).floor().max(1.0) as usize;
-            let width = ((avail - 14.0 * (cols - 1) as f32) / cols as f32).min(440.0);
-            for row in peers.chunks(cols) {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 14.0;
-                    for p in row {
-                        ui.allocate_ui_with_layout(vec2(width, 272.0), Layout::top_down(Align::Min), |ui| {
-                            ui.set_width(width);
-                            if self.peer_card(ui, p, viewing == Some(p.id)) {
-                                self.ctl.connect_peer(p);
-                            }
-                        });
-                    }
-                });
-                ui.add_space(10.0);
-            }
+            return;
+        }
+        // The selected PC: the one viewed, else the one picked, else the first sharing one.
+        let viewing = self.ctl.viewing();
+        if viewing.is_some() {
+            self.selected = viewing;
+        }
+        if !self.selected.is_some_and(|s| peers.iter().any(|p| p.id == s)) {
+            self.selected = peers.iter().find(|p| p.sharing).or(peers.first()).map(|p| p.id);
+        }
+        self.pc_table(ui, &peers, viewing);
+        ui.add_space(14.0);
+        if let Some(p) = peers.iter().find(|p| Some(p.id) == self.selected) {
+            self.route_card(ui, p, viewing == Some(p.id));
         }
     }
 
-    /// One PC: what it is, whether it can be viewed, and how this PC views it (lanes, quality,
-    /// kept per PC). Returns true if Connect was clicked.
-    fn peer_card(&mut self, ui: &mut Ui, p: &PeerView, active: bool) -> bool {
-        let mut clicked = false;
-        let stroke = if active { Stroke::new(2.0, ACCENT) } else { Stroke::new(1.0, BORDER) };
-        let prefs = self.ctl.host_prefs(&p.id);
-        let lanes = prefs.lanes.unwrap_or(self.ctl.settings().desktop_count);
-        let mut change: Option<HostPrefs> = None;
-        egui::Frame::new()
-            .fill(SURFACE)
-            .stroke(stroke)
-            .corner_radius(CornerRadius::same(RADIUS))
-            .inner_margin(Margin::same(16))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    let (tile, _) = ui.allocate_exact_size(vec2(44.0, 44.0), egui::Sense::hover());
-                    ui.painter().rect_filled(tile, CornerRadius::same(10), SURFACE_2);
-                    paint_monitor(ui.painter(), tile.shrink(8.0), if p.sharing { ACCENT_2 } else { FAINT });
-                    ui.vertical(|ui| {
-                        ui.add_space(2.0);
-                        ui.label(strong(&p.name, 15.5));
-                        let os = match p.os.as_str() {
-                            "macos" => "macOS · ",
-                            "windows" => "Windows · ",
-                            "linux" => "Linux · ",
-                            _ => "",
-                        };
-                        ui.label(RichText::new(format!("{os}{}", p.address.ip())).size(12.5).color(MUTED));
-                    });
-                });
-                ui.add_space(8.0);
-                let (status, color) = if active {
-                    ("You're viewing it", ACCENT_2)
-                } else if !p.sharing {
-                    ("Not sharing right now", FAINT)
-                } else if p.paired {
-                    ("Ready · paired", SUCCESS)
-                } else {
-                    ("Ready · not paired yet", WARNING)
-                };
-                ui.label(RichText::new(status).font(semibold(13.0)).color(color));
-                ui.add_space(8.0);
-
-                // A label column, then the choices filling the rest of the card (left to right).
-                let row = |ui: &mut Ui, label: &str, add: &mut dyn FnMut(&mut Ui, f32)| {
-                    ui.horizontal(|ui| {
-                        ui.allocate_ui_with_layout(vec2(98.0, 30.0), Layout::left_to_right(Align::Center), |ui| {
-                            ui.set_min_width(98.0);
-                            ui.add(egui::Label::new(RichText::new(label).size(12.5).color(MUTED)).truncate());
-                        });
-                        let w = ui.available_width();
-                        add(ui, w);
-                    });
-                };
-                // Combo widths: one fills the row, two share it.
-                let gap = ui.spacing().item_spacing.x;
-                let one = |w: f32| w;
-                let half = |w: f32| ((w - gap) / 2.0).floor();
-                row(ui, "Lanes", &mut |ui, _| {
-                    if let Some(i) = pills(ui, &["1", "2", "3"], lanes.saturating_sub(1) as usize) {
-                        change = Some(HostPrefs { lanes: Some(i as u8 + 1), ..prefs.clone() });
+    /// The PCs on the network, one row each; a click selects one.
+    fn pc_table(&mut self, ui: &mut Ui, peers: &[PeerView], viewing: Option<lanes_engine::trust::Fingerprint>) {
+        let rtt = match self.ctl.client_state() {
+            ClientState::Connected { stats, .. } => Some(stats.rtt_ms),
+            _ => None,
+        };
+        let default_lanes = self.ctl.settings().desktop_count;
+        egui::Frame::new().stroke(Stroke::new(1.0, BORDER)).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let width = ui.available_width();
+            // Fixed columns; the name gets the rest. Narrow windows drop the system column.
+            let wide = width > 700.0;
+            let cols = [120.0, 0.0, if wide { 100.0 } else { 0.0 }, 140.0, 60.0, 74.0];
+            let name_w = width - 28.0 - cols.iter().sum::<f32>();
+            let widths = [cols[0], name_w, cols[2], cols[3], cols[4], cols[5]];
+            let row = |ui: &mut Ui, height: f32, fill: Option<Color32>, cells: &mut dyn FnMut(&mut Ui, usize)| {
+                let (rect, resp) = ui.allocate_exact_size(vec2(width, height), egui::Sense::click());
+                let hovered = resp.hovered() && fill.is_some();
+                if let Some(f) = fill.filter(|f| *f != Color32::TRANSPARENT).or(hovered.then_some(SURFACE)) {
+                    ui.painter().rect_filled(rect, CornerRadius::ZERO, f);
+                }
+                let inner = rect.shrink2(vec2(14.0, 0.0));
+                let mut child =
+                    ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)));
+                child.spacing_mut().item_spacing.x = 0.0;
+                for (i, w) in widths.iter().enumerate() {
+                    if *w <= 0.0 {
+                        continue;
                     }
-                });
-                ui.add_space(4.0);
-                row(ui, "Its own screen", &mut |ui, w| {
-                    let label = |v: bool| if v { "Mirrors lane 1 (all virtual)" } else { "Used as a lane" };
-                    combo(ui, ("own", p.id), one(w), label(prefs.virtual_only), |ui| {
-                        for v in [false, true] {
-                            if ui.selectable_label(prefs.virtual_only == v, label(v)).clicked() {
-                                change = Some(HostPrefs { virtual_only: v, ..prefs.clone() });
+                    child.allocate_ui_with_layout(vec2(*w, height), Layout::left_to_right(Align::Center), |ui| {
+                        ui.set_width(*w);
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        cells(ui, i);
+                    });
+                }
+                resp
+            };
+            row(ui, 34.0, None, &mut |ui, i| {
+                let heads = ["State", "Name", "System", "Address", "Lanes", "Link"];
+                let l = ui.label(label(heads[i]));
+                let _ = l;
+            });
+            for p in peers {
+                ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), Stroke::new(1.0, BORDER));
+                let selected = self.selected == Some(p.id);
+                let active = viewing == Some(p.id);
+                let lanes = self.ctl.host_prefs(&p.id).lanes.unwrap_or(default_lanes);
+                let resp =
+                    row(ui, 46.0, Some(if selected { SURFACE_2 } else { Color32::TRANSPARENT }), &mut |ui, i| {
+                        let dim = if p.sharing { TEXT } else { MUTED };
+                        match i {
+                            0 => {
+                                let (text, color) = if active {
+                                    ("Viewing", ACCENT_2)
+                                } else if !p.sharing {
+                                    ("Not sharing", MUTED)
+                                } else if p.paired {
+                                    ("Ready", SUCCESS)
+                                } else {
+                                    ("New", WARNING)
+                                };
+                                if color == MUTED {
+                                    dot_off(ui)
+                                } else {
+                                    dot(ui, if active { ACCENT } else { color })
+                                }
+                                ui.label(
+                                    RichText::new(text.to_uppercase())
+                                        .font(mono(11.0))
+                                        .extra_letter_spacing(0.8)
+                                        .color(color),
+                                );
+                            }
+                            1 => {
+                                ui.add(
+                                    egui::Label::new(RichText::new(&p.name).font(semibold(14.0)).color(dim)).truncate(),
+                                );
+                                if p.paired {
+                                    ui.label(RichText::new("PAIRED").font(mono(11.0)).color(MUTED));
+                                }
+                            }
+                            2 => {
+                                let os = match p.os.as_str() {
+                                    "macos" => "macOS",
+                                    "windows" => "Windows",
+                                    "linux" => "Linux",
+                                    _ => "—",
+                                };
+                                ui.label(RichText::new(os).color(if p.sharing { TEXT_2 } else { MUTED }));
+                            }
+                            3 => {
+                                ui.label(
+                                    RichText::new(p.address.ip().to_string()).font(mono(13.0)).color(if p.sharing {
+                                        TEXT_2
+                                    } else {
+                                        MUTED
+                                    }),
+                                );
+                            }
+                            4 => {
+                                ui.label(
+                                    RichText::new(if p.sharing { lanes.to_string() } else { "—".into() })
+                                        .font(mono(13.0))
+                                        .color(dim),
+                                );
+                            }
+                            _ => {
+                                let text = match (active, rtt) {
+                                    (true, Some(ms)) => format!("{ms:.1} ms"),
+                                    _ => "—".into(),
+                                };
+                                let color = match (active, rtt) {
+                                    (true, Some(ms)) if ms < 20.0 => SUCCESS,
+                                    (true, Some(_)) => WARNING,
+                                    _ => MUTED,
+                                };
+                                ui.label(RichText::new(text).font(mono(13.0)).color(color));
                             }
                         }
                     });
-                });
-                ui.add_space(4.0);
-                row(ui, "Missing screens", &mut |ui, w| {
-                    let current = prefs.virtual_screens;
-                    combo(ui, ("virtual", p.id), one(w), &virtual_label(current), |ui| {
-                        let options = std::iter::once(VirtualScreens::MatchMonitor)
-                            .chain(VIRTUAL_SIZES.iter().map(|&(w, h)| VirtualScreens::Size(w, h)))
-                            .chain(std::iter::once(VirtualScreens::Off));
-                        for v in options {
-                            if ui.selectable_label(current == v, virtual_label(v)).clicked() {
-                                change = Some(HostPrefs { virtual_screens: v, ..prefs.clone() });
-                            }
-                        }
-                    });
-                });
-                ui.add_space(4.0);
-                row(ui, "Quality", &mut |ui, w| {
-                    combo(ui, ("res", p.id), half(w), &resolution_label(prefs.max_height), |ui| {
-                        for h in RESOLUTIONS {
-                            if ui.selectable_label(prefs.max_height == h, resolution_label(h)).clicked() {
-                                change = Some(HostPrefs { max_height: h, ..prefs.clone() });
-                            }
-                        }
-                    });
-                    let fps = prefs.fps.unwrap_or(0);
-                    combo(ui, ("fps", p.id), half(w), &fps_label(fps), |ui| {
-                        for f in std::iter::once(0).chain(FRAME_RATES) {
-                            if ui.selectable_label(fps == f, fps_label(f)).clicked() {
-                                change = Some(HostPrefs { fps: (f > 0).then_some(f), ..prefs.clone() });
-                            }
-                        }
-                    });
-                });
-                ui.add_space(4.0);
-                row(ui, "Encoding", &mut |ui, w| {
-                    combo(ui, ("codec", p.id), half(w), codec_label(prefs.codec), |ui| {
-                        for c in [CodecPref::H264, CodecPref::Hevc] {
-                            if ui.selectable_label(prefs.codec == c, codec_label(c)).clicked() {
-                                change = Some(HostPrefs { codec: c, ..prefs.clone() });
-                            }
-                        }
-                    });
-                    combo(ui, ("enc", p.id), half(w), encoder_label(prefs.encoder), |ui| {
-                        for e in [EncoderPref::Auto, EncoderPref::Hardware, EncoderPref::Software] {
-                            if ui.selectable_label(prefs.encoder == e, encoder_label(e)).clicked() {
-                                change = Some(HostPrefs { encoder: e, ..prefs.clone() });
-                            }
-                        }
-                    });
-                });
-                ui.add_space(10.0);
-                ui.scope(|ui| {
-                    let label = if active {
-                        "Viewing"
-                    } else if p.paired {
-                        "Connect"
-                    } else {
-                        "Pair and connect"
-                    };
-                    let style = if p.sharing && !active { PRIMARY } else { MUTED_STYLE };
-                    let r = styled_button(ui, label, style, vec2(ui.available_width(), 36.0), 14.0);
-                    if p.sharing && !active {
-                        clicked = r.clicked();
+                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    self.selected = Some(p.id);
+                }
+            }
+        });
+    }
+
+    /// How the selected PC's screens reach this PC's monitors, its choices, and Connect.
+    fn route_card(&mut self, ui: &mut Ui, p: &PeerView, active: bool) {
+        let prefs = self.ctl.host_prefs(&p.id);
+        let settings = self.ctl.settings().clone();
+        let lanes = prefs.lanes.unwrap_or(settings.desktop_count).max(1) as usize;
+        let mut change: Option<HostPrefs> = None;
+        let mut connect = false;
+        card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(label(format!("Route — {} → this PC", p.name)));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let r = ui.add(
+                        egui::Label::new(
+                            RichText::new("MONITORS: LANES TAB")
+                                .font(mono(11.0))
+                                .extra_letter_spacing(1.0)
+                                .color(ACCENT_2),
+                        )
+                        .sense(egui::Sense::click()),
+                    );
+                    if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        self.page = Page::Lanes;
                     }
                 });
             });
+            ui.add_space(10.0);
+
+            // Their screens (left) → your monitors (right), one line per lane.
+            let theirs: Vec<String> = (0..lanes)
+                .map(|i| {
+                    if prefs.virtual_only {
+                        format!("Virtual {}", i + 1)
+                    } else {
+                        let s = settings.desktops.get(i).map(|d| d.source_display_for(i)).unwrap_or(i as u32);
+                        format!("Screen {}", s + 1)
+                    }
+                })
+                .collect();
+            let mut monitors = crate::controller::local_monitors();
+            if monitors.is_empty() {
+                // No monitor list here (not Windows): a stand-in desk, for the picture.
+                monitors = (0..lanes.max(2) as i32)
+                    .map(|i| lanes_core::geometry::Monitor {
+                        rect: lanes_core::geometry::Rect::new(i * 2560, 0, 2560, 1440),
+                        primary: i == 0,
+                    })
+                    .collect();
+            }
+            let order = lanes_core::geometry::default_order(&monitors);
+            let target = |i: usize| -> usize {
+                settings
+                    .desktops
+                    .get(i)
+                    .and_then(|d| d.monitor)
+                    .map(|m| m as usize)
+                    .filter(|&m| m < monitors.len())
+                    .or_else(|| order.get(i).copied())
+                    .unwrap_or(0)
+            };
+            let height = (lanes as f32 * 44.0 + 40.0).max(150.0);
+            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), egui::Sense::hover());
+            let painter = ui.painter_at(rect);
+            let left_w = 210.0_f32.min(rect.width() * 0.32);
+            // Column heads.
+            let head = |pos: egui::Pos2, text: &str| {
+                painter.text(pos, Align2::LEFT_TOP, text.to_uppercase(), mono(11.0), MUTED);
+            };
+            head(rect.left_top(), "Their screens");
+            let mon_area = Rect::from_min_max(rect.left_top() + vec2(left_w + 90.0, 0.0), rect.right_bottom());
+            head(mon_area.left_top(), "Your monitors");
+            // Their screens as boxes.
+            let mut sources = Vec::new();
+            for (i, name) in theirs.iter().enumerate() {
+                let r = Rect::from_min_size(rect.left_top() + vec2(0.0, 20.0 + i as f32 * 44.0), vec2(left_w, 36.0));
+                painter.rect_stroke(r, CornerRadius::ZERO, Stroke::new(1.0, BORDER_STRONG), egui::StrokeKind::Inside);
+                painter.text(r.left_center() + vec2(12.0, 0.0), Align2::LEFT_CENTER, name, regular(13.0), TEXT);
+                painter.text(
+                    r.right_center() - vec2(10.0, 0.0),
+                    Align2::RIGHT_CENTER,
+                    format!("L{}", i + 1),
+                    mono(11.0),
+                    if i == 0 { ACCENT_2 } else { MUTED },
+                );
+                sources.push(r);
+            }
+            let note = if prefs.virtual_only {
+                "Its own screen mirrors lane 1".to_string()
+            } else {
+                format!("Missing screens: {}", virtual_label(prefs.virtual_screens).to_lowercase())
+            };
+            painter.text(
+                rect.left_top() + vec2(0.0, 26.0 + lanes as f32 * 44.0),
+                Align2::LEFT_TOP,
+                note,
+                regular(12.0),
+                MUTED,
+            );
+            // Your monitors to scale, side by side as on the desk.
+            let area = Rect::from_min_max(mon_area.left_top() + vec2(0.0, 20.0), mon_area.right_bottom());
+            let (min_x, min_y) =
+                monitors.iter().fold((i32::MAX, i32::MAX), |(x, y), m| (x.min(m.rect.left), y.min(m.rect.top)));
+            let (max_x, max_y) =
+                monitors.iter().fold((i32::MIN, i32::MIN), |(x, y), m| (x.max(m.rect.right), y.max(m.rect.bottom)));
+            let scale =
+                (area.width() / (max_x - min_x).max(1) as f32).min(area.height() / (max_y - min_y).max(1) as f32);
+            let gap = 8.0;
+            let to_screen = |r: lanes_core::geometry::Rect| {
+                let a = area.left_top() + vec2((r.left - min_x) as f32 * scale, (r.top - min_y) as f32 * scale);
+                Rect::from_min_size(a, vec2(r.width() as f32 * scale, r.height() as f32 * scale)).shrink(gap / 2.0)
+            };
+            let mut tags_on: Vec<usize> = vec![0; monitors.len()];
+            for (k, m) in monitors.iter().enumerate() {
+                let r = to_screen(m.rect);
+                let lit = (0..lanes).any(|i| target(i) == k && i == 0);
+                painter.rect_stroke(
+                    r,
+                    CornerRadius::ZERO,
+                    Stroke::new(1.0, if lit { ACCENT } else { BORDER_STRONG }),
+                    egui::StrokeKind::Inside,
+                );
+                let name = lanes_core::geometry::describe(&monitors, k).to_uppercase();
+                painter.text(r.left_top() + vec2(8.0, 7.0), Align2::LEFT_TOP, name, mono(10.5), MUTED);
+            }
+            for (i, src) in sources.iter().enumerate() {
+                let k = target(i);
+                let r = to_screen(monitors[k].rect);
+                let tag = Rect::from_min_size(
+                    r.left_bottom() + vec2(8.0, -30.0 - tags_on[k] as f32 * 28.0),
+                    vec2((r.width() - 16.0).max(40.0), 22.0),
+                );
+                tags_on[k] += 1;
+                let (fill, text_color) = if i == 0 { (ACCENT, BG) } else { (SURFACE_3, TEXT) };
+                painter.rect_filled(tag, CornerRadius::ZERO, fill);
+                painter.text(
+                    tag.left_center() + vec2(8.0, 0.0),
+                    Align2::LEFT_CENTER,
+                    format!("L{} · {}", i + 1, theirs[i].to_uppercase()),
+                    mono_semibold(11.0),
+                    text_color,
+                );
+                // Each lane's arrow runs from its screen towards the monitors; the tag on the
+                // monitor carries the same lane number.
+                let end = egui::pos2(mon_area.left() - 14.0, src.center().y);
+                paint_arrow(&painter, src.right_center() + vec2(10.0, 0.0), end, if i == 0 { ACCENT_2 } else { MUTED });
+            }
+            ui.add_space(12.0);
+
+            // Its choices (kept for this PC) in two rows, and Connect: beside them when there's
+            // room, else under them.
+            let (text, style) = if active {
+                ("Viewing", MUTED_STYLE)
+            } else if !p.sharing {
+                ("Not sharing", MUTED_STYLE)
+            } else if p.paired {
+                ("Connect", PRIMARY)
+            } else {
+                ("Pair and connect", PRIMARY)
+            };
+            let width = ui.available_width();
+            let beside = width >= 820.0;
+            let mut choices = |ui: &mut Ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                    ui.horizontal(|ui| {
+                        ui.horizontal(|ui| {
+                            field(ui, "Lanes");
+                            if let Some(i) = pills(ui, &["1", "2", "3"], lanes.saturating_sub(1)) {
+                                change = Some(HostPrefs { lanes: Some(i as u8 + 1), ..prefs.clone() });
+                            }
+                        });
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            field(ui, "Its screen");
+                            let own = |v: bool| if v { "Mirrors lane 1" } else { "Used as a lane" };
+                            combo(ui, ("own", p.id), 130.0, own(prefs.virtual_only), |ui| {
+                                for v in [false, true] {
+                                    if ui.selectable_label(prefs.virtual_only == v, own(v)).clicked() {
+                                        change = Some(HostPrefs { virtual_only: v, ..prefs.clone() });
+                                    }
+                                }
+                            });
+                        });
+                        ui.horizontal(|ui| {
+                            field(ui, "Missing");
+                            combo(ui, ("virtual", p.id), 170.0, &virtual_label(prefs.virtual_screens), |ui| {
+                                let options = std::iter::once(VirtualScreens::MatchMonitor)
+                                    .chain(VIRTUAL_SIZES.iter().map(|&(w, h)| VirtualScreens::Size(w, h)))
+                                    .chain(std::iter::once(VirtualScreens::Off));
+                                for v in options {
+                                    if ui.selectable_label(prefs.virtual_screens == v, virtual_label(v)).clicked() {
+                                        change = Some(HostPrefs { virtual_screens: v, ..prefs.clone() });
+                                    }
+                                }
+                            });
+                        });
+                    });
+                    ui.horizontal(|ui| {
+                        ui.horizontal(|ui| {
+                            field(ui, "Size");
+                            combo(ui, ("res", p.id), 90.0, &resolution_label(prefs.max_height), |ui| {
+                                for h in RESOLUTIONS {
+                                    if ui.selectable_label(prefs.max_height == h, resolution_label(h)).clicked() {
+                                        change = Some(HostPrefs { max_height: h, ..prefs.clone() });
+                                    }
+                                }
+                            });
+                        });
+                        ui.horizontal(|ui| {
+                            field(ui, "Fps");
+                            let fps = prefs.fps.unwrap_or(0);
+                            combo(ui, ("fps", p.id), 90.0, &fps_label(fps), |ui| {
+                                for f in std::iter::once(0).chain(FRAME_RATES) {
+                                    if ui.selectable_label(fps == f, fps_label(f)).clicked() {
+                                        change = Some(HostPrefs { fps: (f > 0).then_some(f), ..prefs.clone() });
+                                    }
+                                }
+                            });
+                        });
+                        ui.horizontal(|ui| {
+                            field(ui, "Codec");
+                            combo(ui, ("codec", p.id), 74.0, codec_label(prefs.codec), |ui| {
+                                for c in [CodecPref::H264, CodecPref::Hevc] {
+                                    if ui.selectable_label(prefs.codec == c, codec_label(c)).clicked() {
+                                        change = Some(HostPrefs { codec: c, ..prefs.clone() });
+                                    }
+                                }
+                            });
+                        });
+                        ui.horizontal(|ui| {
+                            field(ui, "Encoder");
+                            combo(ui, ("enc", p.id), 100.0, encoder_label(prefs.encoder), |ui| {
+                                for e in [EncoderPref::Auto, EncoderPref::Hardware, EncoderPref::Software] {
+                                    if ui.selectable_label(prefs.encoder == e, encoder_label(e)).clicked() {
+                                        change = Some(HostPrefs { encoder: e, ..prefs.clone() });
+                                    }
+                                }
+                            });
+                        });
+                    });
+                });
+            };
+            if beside {
+                ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::right_to_left(Align::Max), |ui| {
+                    let r = styled_button(ui, text, style, vec2(150.0, 44.0), 13.0);
+                    connect = p.sharing && !active && r.clicked();
+                    ui.add_space(12.0);
+                    ui.with_layout(Layout::left_to_right(Align::Min), |ui| choices(ui));
+                });
+            } else {
+                choices(ui);
+                ui.add_space(10.0);
+                let r = styled_button(ui, text, style, vec2(width, 44.0), 13.0);
+                connect = p.sharing && !active && r.clicked();
+            }
+        });
         if let Some(next) = change {
             self.ctl.set_host_prefs(&p.id, |p| *p = next);
         }
-        clicked
+        if connect {
+            self.ctl.connect_peer(p);
+        }
     }
 
-    /// Who views whom right now, both directions, with the way to end each.
-    fn connections_card(&mut self, ui: &mut Ui) {
+    /// The session this PC runs (live numbers, what goes across) and anyone viewing this PC.
+    fn session_card(&mut self, ui: &mut Ui) {
         let state = self.ctl.client_state().clone();
         let guests = self.ctl.guests().to_vec();
         if state == ClientState::Idle && guests.is_empty() {
             return;
         }
-        let me = if cfg!(target_os = "macos") { "This Mac" } else { "This PC" };
         let (mut disconnect, mut stop) = (false, false);
-        card(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new("Connections").size(12.5).color(MUTED));
-            ui.add_space(8.0);
-            let mut first = true;
-            let mut separate = |ui: &mut Ui| {
-                if !std::mem::take(&mut first) {
-                    ui.add_space(6.0);
-                    ui.separator();
-                    ui.add_space(6.0);
-                }
-            };
-            match &state {
-                ClientState::Idle => {}
-                ClientState::Connecting { to } => {
-                    separate(ui);
-                    disconnect = connection_row(ui, me, to, ACCENT, "Connecting…", "Cancel");
-                }
-                ClientState::AwaitingApproval { to, code } => {
-                    separate(ui);
-                    disconnect =
-                        connection_row(ui, me, to, ACCENT, &format!("Waiting for {to} to allow this PC"), "Cancel");
+        let settings = self.ctl.settings().client.clone();
+        match &state {
+            ClientState::Idle => {}
+            ClientState::Connecting { to } => {
+                card(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    disconnect = live_row(ui, &format!("Connecting to {to}"), "", "Cancel");
+                });
+            }
+            ClientState::AwaitingApproval { to, code } => {
+                card(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    disconnect = live_row(ui, &format!("Waiting for {to} to allow this PC"), "", "Cancel");
                     ui.add_space(6.0);
                     ui.label(muted(format!(
                         "First time only: check that {to} shows this code, then press Allow there."
                     )));
-                    ui.add_space(4.0);
                     super::widgets::code(ui, *code);
-                }
-                ClientState::Connected { host, lanes, stats } => {
-                    separate(ui);
-                    let mut detail = format!("You're viewing · {lanes} lane{}", if *lanes == 1 { "" } else { "s" });
-                    if stats.fps > 0.0 {
-                        detail += &format!(" · {:.0} fps · {:.0} ms", stats.fps, stats.rtt_ms);
-                    }
-                    disconnect = connection_row(ui, me, host, ACCENT, &detail, "Disconnect");
-                }
+                });
             }
-            for g in &guests {
-                separate(ui);
-                let detail =
-                    format!("Viewing {} · {} lane{}", me.to_lowercase(), g.lanes, if g.lanes == 1 { "" } else { "s" });
-                stop |= connection_row(ui, &g.name, me, SUCCESS, &detail, "Stop sharing");
+            ClientState::Connected { host, lanes, stats } => {
+                let elapsed = self.since.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+                let clock = format!("{:02}:{:02}:{:02}", elapsed / 3600, elapsed / 60 % 60, elapsed % 60);
+                card(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    disconnect = live_row(
+                        ui,
+                        &format!("Live · {host} · {lanes} lane{}", if *lanes == 1 { "" } else { "s" }),
+                        &clock,
+                        "Disconnect",
+                    );
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 28.0;
+                        // Frames per second, big, with the last minute drawn under it.
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(format!("{:.0}", stats.fps)).font(mono(36.0)).color(TEXT));
+                                ui.label(label("fps"));
+                            });
+                            let (r, _) = ui.allocate_exact_size(vec2(220.0, 36.0), egui::Sense::hover());
+                            let n = self.fps.len().max(1);
+                            let w = r.width() / 60.0;
+                            let top = self.fps.iter().copied().fold(30.0_f32, f32::max);
+                            for (i, v) in self.fps.iter().enumerate() {
+                                let h = (v / top * r.height()).max(2.0);
+                                let x = r.right() - (n - i) as f32 * w;
+                                let color = if i + 1 == n { ACCENT } else { SURFACE_3 };
+                                ui.painter().rect_filled(
+                                    Rect::from_min_max(
+                                        egui::pos2(x, r.bottom() - h),
+                                        egui::pos2(x + w - 1.0, r.bottom()),
+                                    ),
+                                    CornerRadius::ZERO,
+                                    color,
+                                );
+                            }
+                        });
+                        let metric = |ui: &mut Ui, value: String, unit: &str, name: &str, color: Color32| {
+                            ui.vertical(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    ui.label(RichText::new(value).font(mono(22.0)).color(color));
+                                    ui.label(label(unit));
+                                });
+                                ui.label(label(name));
+                            });
+                        };
+                        metric(ui, format!("{:.1}", stats.rtt_ms), "ms", "Round trip", TEXT);
+                        metric(ui, format!("{:.1}", stats.kbps / 1000.0), "Mbit/s", "In", TEXT);
+                        metric(
+                            ui,
+                            stats.frames_lost.to_string(),
+                            "",
+                            "Frames lost",
+                            if stats.frames_lost == 0 { SUCCESS } else { WARNING },
+                        );
+                        metric(ui, format!("{:.1}", stats.decode_ms), "ms", "Decode", TEXT);
+                        metric(ui, format!("{:.1}", stats.encode_ms), "ms", "Encode (Mac)", TEXT);
+                    });
+                    ui.add_space(12.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                        let tile = |ui: &mut Ui, name: &str, state: &str, on: bool| {
+                            egui::Frame::new()
+                                .stroke(Stroke::new(1.0, BORDER))
+                                .inner_margin(Margin::symmetric(10, 6))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(label(name));
+                                        ui.label(
+                                            RichText::new(state.to_uppercase())
+                                                .font(mono(11.0))
+                                                .extra_letter_spacing(0.8)
+                                                .color(if on { SUCCESS } else { MUTED }),
+                                        );
+                                    });
+                                });
+                        };
+                        tile(ui, "Microphone →", if settings.mic { "on" } else { "off" }, settings.mic);
+                        let camera = match (settings.camera, settings.camera_on_demand) {
+                            (false, _) => "off",
+                            (true, true) => "when the Mac uses it",
+                            (true, false) => "on",
+                        };
+                        tile(ui, "Camera →", camera, settings.camera);
+                        tile(ui, "← Sound", if settings.sound { "on" } else { "off" }, settings.sound);
+                        tile(ui, "⇄ Clipboard", if settings.clipboard { "on" } else { "off" }, settings.clipboard);
+                    });
+                });
             }
-        });
+        }
+        for g in &guests {
+            if state != ClientState::Idle {
+                ui.add_space(8.0);
+            }
+            card(ui, |ui| {
+                ui.set_width(ui.available_width());
+                stop |= live_row(
+                    ui,
+                    &format!("{} is viewing this PC · {} lane{}", g.name, g.lanes, if g.lanes == 1 { "" } else { "s" }),
+                    "",
+                    "Stop sharing",
+                );
+            });
+        }
         if disconnect {
             self.ctl.disconnect();
         }
@@ -549,7 +922,100 @@ impl LanesApp {
         ui.add_space(18.0);
     }
 
-    // ----- Settings -------------------------------------------------------------------------
+    // ----- Lanes, devices, keys, settings ----------------------------------------------------
+
+    fn lanes_page(&mut self, ui: &mut Ui) {
+        self.lanes_card(ui);
+    }
+
+    fn devices_page(&mut self, ui: &mut Ui) {
+        #[cfg(target_os = "macos")]
+        {
+            self.mac_extras_card(ui);
+            ui.add_space(18.0);
+        }
+        self.media_card(ui);
+    }
+
+    fn keys_page(&mut self, ui: &mut Ui) {
+        card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            section_title(ui, "Keyboard on the Mac");
+            ui.label(muted(
+                "Keys go by position: the Mac's keyboard layout decides the letter. The bottom row becomes:",
+            ));
+            ui.add_space(12.0);
+            let keys: [(&str, &str, f32, bool); 7] = [
+                ("Ctrl", "⌘ Command", 1.3, true),
+                ("Win", "⌘ Command", 1.0, true),
+                ("Alt", "⌥ Option", 1.0, false),
+                ("Space", "Space", 4.0, false),
+                ("Alt Gr", "⌥ Option", 1.0, false),
+                ("Menu", "Right-click", 1.0, false),
+                ("Ctrl", "⌘ Command", 1.3, true),
+            ];
+            let total: f32 = keys.iter().map(|k| k.2).sum();
+            let width = ui.available_width() - 6.0 * 6.0;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for (pc, mac, grow, hot) in keys {
+                    let w = width * grow / total;
+                    ui.vertical(|ui| {
+                        ui.set_width(w);
+                        let (r, _) = ui.allocate_exact_size(vec2(w, 42.0), egui::Sense::hover());
+                        ui.painter().rect_stroke(
+                            r,
+                            CornerRadius::ZERO,
+                            Stroke::new(1.0, BORDER_STRONG),
+                            egui::StrokeKind::Inside,
+                        );
+                        ui.painter().text(r.center(), Align2::CENTER_CENTER, pc, semibold(13.5), TEXT);
+                        ui.vertical_centered(|ui| {
+                            ui.label(RichText::new(mac).font(mono(12.0)).color(if hot { ACCENT_2 } else { MUTED }));
+                        });
+                    });
+                }
+            });
+            ui.add_space(18.0);
+            let to_mac = [
+                ("Ctrl + C / V", "Copy and paste"),
+                ("Win + Tab", "Switch apps"),
+                ("Win + Space", "Spotlight"),
+                ("Ctrl + Q", "Quit the app"),
+                ("Alt + Tab", "Option + Tab"),
+            ];
+            let here = [
+                ("Ctrl + Alt + Shift + F", "Lane full screen"),
+                ("Ctrl + Alt + Shift + Q", "Disconnect"),
+                ("Ctrl + Shift + Esc", "Task Manager"),
+                ("Win + L", "Lock this PC"),
+                ("Ctrl + Alt + Del", "Windows security"),
+            ];
+            let half = (ui.available_width() - 24.0) / 2.0;
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 24.0;
+                for (title, rows) in [("Go to the Mac while a lane is in front", &to_mac), ("Stay on this PC", &here)] {
+                    ui.vertical(|ui| {
+                        ui.set_width(half);
+                        ui.label(label(title));
+                        ui.add_space(4.0);
+                        for (keys, does) in rows.iter() {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(*keys).font(mono(13.0)).color(TEXT));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(muted(*does)));
+                            });
+                            ui.painter().hline(
+                                ui.max_rect().x_range(),
+                                ui.cursor().top() - 2.0,
+                                Stroke::new(1.0, BORDER),
+                            );
+                            ui.add_space(4.0);
+                        }
+                    });
+                }
+            });
+        });
+    }
 
     fn settings_page(&mut self, ui: &mut Ui) {
         let full = ui.available_width() - 4.0;
@@ -563,11 +1029,6 @@ impl LanesApp {
             ui.vertical(|ui| {
                 ui.set_width(col);
                 self.this_pc_card(ui);
-                #[cfg(target_os = "macos")]
-                {
-                    ui.add_space(20.0);
-                    self.mac_extras_card(ui);
-                }
             });
             ui.add_space(20.0);
             ui.vertical(|ui| {
@@ -578,8 +1039,6 @@ impl LanesApp {
         ui.add_space(20.0);
         ui.vertical(|ui| {
             ui.set_width(full);
-            self.lanes_card(ui);
-            ui.add_space(20.0);
             self.about_card(ui);
         });
     }
@@ -973,13 +1432,13 @@ impl LanesApp {
             let w = ((ui.available_width() - 52.0 - 4.0 * 10.0) / 4.0).clamp(90.0, 240.0);
             egui::Grid::new("lanes").num_columns(5).spacing([10.0, 10.0]).show(ui, |ui| {
                 for h in ["", "Their screen", "Your monitor", "Smoothness", "Quality"] {
-                    ui.label(RichText::new(h).size(12.0).color(MUTED));
+                    ui.label(label(h));
                 }
                 ui.end_row();
                 let lanes = self.ctl.settings().desktops.clone();
                 for (i, lane) in lanes.iter().enumerate() {
                     let on = i < active;
-                    ui.label(RichText::new(format!("Lane {}", i + 1)).font(semibold(13.5)).color(if on {
+                    ui.label(RichText::new(format!("L{}", i + 1)).font(mono_semibold(13.0)).color(if on {
                         TEXT
                     } else {
                         FAINT
@@ -1103,7 +1562,10 @@ impl LanesApp {
                 },
             );
         });
-        ui.add_space(20.0);
+    }
+
+    /// Sound, microphone, camera and clipboard: what goes across while viewing.
+    fn media_card(&mut self, ui: &mut Ui) {
         card(ui, |ui| {
             ui.set_width(ui.available_width());
             section_title(ui, "Sound, camera and clipboard");
@@ -1578,21 +2040,32 @@ fn open_path(path: &std::path::Path) {
     let _ = std::process::Command::new(program).arg(path).spawn();
 }
 
-/// "This PC → MacBook Pro · You're viewing · …  [Disconnect]". Returns true if the button was
-/// clicked.
-fn connection_row(ui: &mut Ui, from: &str, to: &str, color: Color32, detail: &str, button: &str) -> bool {
+/// A small mono label as tall as the controls beside it (so they line up).
+fn field(ui: &mut Ui, text: &str) {
+    let galley = ui.painter().layout_no_wrap(text.to_uppercase(), mono(11.0), MUTED);
+    let w = galley.size().x + text.chars().count() as f32 * 1.1 + 2.0;
+    ui.add_sized(vec2(w, 32.0), egui::Label::new(label(text)));
+}
+
+/// A session line: an orange light, what's going on, a time, and the button that ends it.
+/// Returns true if the button was clicked.
+fn live_row(ui: &mut Ui, text: &str, clock: &str, button: &str) -> bool {
     let mut clicked = false;
     let width = ui.available_width();
     ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::right_to_left(Align::Center), |ui| {
         clicked = danger_button(ui, button).clicked();
         ui.add_space(8.0);
+        if !clock.is_empty() {
+            ui.label(RichText::new(clock).font(mono(12.0)).color(MUTED));
+        }
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-            let me = |name: &str| name.starts_with("This ");
-            chip(ui, from, if me(from) { MUTED } else { color });
-            arrow(ui, color);
-            chip(ui, to, if me(to) { MUTED } else { color });
-            ui.add_space(6.0);
-            ui.add(egui::Label::new(muted(detail)).truncate()).on_hover_text(detail);
+            dot(ui, ACCENT);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(text.to_uppercase()).font(mono(12.5)).extra_letter_spacing(1.0).color(ACCENT_2),
+                )
+                .truncate(),
+            );
         });
     });
     clicked

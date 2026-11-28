@@ -1029,26 +1029,24 @@ const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF(r as u32 | (g as u32) << 8 | (b as u32) << 16)
 }
 
-/// The overlay button: dark and quiet, lit (accent border, cyan glyph) under the mouse.
+/// The overlay button: dark and quiet, lit (orange border) under the mouse; the Lanes mark in it.
 ///
 /// # Safety
 /// `hdc` must be a valid device context.
 unsafe fn draw_button(hdc: HDC, r: Rect, lit: bool) {
-    let (fill, border, glyph) = if lit {
-        (rgb(0x23, 0x2B, 0x3B), rgb(0x7C, 0x5C, 0xFF), rgb(0x22, 0xD3, 0xEE))
-    } else {
-        (rgb(0x12, 0x17, 0x22), rgb(0x3A, 0x44, 0x5A), rgb(0x8A, 0x94, 0xA7))
-    };
+    let (fill, border, glyph) = if lit { (SURFACE_3, ACCENT, TEXT) } else { (SURFACE, BORDER_STRONG, MUTED) };
     // SAFETY: the DC is valid for the duration of the call.
     let Some(c) = (unsafe { draw::Canvas::new(hdc) }) else { return };
-    c.rounded(r, 8, fill, Some(border));
+    c.rounded(r, 0, fill, Some(border));
     if lit {
-        c.rounded(Rect::new(r.left + 1, r.top + 1, r.width() - 2, r.height() - 2), 7, fill, Some(border));
+        c.rounded(Rect::new(r.left + 1, r.top + 1, r.width() - 2, r.height() - 2), 0, fill, Some(border));
     }
-    // Three slanted lanes, like the logo.
-    for i in 0..3 {
-        let x = (r.left + 11 + i * 6) as f32;
-        c.line((x, (r.bottom - 11) as f32), (x + 4.0, (r.top + 11) as f32), 2.0, glyph);
+    // Three bars, like the logo (the last one orange).
+    let bottom = (r.bottom - 11) as f32;
+    for (i, top) in [13, 10, 15].into_iter().enumerate() {
+        let x = (r.left + 12 + i as i32 * 6) as f32;
+        let color = if i == 2 { ACCENT } else { glyph };
+        c.line((x, bottom), (x, (r.top + top) as f32), 3.0, color);
     }
 }
 
@@ -1080,7 +1078,7 @@ unsafe fn draw_stats(hdc: HDC, r: Rect, text: &str) {
     // SAFETY: the canvas lives within this call; GDI objects are selected, used and deleted here.
     unsafe {
         if let Some(c) = draw::Canvas::new(hdc) {
-            c.rounded_alpha(r, r.height() / 2, rgb(0x0B, 0x0F, 0x17), 0xC8, Some(rgb(0x27, 0x30, 0x43)));
+            c.rounded_alpha(r, 0, rgb(0x0E, 0x0F, 0x10), 0xD8, Some(BORDER));
         }
         let font = CreateFontW(
             -13,
@@ -1096,11 +1094,11 @@ unsafe fn draw_stats(hdc: HDC, r: Rect, text: &str) {
             CLIP_DEFAULT_PRECIS,
             CLEARTYPE_QUALITY,
             0,
-            w!("Segoe UI"),
+            w!("Consolas"),
         );
         let old_font = SelectObject(hdc, HGDIOBJ(font.0));
         SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, rgb(0xE8, 0xEC, 0xF3));
+        SetTextColor(hdc, TEXT);
         let wide: Vec<u16> = text.encode_utf16().collect();
         let _ = TextOutW(hdc, r.left + 16, r.top + (r.height() - 16) / 2, &wide);
         SelectObject(hdc, old_font);
@@ -1309,33 +1307,37 @@ fn panel_layout(shared: &Shared, button: Rect, area: Rect, fullscreen: bool) -> 
     (Rect::new(left, top, PANEL_W, y), items)
 }
 
-const TEXT: COLORREF = rgb(0xE8, 0xEC, 0xF3);
-const MUTED: COLORREF = rgb(0x8A, 0x94, 0xA7);
-const ACCENT: COLORREF = rgb(0x7C, 0x5C, 0xFF);
-const SURFACE: COLORREF = rgb(0x12, 0x17, 0x22);
-const SURFACE_2: COLORREF = rgb(0x1A, 0x21, 0x30);
-const SURFACE_3: COLORREF = rgb(0x23, 0x2B, 0x3B);
-const BORDER: COLORREF = rgb(0x27, 0x30, 0x43);
-const DANGER: COLORREF = rgb(0xF8, 0x71, 0x71);
+// The app's "Signal" colors (ui/theme.rs).
+const TEXT: COLORREF = rgb(0xE8, 0xE6, 0xE1);
+const MUTED: COLORREF = rgb(0x8B, 0x8F, 0x94);
+const ACCENT: COLORREF = rgb(0xFF, 0x7A, 0x1A);
+const DARK: COLORREF = rgb(0x0E, 0x0F, 0x10);
+const SURFACE: COLORREF = rgb(0x13, 0x15, 0x17);
+const SURFACE_2: COLORREF = rgb(0x1B, 0x1E, 0x21);
+const SURFACE_3: COLORREF = rgb(0x25, 0x29, 0x2D);
+const BORDER: COLORREF = rgb(0x2A, 0x2D, 0x31);
+const BORDER_STRONG: COLORREF = rgb(0x6B, 0x6F, 0x74);
+const DANGER: COLORREF = rgb(0xFF, 0x6B, 0x6B);
 
 /// # Safety
 /// `hdc` must be a valid device context.
 unsafe fn round_rect(hdc: HDC, r: Rect, radius: i32, fill: COLORREF, border: Option<COLORREF>) {
     // SAFETY: the DC is valid for the duration of the call.
     if let Some(c) = unsafe { draw::Canvas::new(hdc) } {
-        // GDI's RoundRect takes the corner's diameter; the canvas its radius.
-        c.rounded(r, radius / 2, fill, border);
+        // Square corners (the "Signal" look); `radius` is kept for callers.
+        let _ = radius;
+        c.rounded(r, 0, fill, border);
     }
 }
 
-/// A filled pill (or circle), anti-aliased, no outline.
+/// A filled square box (switches and their knobs), no outline.
 ///
 /// # Safety
 /// `hdc` must be a valid device context.
 unsafe fn pill(hdc: HDC, r: Rect, fill: COLORREF) {
     // SAFETY: the DC is valid for the duration of the call.
     if let Some(c) = unsafe { draw::Canvas::new(hdc) } {
-        c.rounded(r, r.height() / 2, fill, None);
+        c.rounded(r, 0, fill, None);
     }
 }
 
@@ -1407,7 +1409,7 @@ unsafe fn draw_panel(hdc: HDC, rect: Rect, items: &[PanelItem], hover: Option<us
                     } else if hovered {
                         round_rect(hdc, r, 8, SURFACE_3, None);
                     }
-                    let color = if *selected { rgb(0xFF, 0xFF, 0xFF) } else { MUTED };
+                    let color = if *selected { DARK } else { MUTED };
                     text_in(hdc, r, text, color, 12, true, TextAlign::Center);
                 }
                 ItemKind::Toggle { on, .. } => {
@@ -1421,7 +1423,7 @@ unsafe fn draw_panel(hdc: HDC, rect: Rect, items: &[PanelItem], hover: Option<us
                     pill(hdc, r, fill);
                     let d = r.height() - 6;
                     let x = if *on { r.right - 3 - d } else { r.left + 3 };
-                    pill(hdc, Rect::new(x, r.top + 3, d, d), rgb(0xFF, 0xFF, 0xFF));
+                    pill(hdc, Rect::new(x, r.top + 3, d, d), if *on { DARK } else { TEXT });
                 }
                 ItemKind::Row { text, hint, .. } => {
                     if hovered {

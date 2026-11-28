@@ -166,8 +166,9 @@ async fn handle(mut stream: TcpStream, peer: SocketAddr, local_port: u16, info: 
             send(r, h, "200 OK", "application/octet-stream", &extra, &body).await
         }
         "/logo.svg" | "/favicon.ico" => send(r, h, "200 OK", "image/svg+xml", &[], page::LOGO_SVG.as_bytes()).await,
-        "/fonts/inter.otf" => send(r, h, "200 OK", "font/otf", &[], page::FONT_REGULAR).await,
-        "/fonts/inter-semibold.otf" => send(r, h, "200 OK", "font/otf", &[], page::FONT_SEMIBOLD).await,
+        "/fonts/plex.ttf" => send(r, h, "200 OK", "font/ttf", &[], page::FONT_REGULAR).await,
+        "/fonts/plex-semibold.ttf" => send(r, h, "200 OK", "font/ttf", &[], page::FONT_SEMIBOLD).await,
+        "/fonts/plex-mono.ttf" => send(r, h, "200 OK", "font/ttf", &[], page::FONT_MONO).await,
         _ => send(r, h, "404 Not Found", "text/plain", &[], b"Not found\n").await,
     }
 }
@@ -323,7 +324,7 @@ mod tests {
         assert_eq!(status, "HTTP/1.1 200 OK");
         assert!(headers.contains("Content-Length: ") && body.is_empty());
         assert_eq!(get(addr, "GET", "/logo.svg", "").2, page::LOGO_SVG.as_bytes());
-        assert_eq!(get(addr, "GET", "/fonts/inter.otf", "").2.len(), page::FONT_REGULAR.len());
+        assert_eq!(get(addr, "GET", "/fonts/plex.ttf", "").2.len(), page::FONT_REGULAR.len());
         assert_eq!(get(addr, "GET", "/../../etc/passwd", "").0, "HTTP/1.1 404 Not Found");
         // The Mac app is only offered while Lanes-macOS.zip sits next to the program.
         assert_eq!(get(addr, "GET", "/install-mac.sh", "").0, "HTTP/1.1 404 Not Found");
