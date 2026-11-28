@@ -2,6 +2,7 @@
 // console instead (see win::attach_parent_console).
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod autostart;
 mod cli;
 mod clipboard;
 mod controller;
@@ -36,7 +37,7 @@ fn main() {
     let _ = lanes_core::logging::init(&lanes_core::store::data_dir().join("logs").join(log));
 
     match cmd {
-        Ok(cli::Command::Window { elevated_relaunch }) => std::process::exit(ui::run(elevated_relaunch)),
+        Ok(cli::Command::Window { background }) => std::process::exit(ui::run(background)),
         Ok(cmd) => std::process::exit(cli::run(cmd)),
         Err(e) => {
             eprintln!("error: {e}\n\n{}", cli::USAGE);

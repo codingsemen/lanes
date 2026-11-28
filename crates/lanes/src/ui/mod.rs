@@ -26,21 +26,24 @@ fn viewer() -> Box<dyn Viewer> {
     Box::new(crate::controller::HeadlessViewer)
 }
 
-pub fn run(elevated_relaunch: bool) -> i32 {
-    logging::info(format!("{} {} starting", brand::NAME, crate::cli::VERSION));
+/// `background`: started at sign-in: only the tray icon (Windows) or the Dock (Mac) at first.
+pub fn run(background: bool) -> i32 {
+    logging::info(format!(
+        "{} {} starting{}",
+        brand::NAME,
+        crate::cli::VERSION,
+        if background { " in the background" } else { "" }
+    ));
     #[cfg(windows)]
-    let _instance = {
-        let wait = if elevated_relaunch { std::time::Duration::from_secs(15) } else { std::time::Duration::ZERO };
-        match crate::win::SingleInstance::acquire(&format!(r"Local\{}", brand::ID), wait) {
-            Some(i) => i,
-            None => {
+    let _instance = match crate::win::SingleInstance::acquire(&format!(r"Local\{}", brand::ID)) {
+        Some(i) => i,
+        None => {
+            if !background {
                 crate::win::focus_existing_window(brand::NAME);
-                return 0;
             }
+            return 0;
         }
     };
-    #[cfg(not(windows))]
-    let _ = elevated_relaunch;
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -48,7 +51,8 @@ pub fn run(elevated_relaunch: bool) -> i32 {
             .with_app_id(brand::ID)
             .with_inner_size([1040.0, 680.0])
             .with_min_inner_size([820.0, 560.0])
-            .with_icon(icon_data()),
+            .with_icon(icon_data())
+            .with_visible(!(background && cfg!(windows))),
         ..Default::default()
     };
     let result = eframe::run_native(
@@ -59,7 +63,7 @@ pub fn run(elevated_relaunch: bool) -> i32 {
             let ctx = cc.egui_ctx.clone();
             let wake = Arc::new(move || ctx.request_repaint());
             let ctl = Controller::new(Options::standard(crate::cli::native_platform(), viewer()), wake)?;
-            Ok(Box::new(app::LanesApp::new(ctl, &cc.egui_ctx)))
+            Ok(Box::new(app::LanesApp::new(ctl, &cc.egui_ctx, background)))
         }),
     );
     match result {

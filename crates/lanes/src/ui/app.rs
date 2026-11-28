@@ -108,16 +108,21 @@ fn device_combo(ui: &mut Ui, id: &str, current: &str, default: &str, names: &[St
 type InstallState = std::sync::Arc<std::sync::Mutex<Option<Result<(), String>>>>;
 
 impl LanesApp {
-    pub fn new(ctl: Controller, ctx: &egui::Context) -> Self {
+    /// `background`: started at sign-in (the window starts hidden on Windows, minimized on a Mac).
+    pub fn new(ctl: Controller, ctx: &egui::Context, background: bool) -> Self {
         let name_edit = ctl.settings().host.name.clone();
-        let _ = ctx;
+        // Sign-in start follows the setting, pointed at this copy (it may have moved).
+        crate::autostart::apply(ctl.settings().ui.start_at_login);
+        if background && cfg!(target_os = "macos") {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
         Self {
             #[cfg(windows)]
             tray: crate::win::tray::Tray::new(ctx).ok(),
             ctl,
             page: Page::Devices,
             name_edit,
-            hidden: false,
+            hidden: background && cfg!(windows),
             quitting: false,
             check: None,
             surfaced_request: None,
@@ -280,7 +285,7 @@ impl LanesApp {
         self.mac_setup_card(ui);
         self.connections_card(ui);
 
-        section_title(ui, "Nearby PCs", "Found automatically on your network");
+        section_title(ui, "Nearby PCs");
         ui.add_space(14.0);
 
         if let Some(e) = self.ctl.discovery_error().map(str::to_string) {
@@ -314,10 +319,13 @@ impl LanesApp {
             });
         } else {
             let viewing = self.ctl.viewing();
-            let width = 300.0;
-            let cols = ((ui.available_width() + 14.0) / (width + 14.0)).floor().max(1.0) as usize;
+            // As many columns as fit at 320 px or more; the cards share the width.
+            let avail = ui.available_width() - 4.0;
+            let cols = ((avail + 14.0) / (320.0 + 14.0)).floor().max(1.0) as usize;
+            let width = ((avail - 14.0 * (cols - 1) as f32) / cols as f32).min(440.0);
             for row in peers.chunks(cols) {
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 14.0;
                     for p in row {
                         ui.allocate_ui_with_layout(vec2(width, 272.0), Layout::top_down(Align::Min), |ui| {
                             ui.set_width(width);
@@ -325,7 +333,6 @@ impl LanesApp {
                                 self.ctl.connect_peer(p);
                             }
                         });
-                        ui.add_space(4.0);
                     }
                 });
                 ui.add_space(10.0);
@@ -377,21 +384,29 @@ impl LanesApp {
                 ui.label(RichText::new(status).font(semibold(13.0)).color(color));
                 ui.add_space(8.0);
 
-                let row = |ui: &mut Ui, label: &str, add: &mut dyn FnMut(&mut Ui)| {
+                // A label column, then the choices filling the rest of the card (left to right).
+                let row = |ui: &mut Ui, label: &str, add: &mut dyn FnMut(&mut Ui, f32)| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(label).size(12.5).color(MUTED));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| add(ui));
+                        ui.allocate_ui_with_layout(vec2(98.0, 30.0), Layout::left_to_right(Align::Center), |ui| {
+                            ui.set_min_width(98.0);
+                            ui.add(egui::Label::new(RichText::new(label).size(12.5).color(MUTED)).truncate());
+                        });
+                        let w = ui.available_width();
+                        add(ui, w);
                     });
                 };
-                row(ui, "Lanes", &mut |ui| {
+                // Combo widths: one fills the row, two share it.
+                let one = |w: f32| w;
+                let half = |w: f32| (w - 8.0) / 2.0;
+                row(ui, "Lanes", &mut |ui, _| {
                     if let Some(i) = pills(ui, &["1", "2", "3"], lanes.saturating_sub(1) as usize) {
                         change = Some(HostPrefs { lanes: Some(i as u8 + 1), ..prefs.clone() });
                     }
                 });
                 ui.add_space(4.0);
-                row(ui, "Its own screen", &mut |ui| {
+                row(ui, "Its own screen", &mut |ui, w| {
                     let label = |v: bool| if v { "Mirrors lane 1 (all virtual)" } else { "Used as a lane" };
-                    combo(ui, ("own", p.id), 164.0, label(prefs.virtual_only), |ui| {
+                    combo(ui, ("own", p.id), one(w), label(prefs.virtual_only), |ui| {
                         for v in [false, true] {
                             if ui.selectable_label(prefs.virtual_only == v, label(v)).clicked() {
                                 change = Some(HostPrefs { virtual_only: v, ..prefs.clone() });
@@ -400,9 +415,9 @@ impl LanesApp {
                     });
                 });
                 ui.add_space(4.0);
-                row(ui, "Missing screens", &mut |ui| {
+                row(ui, "Missing screens", &mut |ui, w| {
                     let current = prefs.virtual_screens;
-                    combo(ui, ("virtual", p.id), 164.0, &virtual_label(current), |ui| {
+                    combo(ui, ("virtual", p.id), one(w), &virtual_label(current), |ui| {
                         let options = std::iter::once(VirtualScreens::MatchMonitor)
                             .chain(VIRTUAL_SIZES.iter().map(|&(w, h)| VirtualScreens::Size(w, h)))
                             .chain(std::iter::once(VirtualScreens::Off));
@@ -414,33 +429,33 @@ impl LanesApp {
                     });
                 });
                 ui.add_space(4.0);
-                row(ui, "Quality", &mut |ui| {
-                    let fps = prefs.fps.unwrap_or(0);
-                    combo(ui, ("fps", p.id), 74.0, &fps_label(fps), |ui| {
-                        for f in std::iter::once(0).chain(FRAME_RATES) {
-                            if ui.selectable_label(fps == f, fps_label(f)).clicked() {
-                                change = Some(HostPrefs { fps: (f > 0).then_some(f), ..prefs.clone() });
-                            }
-                        }
-                    });
-                    combo(ui, ("res", p.id), 86.0, &resolution_label(prefs.max_height), |ui| {
+                row(ui, "Quality", &mut |ui, w| {
+                    combo(ui, ("res", p.id), half(w), &resolution_label(prefs.max_height), |ui| {
                         for h in RESOLUTIONS {
                             if ui.selectable_label(prefs.max_height == h, resolution_label(h)).clicked() {
                                 change = Some(HostPrefs { max_height: h, ..prefs.clone() });
                             }
                         }
                     });
+                    let fps = prefs.fps.unwrap_or(0);
+                    combo(ui, ("fps", p.id), half(w), &fps_label(fps), |ui| {
+                        for f in std::iter::once(0).chain(FRAME_RATES) {
+                            if ui.selectable_label(fps == f, fps_label(f)).clicked() {
+                                change = Some(HostPrefs { fps: (f > 0).then_some(f), ..prefs.clone() });
+                            }
+                        }
+                    });
                 });
                 ui.add_space(4.0);
-                row(ui, "Encoding", &mut |ui| {
-                    combo(ui, ("codec", p.id), 74.0, codec_label(prefs.codec), |ui| {
+                row(ui, "Encoding", &mut |ui, w| {
+                    combo(ui, ("codec", p.id), half(w), codec_label(prefs.codec), |ui| {
                         for c in [CodecPref::H264, CodecPref::Hevc] {
                             if ui.selectable_label(prefs.codec == c, codec_label(c)).clicked() {
                                 change = Some(HostPrefs { codec: c, ..prefs.clone() });
                             }
                         }
                     });
-                    combo(ui, ("enc", p.id), 86.0, encoder_label(prefs.encoder), |ui| {
+                    combo(ui, ("enc", p.id), half(w), encoder_label(prefs.encoder), |ui| {
                         for e in [EncoderPref::Auto, EncoderPref::Hardware, EncoderPref::Software] {
                             if ui.selectable_label(prefs.encoder == e, encoder_label(e)).clicked() {
                                 change = Some(HostPrefs { encoder: e, ..prefs.clone() });
@@ -538,8 +553,10 @@ impl LanesApp {
     fn settings_page(&mut self, ui: &mut Ui) {
         let full = ui.available_width() - 4.0;
         let two_cols = full >= 760.0;
-        let col = if two_cols { ((full - 30.0) / 2.0).floor() } else { full };
-        let full = if two_cols { col * 2.0 + 20.0 } else { full };
+        // Two columns 20 px apart (plus the layout's own spacing).
+        let sp = ui.spacing().item_spacing.x;
+        let col = if two_cols { ((full - 20.0 - sp) / 2.0).floor() } else { full };
+        let full = if two_cols { col * 2.0 + 20.0 + sp } else { full };
         let row = if two_cols { Layout::left_to_right(Align::Min) } else { Layout::top_down(Align::Min) };
         ui.with_layout(row, |ui| {
             ui.vertical(|ui| {
@@ -569,7 +586,7 @@ impl LanesApp {
     fn this_pc_card(&mut self, ui: &mut Ui) {
         card(ui, |ui| {
             ui.set_width(ui.available_width());
-            section_title(ui, "This PC", "How other PCs see this one");
+            section_title(ui, "This PC");
             ui.add_space(12.0);
             ui.label(strong("Name", 13.0));
             let r = ui.add(
@@ -601,6 +618,18 @@ impl LanesApp {
                         self.ctl.update_settings(|s| s.ui.close_to_tray = on);
                     }
                 });
+                let (title, help) = if cfg!(windows) {
+                    ("Start with Windows", "In the tray, so your other PCs can reach this one")
+                } else {
+                    ("Open at login", "In the Dock, so your other PCs can reach this Mac")
+                };
+                setting_row(ui, title, help, |ui| {
+                    let mut on = self.ctl.settings().ui.start_at_login;
+                    if toggle(ui, &mut on).changed() {
+                        self.ctl.update_settings(|s| s.ui.start_at_login = on);
+                        crate::autostart::apply(on);
+                    }
+                });
             }
             if !cfg!(target_os = "macos") {
                 let url = self.ctl.download_page_url();
@@ -616,39 +645,29 @@ impl LanesApp {
                     }
                 });
                 if let Some(u) = &url {
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::Label::new(RichText::new(u).font(egui::FontId::monospace(13.0)).color(ACCENT_2))
-                                .selectable(true),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if secondary_button(ui, "Open").clicked() {
-                                open_path(std::path::Path::new(u));
-                            }
-                            if secondary_button(ui, "Copy").clicked() {
-                                ui.ctx().copy_text(u.clone());
-                            }
+                    let width = ui.available_width();
+                    ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::right_to_left(Align::Center), |ui| {
+                        if secondary_button(ui, "Open").clicked() {
+                            open_path(std::path::Path::new(u));
+                        }
+                        if secondary_button(ui, "Copy").clicked() {
+                            ui.ctx().copy_text(u.clone());
+                        }
+                        ui.add_space(8.0);
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(
+                                egui::Label::new(RichText::new(u).font(egui::FontId::monospace(13.0)).color(ACCENT_2))
+                                    .truncate(),
+                            )
+                            .on_hover_text(u);
                         });
                     });
-                    ui.add_space(8.0);
+                    ui.add_space(10.0);
                 }
                 if let Some(e) = self.ctl.download_page_error() {
                     ui.label(RichText::new(e).size(12.5).color(DANGER));
                     ui.add_space(6.0);
                 }
-            }
-            if cfg!(target_os = "macos") {
-                setting_row(
-                    ui,
-                    "Update from my PCs",
-                    "When a paired PC runs a newer Lanes, install its copy and restart (signed like this one)",
-                    |ui| {
-                        let mut on = self.ctl.settings().auto_update;
-                        if toggle(ui, &mut on).changed() {
-                            self.ctl.update_settings(|s| s.auto_update = on);
-                        }
-                    },
-                );
             }
             setting_row(ui, "Port", "UDP for connections, TCP for the download page", |ui| {
                 let mut port = self.ctl.settings().host.port;
@@ -656,16 +675,6 @@ impl LanesApp {
                     self.ctl.update_settings(|s| s.host.port = port);
                 }
             });
-            #[cfg(windows)]
-            if !crate::win::is_elevated() {
-                setting_row(ui, "Administrator mode", "Needed to control apps running as administrator here", |ui| {
-                    if secondary_button(ui, "Restart as admin").clicked() && crate::win::relaunch_elevated("--elevated")
-                    {
-                        self.quitting = true;
-                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
-                });
-            }
             if let HostState::Failed(e) = self.ctl.host_state() {
                 ui.add_space(6.0);
                 ui.label(RichText::new(e.clone()).size(12.5).color(DANGER));
@@ -679,7 +688,7 @@ impl LanesApp {
         use crate::mac::{blackhole, screens};
         card(ui, |ui| {
             ui.set_width(ui.available_width());
-            section_title(ui, "Screens and microphone", "What this Mac adds for the PC viewing it");
+            section_title(ui, "Screens, microphone and camera");
             ui.add_space(12.0);
             let sizes = screens::sizes();
             let help = if sizes.is_empty() {
@@ -705,52 +714,42 @@ impl LanesApp {
                     MUTED,
                 ),
             };
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.set_width(ui.available_width() - 150.0);
-                    ui.label(strong("Microphone from your PC", 13.5));
-                    ui.label(RichText::new(&help).size(12.5).color(color));
-                });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if blackhole::installed() || matches!(state, Some(None)) {
-                        return;
-                    }
-                    match blackhole::brew() {
-                        Some(brew) => {
-                            if secondary_button(ui, "Install").on_hover_text("With Homebrew").clicked() {
-                                let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
-                                let (s, ctx) = (slot.clone(), ui.ctx().clone());
-                                std::thread::spawn(move || {
-                                    let r = blackhole::install_with_brew(&brew);
-                                    *s.lock().expect("lock") = Some(r);
-                                    ctx.request_repaint();
-                                });
-                                self.blackhole = Some(slot);
-                            }
-                        }
-                        None => {
-                            if secondary_button(ui, "Get BlackHole").on_hover_text(blackhole::HOMEPAGE).clicked() {
-                                open_path(std::path::Path::new(blackhole::HOMEPAGE));
-                            }
-                        }
-                    }
-                });
-            });
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            status_row(ui, "Microphone from your PC", &help, color, |ui| {
+                if blackhole::installed() {
                     if secondary_button(ui, "Test tone")
                         .on_hover_text("3 seconds of a tone into BlackHole, for an app's level meter")
                         .clicked()
                     {
-                        match crate::mac::blackhole::test_tone() {
+                        match blackhole::test_tone() {
                             Ok(()) => self.ctl.toast(Level::Info, "Playing a tone for 3 seconds"),
                             Err(e) => self.ctl.toast(Level::Error, format!("Test tone: {e:#}")),
                         }
                     }
-                });
+                    return;
+                }
+                if matches!(state, Some(None)) {
+                    return;
+                }
+                match blackhole::brew() {
+                    Some(brew) => {
+                        if secondary_button(ui, "Install").on_hover_text("With Homebrew").clicked() {
+                            let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+                            let (s, ctx) = (slot.clone(), ui.ctx().clone());
+                            std::thread::spawn(move || {
+                                let r = blackhole::install_with_brew(&brew);
+                                *s.lock().expect("lock") = Some(r);
+                                ctx.request_repaint();
+                            });
+                            self.blackhole = Some(slot);
+                        }
+                    }
+                    None => {
+                        if secondary_button(ui, "Get BlackHole").on_hover_text(blackhole::HOMEPAGE).clicked() {
+                            open_path(std::path::Path::new(blackhole::HOMEPAGE));
+                        }
+                    }
+                }
             });
-            ui.add_space(10.0);
             // OBS Virtual Camera (looked for every few seconds: it touches the camera system).
             if self.obs_seen.is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(3)) {
                 self.obs_seen = Some((std::time::Instant::now(), crate::mac::obs_camera::find().is_some()));
@@ -772,46 +771,38 @@ impl LanesApp {
                 ),
                 _ => ("Needs OBS (free, open source) for its virtual camera, installed once".to_string(), MUTED),
             };
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.set_width(ui.available_width() - 150.0);
-                    ui.label(strong("Camera from your PC", 13.5));
-                    ui.label(RichText::new(&help).size(12.5).color(color));
-                });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if camera_there || matches!(installing, Some(None)) {
-                        return;
+            status_row(ui, "Camera from your PC", &help, color, |ui| {
+                if camera_there || matches!(installing, Some(None)) {
+                    return;
+                }
+                if obs {
+                    if secondary_button(ui, "Start virtual camera").clicked()
+                        && let Err(e) = crate::mac::obs_install::start_virtual_camera()
+                    {
+                        self.ctl.toast(Level::Error, e);
                     }
-                    if obs {
-                        if secondary_button(ui, "Start virtual camera").clicked()
-                            && let Err(e) = crate::mac::obs_install::start_virtual_camera()
-                        {
-                            self.ctl.toast(Level::Error, e);
-                        }
-                        return;
-                    }
-                    match crate::mac::blackhole::brew() {
-                        Some(brew) => {
-                            if secondary_button(ui, "Install OBS").on_hover_text("With Homebrew, no password").clicked()
-                            {
-                                let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
-                                let (s, ctx) = (slot.clone(), ui.ctx().clone());
-                                std::thread::spawn(move || {
-                                    let r = crate::mac::obs_install::install_with_brew(&brew);
-                                    *s.lock().expect("lock") = Some(r);
-                                    ctx.request_repaint();
-                                });
-                                self.obs_install = Some(slot);
-                            }
-                        }
-                        None => {
-                            let url = crate::mac::obs_install::HOMEPAGE;
-                            if secondary_button(ui, "Get OBS").on_hover_text(url).clicked() {
-                                open_path(std::path::Path::new(url));
-                            }
+                    return;
+                }
+                match crate::mac::blackhole::brew() {
+                    Some(brew) => {
+                        if secondary_button(ui, "Install OBS").on_hover_text("With Homebrew, no password").clicked() {
+                            let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+                            let (s, ctx) = (slot.clone(), ui.ctx().clone());
+                            std::thread::spawn(move || {
+                                let r = crate::mac::obs_install::install_with_brew(&brew);
+                                *s.lock().expect("lock") = Some(r);
+                                ctx.request_repaint();
+                            });
+                            self.obs_install = Some(slot);
                         }
                     }
-                });
+                    None => {
+                        let url = crate::mac::obs_install::HOMEPAGE;
+                        if secondary_button(ui, "Get OBS").on_hover_text(url).clicked() {
+                            open_path(std::path::Path::new(url));
+                        }
+                    }
+                }
             });
         });
     }
@@ -968,7 +959,7 @@ impl LanesApp {
     fn lanes_card(&mut self, ui: &mut Ui) {
         card(ui, |ui| {
             ui.set_width(ui.available_width());
-            section_title(ui, "Lanes", "Each lane shows one screen of the other PC on one of your monitors");
+            section_title(ui, "Lanes");
             ui.add_space(12.0);
             setting_row(ui, "Lanes per connection", "For PCs without their own choice (set it on a PC's card)", |ui| {
                 if let Some(n) = segmented(ui, self.ctl.settings().desktop_count, MAX_DESKTOPS) {
@@ -977,7 +968,8 @@ impl LanesApp {
             });
             let active = self.ctl.settings().desktop_count as usize;
             let mut changed = None;
-            let w = ((ui.available_width() - 80.0) / 4.0 - 12.0).clamp(90.0, 190.0);
+            // The lane label's column, then four choices filling the rest (10 px apart).
+            let w = ((ui.available_width() - 52.0 - 4.0 * 10.0) / 4.0).clamp(90.0, 240.0);
             egui::Grid::new("lanes").num_columns(5).spacing([10.0, 10.0]).show(ui, |ui| {
                 for h in ["", "Their screen", "Your monitor", "Smoothness", "Quality"] {
                     ui.label(RichText::new(h).size(12.0).color(MUTED));
@@ -1100,6 +1092,23 @@ impl LanesApp {
             );
             setting_row(
                 ui,
+                "Show the other PC's pointer",
+                "Off: only this PC's pointer, which moves without delay (the other one arrives with the picture)",
+                |ui| {
+                    let mut on = self.ctl.settings().client.show_host_cursor;
+                    if toggle(ui, &mut on).changed() {
+                        self.ctl.set_show_host_cursor(on);
+                    }
+                },
+            );
+        });
+        ui.add_space(20.0);
+        card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            section_title(ui, "Sound, camera and clipboard");
+            ui.add_space(12.0);
+            setting_row(
+                ui,
                 "Share the clipboard",
                 "Text copied on either PC can be pasted on the other while you view it",
                 |ui| {
@@ -1129,17 +1138,21 @@ impl LanesApp {
             #[cfg(windows)]
             let (mics, cameras) = self.devices.get(ui.ctx());
             #[cfg(windows)]
-            setting_row(ui, "Microphone", "The one that's sent (the Mac shows whether it hears you)", |ui| {
-                let current = self.ctl.settings().client.mic_device.clone();
-                let default = mics.first().cloned().unwrap_or_else(|| "none found".into());
-                let label = if self.mic_test.running() { "Stop" } else { "Test" };
-                if secondary_button(ui, label).on_hover_text("Shows how loud it hears you").clicked() {
-                    self.mic_test.toggle(current.clone(), ui.ctx());
-                }
-                if let Some(n) = device_combo(ui, "mic-device", &current, &default, &mics) {
-                    self.ctl.update_settings(|s| s.client.mic_device = n);
-                }
-            });
+            let (mic_on, camera_on) = (self.ctl.settings().client.mic, self.ctl.settings().client.camera);
+            #[cfg(windows)]
+            if mic_on {
+                setting_row(ui, "Microphone", "The one that's sent (the Mac shows whether it hears you)", |ui| {
+                    let current = self.ctl.settings().client.mic_device.clone();
+                    let default = mics.first().cloned().unwrap_or_else(|| "none found".into());
+                    let label = if self.mic_test.running() { "Stop" } else { "Test" };
+                    if secondary_button(ui, label).on_hover_text("Shows how loud it hears you").clicked() {
+                        self.mic_test.toggle(current.clone(), ui.ctx());
+                    }
+                    if let Some(n) = device_combo(ui, "mic-device", &current, &default, &mics) {
+                        self.ctl.update_settings(|s| s.client.mic_device = n);
+                    }
+                });
+            }
             #[cfg(windows)]
             if self.mic_test.running() {
                 let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 10.0), egui::Sense::hover());
@@ -1166,50 +1179,54 @@ impl LanesApp {
                         }
                     },
                 );
-                setting_row(
-                    ui,
-                    "Only while the Mac uses it",
-                    "The camera turns on when an app on the Mac picks OBS Virtual Camera, and off a little after",
-                    |ui| {
-                        let mut on = self.ctl.settings().client.camera_on_demand;
-                        if toggle(ui, &mut on).changed() {
-                            self.ctl.update_settings(|s| s.client.camera_on_demand = on);
-                        }
-                    },
-                );
+                if self.ctl.settings().client.camera {
+                    setting_row(
+                        ui,
+                        "Only while the Mac uses it",
+                        "The camera turns on when an app on the Mac picks OBS Virtual Camera, and off a little after",
+                        |ui| {
+                            let mut on = self.ctl.settings().client.camera_on_demand;
+                            if toggle(ui, &mut on).changed() {
+                                self.ctl.update_settings(|s| s.client.camera_on_demand = on);
+                            }
+                        },
+                    );
+                }
             }
             #[cfg(windows)]
-            setting_row(ui, "Camera", "The one that's sent, and its largest picture", |ui| {
-                let current = self.ctl.settings().client.camera_device.clone();
-                let height = self.ctl.settings().client.camera_height;
-                let default = cameras.first().cloned().unwrap_or_else(|| "none found".into());
-                let label = if self.camera_test.running() { "Stop" } else { "Preview" };
-                if secondary_button(ui, label).on_hover_text("A live picture for 20 seconds").clicked() {
-                    self.camera_test.toggle(current.clone(), height, ui.ctx());
-                }
-                let size_label = |h: u32| match h {
-                    2160 => "4K",
-                    1080 => "1080p",
-                    _ => "720p",
-                };
-                combo(ui, "camera-size", 70.0, size_label(height), |ui| {
-                    for (h, hint) in [
-                        (720, "Light on both PCs"),
-                        (1080, "What OBS Virtual Camera shows"),
-                        (
-                            2160,
-                            "Heavy: encoded in software here, decoded in software on the Mac; OBS Virtual Camera shows 1080p",
-                        ),
-                    ] {
-                        if ui.selectable_label(height == h, size_label(h)).on_hover_text(hint).clicked() {
-                            self.ctl.update_settings(|s| s.client.camera_height = h);
+            if camera_on {
+                setting_row(ui, "Camera", "The one that's sent, and its largest picture", |ui| {
+                    let current = self.ctl.settings().client.camera_device.clone();
+                    let height = self.ctl.settings().client.camera_height;
+                    let default = cameras.first().cloned().unwrap_or_else(|| "none found".into());
+                    let label = if self.camera_test.running() { "Stop" } else { "Preview" };
+                    if secondary_button(ui, label).on_hover_text("A live picture for 20 seconds").clicked() {
+                        self.camera_test.toggle(current.clone(), height, ui.ctx());
+                    }
+                    let size_label = |h: u32| match h {
+                        2160 => "4K",
+                        1080 => "1080p",
+                        _ => "720p",
+                    };
+                    combo(ui, "camera-size", 70.0, size_label(height), |ui| {
+                        for (h, hint) in [
+                            (720, "Light on both PCs"),
+                            (1080, "What OBS Virtual Camera shows"),
+                            (
+                                2160,
+                                "Heavy: encoded in software here, decoded in software on the Mac; OBS Virtual Camera shows 1080p",
+                            ),
+                        ] {
+                            if ui.selectable_label(height == h, size_label(h)).on_hover_text(hint).clicked() {
+                                self.ctl.update_settings(|s| s.client.camera_height = h);
+                            }
                         }
+                    });
+                    if let Some(n) = device_combo(ui, "camera-device", &current, &default, &cameras) {
+                        self.ctl.update_settings(|s| s.client.camera_device = n);
                     }
                 });
-                if let Some(n) = device_combo(ui, "camera-device", &current, &default, &cameras) {
-                    self.ctl.update_settings(|s| s.client.camera_device = n);
-                }
-            });
+            }
             #[cfg(windows)]
             if let Some(t) = self.camera_test.texture(ui.ctx()) {
                 let size = t.size_vec2();
@@ -1221,24 +1238,13 @@ impl LanesApp {
             if let Some(e) = self.camera_test.error() {
                 ui.label(RichText::new(e).size(12.5).color(DANGER));
             }
-            setting_row(
-                ui,
-                "Show the other PC's pointer",
-                "Off: only this PC's pointer, which moves without delay (the other one arrives with the picture)",
-                |ui| {
-                    let mut on = self.ctl.settings().client.show_host_cursor;
-                    if toggle(ui, &mut on).changed() {
-                        self.ctl.set_show_host_cursor(on);
-                    }
-                },
-            );
         });
     }
 
     fn devices_card(&mut self, ui: &mut Ui) {
         card(ui, |ui| {
             ui.set_width(ui.available_width());
-            section_title(ui, "Paired devices", "PCs that connect without asking");
+            section_title(ui, "Paired devices");
             ui.add_space(10.0);
             let devices = self.ctl.trusted_devices();
             if devices.is_empty() {
@@ -1246,27 +1252,30 @@ impl LanesApp {
             }
             let mut forget = None;
             for d in devices {
-                ui.horizontal(|ui| {
-                    let (tile, _) = ui.allocate_exact_size(vec2(32.0, 32.0), egui::Sense::hover());
-                    ui.painter().rect_filled(tile, CornerRadius::same(8), SURFACE_2);
-                    paint_monitor(ui.painter(), tile.shrink(6.0), ACCENT_2);
-                    ui.vertical(|ui| {
-                        ui.label(strong(&d.name, 14.0));
-                        let dir = match (d.can_connect_to, d.can_connect_here) {
-                            (true, true) => "Both ways",
-                            (true, false) => "You can connect to it",
-                            _ => "It can connect to you",
-                        };
-                        ui.label(
-                            RichText::new(format!("{dir} · {}", short_fingerprint(&d.fingerprint)))
-                                .size(12.0)
-                                .color(MUTED),
-                        );
-                    });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.add(egui::Button::new(RichText::new("Remove").color(DANGER)).frame(false)).clicked() {
-                            forget = Some(d.fingerprint);
-                        }
+                let width = ui.available_width();
+                ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add(egui::Button::new(RichText::new("Remove").color(DANGER)).frame(false))
+                        .on_hover_text("It asks again next time")
+                        .clicked()
+                    {
+                        forget = Some(d.fingerprint);
+                    }
+                    ui.add_space(8.0);
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        let (tile, _) = ui.allocate_exact_size(vec2(32.0, 32.0), egui::Sense::hover());
+                        ui.painter().rect_filled(tile, CornerRadius::same(8), SURFACE_2);
+                        paint_monitor(ui.painter(), tile.shrink(6.0), ACCENT_2);
+                        ui.vertical(|ui| {
+                            ui.add(egui::Label::new(strong(&d.name, 14.0)).truncate());
+                            let dir = match (d.can_connect_to, d.can_connect_here) {
+                                (true, true) => "Both ways",
+                                (true, false) => "You can connect to it",
+                                _ => "It can connect to you",
+                            };
+                            ui.add(egui::Label::new(RichText::new(dir).size(12.0).color(MUTED)).truncate())
+                                .on_hover_text(format!("ID {}", short_fingerprint(&d.fingerprint)));
+                        });
                     });
                 });
                 ui.add_space(6.0);
@@ -1280,33 +1289,34 @@ impl LanesApp {
     fn about_card(&mut self, ui: &mut Ui) {
         card(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                let (r, _) = ui.allocate_exact_size(vec2(40.0, 40.0), egui::Sense::hover());
-                paint_logo(ui.painter(), r);
-                ui.add_space(4.0);
-                ui.vertical(|ui| {
-                    ui.label(strong(format!("{} — {}", brand::NAME, brand::TAGLINE), 15.0));
-                    ui.label(
-                        RichText::new(format!(
-                            "Version {} · This PC's ID {}",
-                            crate::cli::VERSION,
-                            short_fingerprint(&self.ctl.fingerprint())
-                        ))
-                        .size(12.0)
-                        .color(MUTED),
-                    );
-                });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let what = if cfg!(target_os = "macos") { "Check this Mac" } else { "Check this PC" };
-                    if secondary_button(ui, what).clicked() {
-                        self.start_check(ui.ctx());
-                    }
-                    if secondary_button(ui, "Open log").clicked() {
-                        open_path(&lanes_core::store::data_dir().join("logs").join("lanes.log"));
-                    }
-                    if secondary_button(ui, "Open data folder").clicked() {
-                        open_path(&lanes_core::store::data_dir());
-                    }
+            let width = ui.available_width();
+            ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::right_to_left(Align::Center), |ui| {
+                let what = if cfg!(target_os = "macos") { "Check this Mac" } else { "Check this PC" };
+                if secondary_button(ui, what).clicked() {
+                    self.start_check(ui.ctx());
+                }
+                if secondary_button(ui, "Open log").clicked() {
+                    open_path(&lanes_core::store::data_dir().join("logs").join("lanes.log"));
+                }
+                if secondary_button(ui, "Open data folder").clicked() {
+                    open_path(&lanes_core::store::data_dir());
+                }
+                ui.add_space(8.0);
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    let (r, _) = ui.allocate_exact_size(vec2(36.0, 36.0), egui::Sense::hover());
+                    paint_logo(ui.painter(), r);
+                    ui.add_space(4.0);
+                    ui.vertical(|ui| {
+                        ui.label(strong(brand::NAME, 15.0));
+                        let id = short_fingerprint(&self.ctl.fingerprint());
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("Version {}", crate::cli::VERSION)).size(12.0).color(MUTED),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(format!("Version {} · This PC's ID {id}", crate::cli::VERSION));
+                    });
                 });
             });
         });
@@ -1523,15 +1533,26 @@ fn notice_card(ui: &mut Ui, color: Color32, title: &str, text: &str) {
         });
 }
 
+/// A title with a line of help on the left and its control on the right. The control gets its
+/// room first; the text wraps in what's left, so the two never overlap.
 fn setting_row(ui: &mut Ui, title: &str, help: &str, control: impl FnOnce(&mut Ui)) {
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
+    status_row(ui, title, help, MUTED, control);
+}
+
+/// `setting_row` with the help line in a color (a status: ready, missing, failed).
+fn status_row(ui: &mut Ui, title: &str, help: &str, color: Color32, control: impl FnOnce(&mut Ui)) {
+    let width = ui.available_width();
+    ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::right_to_left(Align::Center), |ui| {
+        control(ui);
+        ui.add_space(14.0);
+        ui.with_layout(Layout::top_down(Align::Min), |ui| {
             ui.label(strong(title, 14.0));
-            ui.label(RichText::new(help).size(12.0).color(MUTED));
+            if !help.is_empty() {
+                ui.add(egui::Label::new(RichText::new(help).size(12.0).color(color)).wrap());
+            }
         });
-        ui.with_layout(Layout::right_to_left(Align::Center), control);
     });
-    ui.add_space(8.0);
+    ui.add_space(10.0);
 }
 
 fn combo(
@@ -1559,22 +1580,24 @@ fn open_path(path: &std::path::Path) {
 /// clicked.
 fn connection_row(ui: &mut Ui, from: &str, to: &str, color: Color32, detail: &str, button: &str) -> bool {
     let mut clicked = false;
-    ui.horizontal(|ui| {
-        let me = |name: &str| name.starts_with("This ");
-        chip(ui, from, if me(from) { MUTED } else { color });
-        arrow(ui, color);
-        chip(ui, to, if me(to) { MUTED } else { color });
-        ui.add_space(6.0);
-        ui.label(muted(detail));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            clicked = danger_button(ui, button).clicked();
+    let width = ui.available_width();
+    ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::right_to_left(Align::Center), |ui| {
+        clicked = danger_button(ui, button).clicked();
+        ui.add_space(8.0);
+        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            let me = |name: &str| name.starts_with("This ");
+            chip(ui, from, if me(from) { MUTED } else { color });
+            arrow(ui, color);
+            chip(ui, to, if me(to) { MUTED } else { color });
+            ui.add_space(6.0);
+            ui.add(egui::Label::new(muted(detail)).truncate()).on_hover_text(detail);
         });
     });
     clicked
 }
 
 fn fps_label(fps: u32) -> String {
-    if fps == 0 { "Auto".into() } else { format!("{fps} fps") }
+    if fps == 0 { "Lanes' fps".into() } else { format!("{fps} fps") }
 }
 
 fn resolution_label(height: u32) -> String {
@@ -1598,7 +1621,7 @@ fn codec_label(c: CodecPref) -> &'static str {
 
 fn encoder_label(e: EncoderPref) -> &'static str {
     match e {
-        EncoderPref::Auto => "Auto",
+        EncoderPref::Auto => "Auto encoder",
         EncoderPref::Hardware => "Hardware",
         EncoderPref::Software => "Software",
     }

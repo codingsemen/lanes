@@ -11,18 +11,13 @@ pub mod tray;
 pub mod viewer;
 
 use lanes_core::geometry::{Monitor, Rect};
-use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
-use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
-use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, OpenProcessToken};
+use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
-use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, SW_RESTORE, SW_SHOWNORMAL, SetForegroundWindow, ShowWindow,
-};
-use windows::core::{BOOL, HSTRING, PCWSTR};
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, SW_RESTORE, SetForegroundWindow, ShowWindow};
+use windows::core::{BOOL, HSTRING};
 
 /// Lets `println!` reach the terminal that started this GUI-subsystem exe.
 pub fn attach_parent_console() {
@@ -47,58 +42,21 @@ pub fn focus_existing_window(title: &str) {
     }
 }
 
-pub fn is_elevated() -> bool {
-    // SAFETY: token handle is closed below; the output buffer is a correctly sized TOKEN_ELEVATION.
-    unsafe {
-        let mut token = HANDLE::default();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
-            return false;
-        }
-        let mut elevation = TOKEN_ELEVATION::default();
-        let mut len = 0u32;
-        let ok = GetTokenInformation(
-            token,
-            TokenElevation,
-            Some(&mut elevation as *mut _ as *mut _),
-            size_of::<TOKEN_ELEVATION>() as u32,
-            &mut len,
-        )
-        .is_ok();
-        let _ = CloseHandle(token);
-        ok && elevation.TokenIsElevated != 0
-    }
-}
-
-/// Starts this exe again with admin rights (UAC prompt). Returns false if the user declined.
-pub fn relaunch_elevated(args: &str) -> bool {
-    let Ok(exe) = std::env::current_exe() else { return false };
-    let (verb, exe, params) = (HSTRING::from("runas"), HSTRING::from(exe.as_os_str()), HSTRING::from(args));
-    // SAFETY: all strings outlive the call.
-    let result = unsafe { ShellExecuteW(None, &verb, &exe, &params, PCWSTR::null(), SW_SHOWNORMAL) };
-    result.0 as isize > 32
-}
-
 /// Named mutex guarding against a second tray instance.
 pub struct SingleInstance(HANDLE);
 
 impl SingleInstance {
-    /// Waits up to `wait` for a previous instance to exit (used after an elevated relaunch).
-    pub fn acquire(name: &str, wait: Duration) -> Option<Self> {
-        let deadline = Instant::now() + wait;
+    /// None: Lanes already runs.
+    pub fn acquire(name: &str) -> Option<Self> {
         let name = HSTRING::from(name);
-        loop {
-            // SAFETY: name outlives the call; the handle is closed in Drop or right below.
-            unsafe {
-                let handle = CreateMutexW(None, true, &name).ok()?;
-                if GetLastError() != ERROR_ALREADY_EXISTS {
-                    return Some(Self(handle));
-                }
+        // SAFETY: name outlives the call; the handle is closed in Drop or right below.
+        unsafe {
+            let handle = CreateMutexW(None, true, &name).ok()?;
+            if GetLastError() == ERROR_ALREADY_EXISTS {
                 let _ = CloseHandle(handle);
-            }
-            if Instant::now() >= deadline {
                 return None;
             }
-            std::thread::sleep(Duration::from_millis(250));
+            Some(Self(handle))
         }
     }
 }

@@ -684,6 +684,7 @@ impl Controller {
             Level::Error => logging::error(&text),
             _ => logging::info(&text),
         }
+        self.toasts.retain(|t| t.text != text); // the same message again: shown once, freshly
         self.toasts.push(Toast { level, text, at: Instant::now() });
         if self.toasts.len() > 4 {
             self.toasts.remove(0);
@@ -776,10 +777,7 @@ impl Controller {
             return;
         }
         let os = if cfg!(target_os = "macos") { "macos" } else { return };
-        if !self.settings.auto_update
-            || self.updates.restart
-            || self.updates.last_check.is_some_and(|t| t.elapsed() < UPDATE_CHECK_EVERY)
-        {
+        if self.updates.restart || self.updates.last_check.is_some_and(|t| t.elapsed() < UPDATE_CHECK_EVERY) {
             return;
         }
         self.updates.last_check = Some(Instant::now());

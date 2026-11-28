@@ -28,8 +28,6 @@ pub struct Settings {
     pub ui: UiSettings,
     /// What to ask of each PC this one views, by its certificate fingerprint (hex).
     pub hosts: BTreeMap<String, HostPrefs>,
-    /// Install a newer Lanes from a paired PC by itself (a Mac takes the app its PC keeps).
-    pub auto_update: bool,
     /// Where each lane's window was last (left, top, width, height in screen pixels), when it
     /// wasn't full screen.
     pub lane_windows: BTreeMap<u8, [i32; 4]>,
@@ -147,11 +145,13 @@ impl Default for DownloadPageSettings {
 pub struct UiSettings {
     /// Closing the window keeps Lanes running in the tray (so this PC stays reachable).
     pub close_to_tray: bool,
+    /// Start Lanes (in the background) when the user signs in.
+    pub start_at_login: bool,
 }
 
 impl Default for UiSettings {
     fn default() -> Self {
-        Self { close_to_tray: true }
+        Self { close_to_tray: true, start_at_login: true }
     }
 }
 
@@ -270,7 +270,6 @@ impl Default for Settings {
             discovery: DiscoverySettings::default(),
             ui: UiSettings::default(),
             hosts: BTreeMap::new(),
-            auto_update: true,
             lane_windows: BTreeMap::new(),
             lane_maximized: Default::default(),
         }

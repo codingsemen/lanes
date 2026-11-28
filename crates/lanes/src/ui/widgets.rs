@@ -80,11 +80,8 @@ pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
         .inner
 }
 
-pub fn section_title(ui: &mut Ui, title: &str, subtitle: &str) {
+pub fn section_title(ui: &mut Ui, title: &str) {
     ui.label(egui::RichText::new(title).font(semibold(17.0)).color(TEXT));
-    if !subtitle.is_empty() {
-        ui.label(egui::RichText::new(subtitle).size(13.0).color(MUTED));
-    }
 }
 
 /// The look of a button; hover and press states are derived from it.

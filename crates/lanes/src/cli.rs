@@ -35,15 +35,28 @@ USAGE:
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
-    Window { elevated_relaunch: bool },
-    Host { synthetic: bool, accept_new: bool },
-    Discover { seconds: u64 },
-    Connect { target: String, seconds: Option<u64> },
+    /// The window; `background`: started at sign-in (tray or Dock only).
+    Window {
+        background: bool,
+    },
+    Host {
+        synthetic: bool,
+        accept_new: bool,
+    },
+    Discover {
+        seconds: u64,
+    },
+    Connect {
+        target: String,
+        seconds: Option<u64>,
+    },
     Devices,
     Forget(String),
     SetLanes(u8),
     SettingsPath,
-    Diagnose { input: bool },
+    Diagnose {
+        input: bool,
+    },
     Remember(String),
     Version,
     Help,
@@ -62,8 +75,8 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         }
     };
     match a.first().copied() {
-        None => Ok(Command::Window { elevated_relaunch: false }),
-        Some("--elevated") => Ok(Command::Window { elevated_relaunch: true }),
+        None => Ok(Command::Window { background: false }),
+        Some(crate::autostart::BACKGROUND) => Ok(Command::Window { background: true }),
         Some("host") => {
             known_flags(&a[1..], &["--synthetic", "--accept-new"])?;
             Ok(Command::Host { synthetic: flag("--synthetic"), accept_new: flag("--accept-new") })
@@ -353,7 +366,8 @@ mod tests {
 
     #[test]
     fn parses_commands() {
-        assert_eq!(p(&[]), Ok(Command::Window { elevated_relaunch: false }));
+        assert_eq!(p(&[]), Ok(Command::Window { background: false }));
+        assert_eq!(p(&["--background"]), Ok(Command::Window { background: true }));
         assert_eq!(p(&["host", "--synthetic"]), Ok(Command::Host { synthetic: true, accept_new: false }));
         assert_eq!(p(&["discover"]), Ok(Command::Discover { seconds: 4 }));
         assert_eq!(

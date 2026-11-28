@@ -99,7 +99,9 @@ New ideas go to **Backlog**.
 - [x] Virtual screens on a shared Mac (CGVirtualDisplay) for lanes it has no screen for, sized
       to the viewer's monitor or a fixed size; they stay until Lanes quits or they're removed
 - [ ] Virtual displays on a shared Windows PC (IddCx driver)
-- [ ] Run as a service (UAC prompts / lock screen, start with Windows)
+- [x] Start at sign-in, in the background (Settings, on by default): Windows' Run key, a
+      LaunchAgent on the Mac
+- [ ] Run as a service (UAC prompts / lock screen); control apps running as administrator
 - [x] Clipboard sync, text both ways while viewing (Settings → Share the clipboard); up to 1 MB
 - [ ] Clipboard: pictures and files
 
