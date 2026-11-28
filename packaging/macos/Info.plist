@@ -13,8 +13,6 @@
   <key>LSMinimumSystemVersion</key><string>12.3</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
   <key>NSHighResolutionCapable</key><true/>
-  <key>NSAudioCaptureUsageDescription</key>
-  <string>Lanes turns the microphone of the PC viewing this Mac into "Lanes Microphone".</string>
   <key>NSCameraUsageDescription</key>
   <string>Lanes hands the camera of the PC viewing this Mac to OBS Virtual Camera.</string>
   <key>NSLocalNetworkUsageDescription</key>

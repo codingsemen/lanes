@@ -178,9 +178,6 @@ pub struct HostSettings {
     pub port: u16,
     /// Shown to other PCs. Empty = computer name.
     pub name: String,
-    /// A Mac plays the viewer's microphone into "Lanes Microphone" (its own audio tap, no
-    /// driver; a test) instead of BlackHole.
-    pub mic_via_tap: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -237,7 +234,7 @@ impl Default for DesktopProfile {
 
 impl Default for HostSettings {
     fn default() -> Self {
-        Self { enabled: true, port: DEFAULT_PORT, name: String::new(), mic_via_tap: false }
+        Self { enabled: true, port: DEFAULT_PORT, name: String::new() }
     }
 }
 

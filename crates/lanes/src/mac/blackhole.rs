@@ -112,6 +112,27 @@ impl BlackHoleMic {
     }
 }
 
+/// Three seconds of a 440 Hz tone into BlackHole, to check it in an app's level meter without
+/// the PC. Runs on its own thread.
+pub fn test_tone() -> Result<()> {
+    let mut sink = BlackHoleMic::open()?;
+    std::thread::spawn(move || {
+        let mut phase = 0u32;
+        for _ in 0..300 {
+            let mut piece = Vec::with_capacity(960);
+            for _ in 0..480 {
+                let v = ((phase as f32 / 48_000.0 * 440.0 * std::f32::consts::TAU).sin() * 9000.0) as i16;
+                piece.extend([v, v]);
+                phase = phase.wrapping_add(1);
+            }
+            sink.play(&piece);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    });
+    Ok(())
+}
+
 impl AudioSink for BlackHoleMic {
     fn play(&mut self, samples: &[i16]) {
         self.0.push(samples);

@@ -22,7 +22,7 @@ New ideas go to **Backlog**.
 
 ## Milestone 1.6 — Share a Mac (current: Windows PC views the Mac)
 - [x] Screen capture with ScreenCaptureKit (macOS 12.3+), Retina screens up to 2560×1600
-- [x] Mouse and keyboard with CGEvent: PC keys by position, Ctrl→⌘, Alt→⌥, Windows key→⌃,
+- [x] Mouse and keyboard with CGEvent: PC keys by position, Windows key→⌘, Ctrl→⌃, Alt→⌥,
       double-clicks, scrolling, modifier flags on every event
 - [x] Screen Recording / Accessibility: checked, macOS prompts, permission card with
       "Open System Settings" and "Restart Lanes"
@@ -121,16 +121,10 @@ New ideas go to **Backlog**.
 - [x] Camera and microphone choice, camera size, microphone level and camera preview in Settings
 - [ ] Send the camera without viewing
 - [ ] Microphone clock drift: adjust the playback rate slowly instead of trimming the buffer
-- [ ] Test on the Mac: microphone without BlackHole through a Core Audio process tap (macOS
-      14.2+) on Lanes' own (muted) playback, in a public aggregate device "Lanes Microphone"
-      (built: Settings → Use "Lanes Microphone", Test tone). Unknown whether other apps may
-      record from a tap-backed device; needs the System Audio Recording permission.
-      First result: worked in the first call (after macOS asked for the permission), silent from
-      the second call on. The Mac's log shows "Lanes Microphone" carrying the voice through both
-      calls (peaks up to 0.65), so the call app didn't take it the second time. macOS marks the
-      tap-backed device as not allowed to be the default microphone (CanBeDefaultDevice false;
-      setting it is ignored), so apps following "System default" never get it and may drop back
-      to it between calls. BlackHole stays the way for calls
+- [x] Tried and dropped: a microphone without BlackHole through a Core Audio process tap on
+      Lanes' own (muted) playback, as a public aggregate device "Lanes Microphone". It carried
+      the voice, but macOS doesn't let a tap-backed device be the default microphone, and call
+      apps following "System default" dropped it between calls. BlackHole stays
 - [ ] Option: an Apple Developer account ($99/yr) would let Lanes ship its own signed mic and
       camera drivers in one install
 
@@ -143,7 +137,7 @@ New ideas go to **Backlog**.
 - Mac: stable code-signing identity so macOS keeps the permissions across updates (ad-hoc
   signatures change with every build); Developer ID + notarization if it gets shared wider
 - Windows: CLI commands started from PowerShell return at once (windowed exe); bash/cmd wait
-- Choose the modifier mapping (Ctrl→⌘ or Ctrl→⌃) in Settings
+- Choose the modifier mapping (Windows key→⌘ today; Ctrl→⌘ for PC habits) in Settings
 - Kick a single viewer (today: "Stop sharing" ends all)
 - Light theme / follow system theme
 - Show the other PC's real screen count in lane settings (instead of Screen 1–3)

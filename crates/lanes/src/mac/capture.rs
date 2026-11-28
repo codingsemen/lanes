@@ -87,11 +87,8 @@ impl HostPlatform for MacPlatform {
         Ok(Box::new(super::audio::SckAudio::open()?))
     }
 
-    /// BlackHole, or "Lanes Microphone" (the audio tap test) when chosen on this Mac.
+    /// BlackHole.
     fn mic(&self) -> Result<Box<dyn lanes_engine::media::AudioSink>> {
-        if super::tap_mic::USE.load(std::sync::atomic::Ordering::Relaxed) {
-            return Ok(Box::new(super::tap_mic::TapMic::open()?));
-        }
         Ok(Box::new(super::blackhole::BlackHoleMic::open()?))
     }
 

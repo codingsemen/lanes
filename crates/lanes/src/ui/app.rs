@@ -737,34 +737,13 @@ impl LanesApp {
                 });
             });
             ui.add_space(8.0);
-            // The test: "Lanes Microphone" through Lanes' own audio tap, no driver.
-            let via_tap = self.ctl.settings().host.mic_via_tap;
-            let tap_help = match crate::mac::tap_mic::status() {
-                _ if !via_tap => "Test instead of BlackHole: no driver; macOS asks to allow \"System Audio \
-                                  Recording\" for Lanes"
-                    .to_string(),
-                Some(Ok(())) => format!(
-                    "On: choose \"{}\" as the microphone in each app (macOS doesn't let it be the default \
-                     microphone; BlackHole can be)",
-                    crate::mac::tap_mic::NAME
-                ),
-                Some(Err(e)) => format!("Didn't work: {e}"),
-                None => "On: made when the PC connects with its microphone, or with Test tone".to_string(),
-            };
-            setting_row(ui, "Use \"Lanes Microphone\" (test)", &tap_help, |ui| {
-                let mut on = via_tap;
-                if toggle(ui, &mut on).changed() {
-                    self.ctl.update_settings(|s| s.host.mic_via_tap = on);
-                }
-            });
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if secondary_button(ui, "Test tone")
-                        .on_hover_text("3 seconds of a tone into the microphone chosen above, for an app's level meter")
+                        .on_hover_text("3 seconds of a tone into BlackHole, for an app's level meter")
                         .clicked()
                     {
-                        let via_tap = self.ctl.settings().host.mic_via_tap;
-                        match crate::mac::tap_mic::test_tone(via_tap) {
+                        match crate::mac::blackhole::test_tone() {
                             Ok(()) => self.ctl.toast(Level::Info, "Playing a tone for 3 seconds"),
                             Err(e) => self.ctl.toast(Level::Error, format!("Test tone: {e:#}")),
                         }
