@@ -994,7 +994,9 @@ impl LanesApp {
             let half = (ui.available_width() - 24.0) / 2.0;
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 24.0;
-                for (title, rows) in [("Go to the Mac while a lane is in front", &to_mac), ("Stay on this PC", &here)] {
+                for (title, rows) in
+                    [("Go to the Mac while a lane is in front", &to_mac[..]), ("Stay on this PC", &here[..])]
+                {
                     ui.vertical(|ui| {
                         ui.set_width(half);
                         ui.label(label(title));
