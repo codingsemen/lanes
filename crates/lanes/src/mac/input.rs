@@ -2,7 +2,7 @@
 //!
 //! Needs the Accessibility permission (macOS drops the events silently without it; the first
 //! session shows macOS's prompt). Keys arrive as PC scan codes and go through `keymap`
-//! (Ctrl and Windows key → ⌘, Alt → ⌥). Modifier flags are set on every event ourselves, since
+//! (Windows key → ⌘, Ctrl → ⌃, Alt → ⌥). Modifier flags are set on every event ourselves, since
 //! synthesized key events don't pick up earlier synthesized modifier presses everywhere.
 
 use super::permissions;
@@ -65,6 +65,7 @@ impl MacInjector {
         for m in self.modifiers.values() {
             f |= match m {
                 MacModifier::Command => CGEventFlags::MaskCommand,
+                MacModifier::Control => CGEventFlags::MaskControl,
                 MacModifier::Option => CGEventFlags::MaskAlternate,
                 MacModifier::Shift => CGEventFlags::MaskShift,
             };

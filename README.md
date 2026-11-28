@@ -94,8 +94,9 @@ for, while its own outgoing connections work. Lanes handles that from the Mac's 
 - If the VPN takes the route to your home network, Lanes pins its traffic to the Wi-Fi/Ethernet
   adapter. **Check this Mac** shows the route, what's asked directly, and who answers.
 
-Keys go by position (your Mac's layout decides the character). **Ctrl and the Windows key are
-both ⌘** (Ctrl+C copies, Windows+Tab switches apps, Windows+Space opens Spotlight), **Alt is ⌥**;
+Keys go by position (your Mac's layout decides the character). **The Windows key is ⌘**
+(Windows+C/V copy and paste, Windows+Tab switches apps, Windows+Space opens Spotlight), **Ctrl is
+⌃** (Ctrl+C stops a command in Terminal), **Alt is ⌥**;
 the Windows key's shortcuts go to the Mac while a lane window is in front. Closing the window minimizes Lanes to the Dock
 while the Mac is shared. **Settings → Check this Mac** checks permissions, firewall, network
 (asks who's there and lists every Lanes that answers) and screen capture, with a Copy button.

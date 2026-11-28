@@ -4,14 +4,16 @@
 //! macOS virtual key codes, which are positional too, so the Mac's own keyboard layout decides
 //! the character (a German PC keyboard on a German Mac types the same letters).
 //!
-//! Modifiers: **Ctrl → ⌘ Command** (Ctrl+C copies, as on the PC), **Windows key → ⌘ Command**
-//! too (Windows+Tab switches apps, Windows+Space opens Spotlight), **Alt → ⌥ Option**. The viewer
-//! sends the Windows key's shortcuts instead of letting Windows act on them.
+//! Modifiers: **Windows key → ⌘ Command** (Windows+C/V copy and paste, Windows+Tab switches apps,
+//! Windows+Space opens Spotlight), **Ctrl → ⌃ Control** (Ctrl+C stops a command in Terminal),
+//! **Alt → ⌥ Option**, the way Parsec maps them. The viewer sends the Windows key's shortcuts
+//! instead of letting Windows act on them.
 
 /// A modifier as the Mac sees it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum MacModifier {
     Command,
+    Control,
     Option,
     Shift,
 }
@@ -38,7 +40,7 @@ pub fn pc_to_mac(scancode: u16, extended: bool) -> Option<MacKey> {
     if extended {
         return match scancode {
             0x1C => key(0x4C),               // keypad Enter
-            0x1D => modifier(0x36, Command), // right Ctrl → right ⌘
+            0x1D => modifier(0x3E, Control), // right Ctrl → right ⌃
             0x35 => key(0x4B),               // keypad /
             0x37 => key(0x69),               // Print Screen → F13
             0x38 => modifier(0x3D, Option),  // right Alt / AltGr → right ⌥
@@ -87,7 +89,7 @@ pub fn pc_to_mac(scancode: u16, extended: bool) -> Option<MacKey> {
         0x1A => key(0x21),               // [
         0x1B => key(0x1E),               // ]
         0x1C => key(0x24),               // Enter → Return
-        0x1D => modifier(0x37, Command), // left Ctrl → ⌘
+        0x1D => modifier(0x3B, Control), // left Ctrl → ⌃
         0x1E => key(0x00),               // A
         0x1F => key(0x01),               // S
         0x20 => key(0x02),               // D
@@ -164,10 +166,10 @@ mod tests {
         assert_eq!(pc_to_mac(0x5C, true).unwrap().modifier, Some(MacModifier::Command), "right Windows → ⌘");
         assert_eq!(
             pc_to_mac(0x1D, false),
-            Some(MacKey { code: 0x37, modifier: Some(MacModifier::Command) }),
-            "Ctrl → ⌘"
+            Some(MacKey { code: 0x3B, modifier: Some(MacModifier::Control) }),
+            "Ctrl → ⌃"
         );
-        assert_eq!(pc_to_mac(0x1D, true).unwrap().modifier, Some(MacModifier::Command), "right Ctrl → ⌘");
+        assert_eq!(pc_to_mac(0x1D, true).unwrap().modifier, Some(MacModifier::Control), "right Ctrl → ⌃");
         assert_eq!(pc_to_mac(0x38, false).unwrap().modifier, Some(MacModifier::Option));
         assert_eq!(pc_to_mac(0x2A, false).unwrap().modifier, Some(MacModifier::Shift));
     }

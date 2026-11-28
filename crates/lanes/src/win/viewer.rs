@@ -853,6 +853,16 @@ fn handle(v: &mut LaneWindow, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
             }
             let scancode = ((lparam.0 >> 16) & 0xFF) as u16;
             let extended = (lparam.0 >> 24) & 1 == 1;
+            if matches!(wparam.0, 0x5B | 0x5C | 0x43) {
+                super::keyhook::trace(format!(
+                    "the lane window got {} {}",
+                    match wparam.0 {
+                        0x43 => "C",
+                        _ => "Win",
+                    },
+                    if down { "down" } else { "up" }
+                ));
+            }
             if !super::keyhook::sent_by_hook(wparam.0, down) {
                 send(InputEvent::Key { scancode, extended, down });
             }

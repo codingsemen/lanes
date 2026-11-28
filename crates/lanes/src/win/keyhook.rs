@@ -41,14 +41,18 @@ static FOCUSED: AtomicIsize = AtomicIsize::new(0);
 /// A line for the keyboard trace in the log (the first 200 of these).
 pub fn trace(text: String) {
     static TOLD: AtomicU32 = AtomicU32::new(0);
-    if TOLD.fetch_add(1, Ordering::Relaxed) < 200 {
+    if TOLD.fetch_add(1, Ordering::Relaxed) < 400 {
         note(format!("keyboard: {text}"));
     }
 }
 
 /// A lane window got the keyboard focus.
 pub fn focused(hwnd: HWND) {
-    trace(format!("lane {:#x} has the keyboard", hwnd.0 as isize));
+    trace(format!(
+        "lane {:#x} has the keyboard (hook asked {} times so far)",
+        hwnd.0 as isize,
+        CALLS.load(Ordering::Relaxed)
+    ));
     FOCUSED.store(hwnd.0 as isize, Ordering::Relaxed);
     hotkeys_off(Some(hwnd));
     renew(); // in case Windows dropped the hook
@@ -93,6 +97,9 @@ pub fn unfocused(hwnd: HWND) {
         hotkeys_off(None);
     }
 }
+
+/// How often Windows has asked the hook about a key (for the trace).
+static CALLS: AtomicU64 = AtomicU64::new(0);
 
 /// The lane that lost the keyboard last, and when (ms since the hook started).
 static LOST: AtomicIsize = AtomicIsize::new(0);
@@ -205,6 +212,7 @@ fn takes(vk: u16, win: bool, alt: bool, ctrl: bool, shift: bool) -> bool {
 }
 
 unsafe extern "system" fn hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    CALLS.fetch_add(1, Ordering::Relaxed);
     if code >= 0 {
         // SAFETY: for WH_KEYBOARD_LL, lparam points to a KBDLLHOOKSTRUCT.
         let k = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
