@@ -396,8 +396,9 @@ impl LanesApp {
                     });
                 };
                 // Combo widths: one fills the row, two share it.
+                let gap = ui.spacing().item_spacing.x;
                 let one = |w: f32| w;
-                let half = |w: f32| (w - 8.0) / 2.0;
+                let half = |w: f32| ((w - gap) / 2.0).floor();
                 row(ui, "Lanes", &mut |ui, _| {
                     if let Some(i) = pills(ui, &["1", "2", "3"], lanes.saturating_sub(1) as usize) {
                         change = Some(HostPrefs { lanes: Some(i as u8 + 1), ..prefs.clone() });
@@ -1562,7 +1563,8 @@ fn combo(
     selected: &str,
     add: impl FnOnce(&mut Ui),
 ) {
-    egui::ComboBox::from_id_salt(id).selected_text(selected).width(width).show_ui(ui, add);
+    // Truncated: a long choice doesn't make the box wider than asked (rows stay aligned).
+    egui::ComboBox::from_id_salt(id).selected_text(selected).width(width).truncate().show_ui(ui, add);
 }
 
 fn open_path(path: &std::path::Path) {
