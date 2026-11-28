@@ -244,6 +244,16 @@ pub fn decode<T: DeserializeOwned>(body: &[u8]) -> Result<T, MsgError> {
     postcard::from_bytes(body).map_err(|e| MsgError::Decode(e.to_string()))
 }
 
+/// The protocol of a hello that doesn't decode (another version's): it's the first field, so
+/// every version can read it and say what to update.
+pub fn hello_protocol(body: &[u8]) -> Option<u16> {
+    let (&variant, rest) = body.split_first()?;
+    if variant != 0 {
+        return None; // not `ClientMsg::Hello`
+    }
+    postcard::take_from_bytes::<u16>(rest).ok().map(|(p, _)| p)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -292,6 +302,27 @@ mod tests {
         }));
         round_trip(HostMsg::Rejected { reason: "pairing was declined".into() });
         round_trip(HostMsg::PairingRequired { code: 482_913 });
+    }
+
+    #[test]
+    fn any_versions_hello_tells_its_protocol() {
+        // Version 7's hello: protocol, name, no desktops, tag, three flags.
+        #[derive(Serialize)]
+        enum OldMsg {
+            Hello { protocol: u16, client_name: String, desktops: Vec<u8>, stream_tag: u16, a: bool, m: bool, c: bool },
+        }
+        let old = encode(&OldMsg::Hello {
+            protocol: 7,
+            client_name: "pc".into(),
+            desktops: vec![],
+            stream_tag: 9,
+            a: true,
+            m: true,
+            c: false,
+        });
+        assert!(decode::<ClientMsg>(&old[4..]).is_err());
+        assert_eq!(hello_protocol(&old[4..]), Some(7));
+        assert_eq!(hello_protocol(&encode(&ClientMsg::Ping { client_time_us: 1 })[4..]), None);
     }
 
     #[test]

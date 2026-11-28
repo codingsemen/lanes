@@ -313,20 +313,25 @@ async fn session_on(
     let remote = conn.remote_address();
     let mut body = vec![0u8; lanes_proto::msg::body_len(prefix)?];
     recv.read_exact(&mut body).await.context("reading hello")?;
-    let ClientMsg::Hello(hello) = lanes_proto::msg::decode::<ClientMsg>(&body)? else {
-        anyhow::bail!("expected hello");
-    };
-
     let reject = |reason: &str| HostMsg::Rejected { reason: reason.to_string() };
-    if hello.protocol != PROTOCOL_VERSION {
-        write_msg(
-            &mut send,
-            &reject(&format!("protocol {} not supported (host speaks {PROTOCOL_VERSION})", hello.protocol)),
-        )
-        .await?;
+    // Another version's hello may not decode; its protocol (the first field) still does.
+    let decoded = lanes_proto::msg::decode::<ClientMsg>(&body);
+    let protocol = match &decoded {
+        Ok(ClientMsg::Hello(h)) => Some(h.protocol),
+        _ => lanes_proto::msg::hello_protocol(&body),
+    };
+    if let Some(theirs) = protocol.filter(|&p| p != PROTOCOL_VERSION) {
+        let reason = mismatch(&cfg.host_name, theirs);
+        logging::warn(format!("{remote}: {reason}"));
+        write_msg(&mut send, &reject(&reason)).await?;
         let _ = send.finish();
+        // Give the message time to arrive before the stream goes.
+        tokio::time::sleep(Duration::from_millis(500)).await;
         anyhow::bail!("protocol mismatch");
     }
+    let ClientMsg::Hello(hello) = decoded? else {
+        anyhow::bail!("expected hello");
+    };
     let client_fp = trust::peer_fingerprint(&conn)?;
     let known = cfg.trust.lock().expect("lock").is_client_trusted(&client_fp);
     if known {
@@ -683,6 +688,15 @@ pub(crate) fn send_audio(conn: &quinn::Connection, mut source: Box<dyn AudioSour
             (seq, sent) = (seq.wrapping_add(1), sent + SAMPLES_PER_PACKET);
         }
         pending.drain(..sent);
+    }
+}
+
+/// What the viewer is told when its Lanes speaks another protocol than this one.
+fn mismatch(host: &str, theirs: u16) -> String {
+    if theirs < PROTOCOL_VERSION {
+        format!("{host} runs a newer Lanes (protocol {PROTOCOL_VERSION}, this PC {theirs}): update Lanes on this PC")
+    } else {
+        format!("{host} runs an older Lanes (protocol {PROTOCOL_VERSION}, this PC {theirs}): update Lanes on {host}")
     }
 }
 
