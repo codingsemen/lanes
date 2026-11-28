@@ -142,6 +142,9 @@ New ideas go to **Backlog**.
 - Mac: stable code-signing identity so macOS keeps the permissions across updates (ad-hoc
   signatures change with every build); Developer ID + notarization if it gets shared wider
 - Windows: CLI commands started from PowerShell return at once (windowed exe); bash/cmd wait
+- Windows shortcuts in the Mac's Terminal: it has no keyboard selection (zsh prints Shift+→ as
+  `;2C`; the zsh-shift-select plugin adds it), and the text-field shortcuts (⌘⇧←, ⌥⇧→) mean
+  other things there; send Terminal the plain PC keys (needs the Mac to say which app is in front)
 - Windows shortcuts: AltGr characters as typed on the PC (@ € { } come from other keys on a
   Mac layout), Win+E (Finder), Win+D (show desktop), Alt+←/→ (back/forward in browsers)
 - Kick a single viewer (today: "Stop sharing" ends all)
