@@ -22,7 +22,7 @@ New ideas go to **Backlog**.
 
 ## Milestone 1.6 — Share a Mac (current: Windows PC views the Mac)
 - [x] Screen capture with ScreenCaptureKit (macOS 12.3+), Retina screens up to 2560×1600
-- [x] Mouse and keyboard with CGEvent: PC keys by position, Windows key→⌘, Ctrl→⌃, Alt→⌥,
+- [x] Mouse and keyboard with CGEvent: PC keys by position, Ctrl and Windows key→⌘, Alt→⌥,
       double-clicks, scrolling, modifier flags on every event
 - [x] Screen Recording / Accessibility: checked, macOS prompts, permission card with
       "Open System Settings" and "Restart Lanes"
@@ -139,7 +139,7 @@ New ideas go to **Backlog**.
 - Mac: stable code-signing identity so macOS keeps the permissions across updates (ad-hoc
   signatures change with every build); Developer ID + notarization if it gets shared wider
 - Windows: CLI commands started from PowerShell return at once (windowed exe); bash/cmd wait
-- Choose the modifier mapping (Windows key→⌘ today; Ctrl→⌘ for PC habits) in Settings
+- A key for Mac ⌃ Control (Ctrl and the Windows key are both ⌘ today)
 - Kick a single viewer (today: "Stop sharing" ends all)
 - Light theme / follow system theme
 - Show the other PC's real screen count in lane settings (instead of Screen 1–3)

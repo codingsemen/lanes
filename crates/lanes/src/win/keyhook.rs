@@ -7,7 +7,9 @@
 //! The hook runs on its own thread (Windows drops a hook that answers slowly, and the lane
 //! windows' thread also draws).
 
+use lanes_core::logging;
 use lanes_engine::InputEvent;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, Once};
 use tokio::sync::mpsc::UnboundedSender;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -44,9 +46,10 @@ fn run() {
     unsafe {
         let module = GetModuleHandleW(None).ok().map(|m| m.into());
         if let Err(e) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook), module, 0) {
-            lanes_core::logging::warn(format!("keyboard: Windows' shortcuts stay on this PC ({e})"));
+            logging::warn(format!("keyboard: Windows' shortcuts stay on this PC ({e})"));
             return;
         }
+        logging::info("keyboard: the Windows key's shortcuts go to the lane window in front");
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {}
     }
@@ -62,7 +65,8 @@ unsafe extern "system" fn hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRE
     if code >= 0 {
         // SAFETY: for WH_KEYBOARD_LL, lparam points to a KBDLLHOOKSTRUCT.
         let k = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-        if k.flags.0 & LLKHF_INJECTED.0 == 0 && k.vkCode < 256 {
+        // Keys sent by other software (a keyboard tool, a remapper) count too.
+        if k.vkCode < 256 {
             let (vk, up) = (k.vkCode as usize, k.flags.0 & LLKHF_UP.0 != 0);
             let event =
                 InputEvent::Key { scancode: k.scanCode as u16, extended: k.flags.0 & LLKHF_EXTENDED.0 != 0, down: !up };
@@ -80,6 +84,20 @@ unsafe extern "system" fn hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRE
                     .filter(|_| taken[vk] || takes(vk as u16, win, alt, held(VK_CONTROL), held(VK_SHIFT)))
                     .inspect(|_| taken[vk] = true)
             };
+            // The first few Windows key presses are logged (to see why one isn't taken).
+            static TOLD: AtomicU32 = AtomicU32::new(0);
+            if !up && (vk == VK_LWIN.0 as usize || vk == VK_RWIN.0 as usize) && TOLD.fetch_add(1, Ordering::Relaxed) < 3
+            {
+                // SAFETY: plain Win32 call.
+                let front = unsafe { GetForegroundWindow() }.0 as isize;
+                let lanes: Vec<isize> = LANES.lock().expect("lock").iter().map(|(h, _)| *h).collect();
+                logging::info(format!(
+                    "keyboard: Windows key: window in front {front:#x}, lane windows {lanes:x?}, from other software {}, \
+                     sent to the other PC {}",
+                    k.flags.0 & LLKHF_INJECTED.0 != 0,
+                    target.is_some()
+                ));
+            }
             if let Some(input) = target {
                 let _ = input.send(event);
                 return LRESULT(1); // Windows doesn't see it
