@@ -663,6 +663,13 @@ fn key_down(vk: u16) -> bool {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // Which lane has the keyboard focus (the Windows key's shortcuts go there); kept here, before
+    // anything that might be busy, so no focus change is missed.
+    if msg == WM_SETFOCUS {
+        super::keyhook::focused(hwnd);
+    } else if msg == WM_KILLFOCUS {
+        super::keyhook::unfocused(hwnd);
+    }
     // try_borrow: Win32 calls inside `handle` (SetCapture, ReleaseCapture) send messages
     // synchronously, re-entering this procedure; those nested messages get default handling.
     let handled = VIEWERS.with(|v| {
@@ -838,10 +845,6 @@ fn handle(v: &mut LaneWindow, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
         WM_SYSCHAR => Some(LRESULT(0)),
         WM_KILLFOCUS => {
             send(InputEvent::ReleaseAll);
-            None
-        }
-        WM_SETFOCUS => {
-            super::keyhook::renew(); // in case Windows dropped the keyboard hook
             None
         }
         WM_EXITSIZEMOVE if !v.fullscreen => {

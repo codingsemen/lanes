@@ -11,7 +11,7 @@
 
 use lanes_core::logging;
 use lanes_engine::InputEvent;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Mutex, Once, mpsc};
 use tokio::sync::mpsc::UnboundedSender;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -21,9 +21,25 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_RWIN, VK_SHIFT, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetForegroundWindow, GetMessageW, HHOOK, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, LLKHF_EXTENDED,
-    LLKHF_INJECTED, LLKHF_UP, MSG, PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP,
+    CallNextHookEx, GetClassNameW, GetForegroundWindow, GetMessageW, HHOOK, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN,
+    LLKHF_EXTENDED, LLKHF_INJECTED, LLKHF_UP, MSG, PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx,
+    WH_KEYBOARD_LL, WM_APP,
 };
+
+/// The lane window that has the keyboard focus (0: none). Keys go where the focus is, so this,
+/// not the "foreground window" (which didn't match the lane in practice), says whose keys these are.
+static FOCUSED: AtomicIsize = AtomicIsize::new(0);
+
+/// A lane window got the keyboard focus.
+pub fn focused(hwnd: HWND) {
+    FOCUSED.store(hwnd.0 as isize, Ordering::Relaxed);
+    renew(); // in case Windows dropped the hook
+}
+
+/// A lane window lost it.
+pub fn unfocused(hwnd: HWND) {
+    let _ = FOCUSED.compare_exchange(hwnd.0 as isize, 0, Ordering::Relaxed, Ordering::Relaxed);
+}
 
 /// Asks the hook thread to put the hook in again.
 const RENEW: u32 = WM_APP + 1;
@@ -59,8 +75,8 @@ pub fn register(hwnd: HWND, input: UnboundedSender<InputEvent>) {
     LANES.lock().expect("lock").push((hwnd.0 as isize, input));
 }
 
-/// Puts the hook in again (a lane window got the focus): in case Windows dropped it.
-pub fn renew() {
+/// Puts the hook in again: in case Windows dropped it.
+fn renew() {
     let thread = THREAD.load(Ordering::Relaxed);
     if thread != 0 {
         // SAFETY: posts a message without pointers to the hook thread.
@@ -69,6 +85,7 @@ pub fn renew() {
 }
 
 pub fn unregister(hwnd: HWND) {
+    unfocused(hwnd);
     LANES.lock().expect("lock").retain(|(h, _)| *h != hwnd.0 as isize);
 }
 
@@ -138,12 +155,18 @@ unsafe extern "system" fn hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRE
                 && (vk == VK_LWIN.0 as usize || vk == VK_RWIN.0 as usize)
                 && TOLD.fetch_add(1, Ordering::Relaxed) < 40
             {
-                // SAFETY: plain Win32 call.
-                let front = unsafe { GetForegroundWindow() }.0 as isize;
+                // SAFETY: plain Win32 calls; the class name goes into a local buffer.
+                let (front, class) = unsafe {
+                    let front = GetForegroundWindow();
+                    let mut buf = [0u16; 64];
+                    let n = GetClassNameW(front, &mut buf).max(0) as usize;
+                    (front.0 as isize, String::from_utf16_lossy(&buf[..n]))
+                };
                 let lanes: Vec<isize> = LANES.lock().expect("lock").iter().map(|(h, _)| *h).collect();
                 note(format!(
-                    "keyboard: Windows key: window in front {front:#x}, lane windows {lanes:x?}, from other software {}, \
-                     sent to the other PC {}",
+                    "keyboard: Windows key: lane with the focus {:#x}, window in front {front:#x} ({class}), lane windows \
+                     {lanes:x?}, from other software {}, sent to the other PC {}",
+                    FOCUSED.load(Ordering::Relaxed),
                     k.flags.0 & LLKHF_INJECTED.0 != 0,
                     target.is_some()
                 ));
@@ -158,11 +181,13 @@ unsafe extern "system" fn hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRE
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
-/// The session of the lane window in front, if one is.
+/// The session of the lane window with the keyboard focus, if one has it.
 fn foreground_lane() -> Option<UnboundedSender<InputEvent>> {
-    // SAFETY: plain Win32 call.
-    let front = unsafe { GetForegroundWindow() }.0 as isize;
-    LANES.lock().expect("lock").iter().find(|(h, _)| *h == front).map(|(_, tx)| tx.clone())
+    let focused = FOCUSED.load(Ordering::Relaxed);
+    if focused == 0 {
+        return None;
+    }
+    LANES.lock().expect("lock").iter().find(|(h, _)| *h == focused).map(|(_, tx)| tx.clone())
 }
 
 /// Any lane's session (a release after the focus moved away still goes where its press went).
