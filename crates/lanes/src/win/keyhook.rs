@@ -23,8 +23,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetClassNameW, GetForegroundWindow, GetMessageW, HHOOK, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN,
-    LLKHF_EXTENDED, LLKHF_INJECTED, LLKHF_UP, MSG, PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx,
-    WH_KEYBOARD_LL, WM_APP,
+    LLKHF_EXTENDED, LLKHF_INJECTED, LLKHF_UP, MSG, PostThreadMessageW, SetTimer, SetWindowsHookExW,
+    UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP, WM_TIMER,
 };
 
 /// The lane window that has the keyboard focus (0: none). Keys go where the focus is, so this,
@@ -109,9 +109,14 @@ fn run() {
             logging::info("keyboard: the Windows key's shortcuts go to the lane window in front");
         }
         THREAD.store(GetCurrentThreadId(), Ordering::Relaxed);
+        // Low-level hooks run newest first, and other programs (Windows' Copilot shortcut, for
+        // one) put in their own: while a lane has the keyboard, Lanes' hook is put in again every
+        // half second so it stays the newest and sees the Windows key first.
+        let _ = SetTimer(None, 0, 500, None);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-            if msg.message == RENEW {
+            let due = msg.message == RENEW || (msg.message == WM_TIMER && FOCUSED.load(Ordering::Relaxed) != 0);
+            if due {
                 if let Some(h) = current.take() {
                     let _ = UnhookWindowsHookEx(h);
                 }
