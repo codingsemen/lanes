@@ -669,6 +669,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         super::keyhook::focused(hwnd);
     } else if msg == WM_KILLFOCUS {
         super::keyhook::unfocused(hwnd);
+    } else if msg == super::keyhook::TAKE_BACK {
+        // Windows' own frame took the keyboard as the Windows key went down: take it back.
+        // SAFETY: this window belongs to this thread.
+        unsafe {
+            let _ = SetForegroundWindow(hwnd);
+            let _ = SetFocus(Some(hwnd));
+        }
+        return LRESULT(0);
     } else if msg == WM_ACTIVATE {
         super::keyhook::trace(format!(
             "lane {:#x} {}",

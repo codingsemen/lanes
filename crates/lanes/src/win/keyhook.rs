@@ -12,7 +12,7 @@
 
 use lanes_core::logging;
 use lanes_engine::InputEvent;
-use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, Once, mpsc};
 use tokio::sync::mpsc::UnboundedSender;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -23,7 +23,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetClassNameW, GetForegroundWindow, GetMessageW, HHOOK, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN,
-    LLKHF_EXTENDED, LLKHF_INJECTED, LLKHF_UP, MSG, PostThreadMessageW, SetTimer, SetWindowsHookExW,
+    LLKHF_EXTENDED, LLKHF_INJECTED, LLKHF_UP, MSG, PostMessageW, PostThreadMessageW, SetTimer, SetWindowsHookExW,
     UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP, WM_TIMER,
 };
 
@@ -49,8 +49,27 @@ pub fn focused(hwnd: HWND) {
 /// A lane window lost it.
 pub fn unfocused(hwnd: HWND) {
     trace(format!("lane {:#x} lost the keyboard", hwnd.0 as isize));
-    let _ = FOCUSED.compare_exchange(hwnd.0 as isize, 0, Ordering::Relaxed, Ordering::Relaxed);
+    if FOCUSED.compare_exchange(hwnd.0 as isize, 0, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        LOST.store(hwnd.0 as isize, Ordering::Relaxed);
+        LOST_AT.store(now_ms(), Ordering::Relaxed);
+    }
 }
+
+/// The lane that lost the keyboard last, and when (ms since the hook started).
+static LOST: AtomicIsize = AtomicIsize::new(0);
+static LOST_AT: AtomicU64 = AtomicU64::new(0);
+/// Windows 11 moves the keyboard to its own "Copilot key" frame the moment the Windows key goes
+/// down, before any hook sees the key. A lane that lost the keyboard this recently still counts
+/// for the Windows key, and gets it back.
+const GRACE_MS: u64 = 400;
+
+fn now_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+/// Asks a lane window to take the keyboard back (its window procedure does it, on its thread).
+pub const TAKE_BACK: u32 = WM_APP + 2;
 
 /// Asks the hook thread to put the hook in again.
 const RENEW: u32 = WM_APP + 1;
@@ -161,7 +180,9 @@ unsafe extern "system" fn hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRE
                 };
                 let win = taken[VK_LWIN.0 as usize] || taken[VK_RWIN.0 as usize];
                 let alt = k.flags.0 & LLKHF_ALTDOWN.0 != 0;
+                let is_win = vk == VK_LWIN.0 as usize || vk == VK_RWIN.0 as usize;
                 foreground_lane()
+                    .or_else(|| if is_win { just_lost() } else { None })
                     .filter(|_| taken[vk] || takes(vk as u16, win, alt, held(VK_CONTROL), held(VK_SHIFT)))
                     .inspect(|_| taken[vk] = true)
             };
@@ -169,7 +190,11 @@ unsafe extern "system" fn hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRE
             // 200), to see what Windows does around them. No other keys are noted.
             static TOLD: AtomicU32 = AtomicU32::new(0);
             let traced = [VK_LWIN.0, VK_RWIN.0, b'C' as u16, VK_TAB.0, 0x20];
-            if traced.contains(&(vk as u16)) && TOLD.fetch_add(1, Ordering::Relaxed) < 200 {
+            // Only around the lanes: while one has the keyboard or lost it in the last 2 s (typing
+            // in other apps isn't noted).
+            let near_lane =
+                FOCUSED.load(Ordering::Relaxed) != 0 || now_ms().saturating_sub(LOST_AT.load(Ordering::Relaxed)) < 2000;
+            if traced.contains(&(vk as u16)) && near_lane && TOLD.fetch_add(1, Ordering::Relaxed) < 200 {
                 // SAFETY: plain Win32 calls; the class name goes into a local buffer.
                 let (front, class) = unsafe {
                     let front = GetForegroundWindow();
@@ -209,6 +234,20 @@ fn foreground_lane() -> Option<UnboundedSender<InputEvent>> {
         return None;
     }
     LANES.lock().expect("lock").iter().find(|(h, _)| *h == focused).map(|(_, tx)| tx.clone())
+}
+
+/// The lane that lost the keyboard within the grace time (to Windows' own frame, as the Windows
+/// key went down): it's asked to take the keyboard back, and its session gets the key.
+fn just_lost() -> Option<UnboundedSender<InputEvent>> {
+    let lost = LOST.load(Ordering::Relaxed);
+    if lost == 0 || now_ms().saturating_sub(LOST_AT.load(Ordering::Relaxed)) > GRACE_MS {
+        return None;
+    }
+    let tx = LANES.lock().expect("lock").iter().find(|(h, _)| *h == lost).map(|(_, tx)| tx.clone())?;
+    // SAFETY: posts a message without pointers to one of Lanes' own windows.
+    let _ = unsafe { PostMessageW(Some(HWND(lost as *mut _)), TAKE_BACK, WPARAM(0), LPARAM(0)) };
+    note(format!("keyboard: lane {lost:#x} lost the keyboard to the Windows key; taking it back"));
+    Some(tx)
 }
 
 /// Any lane's session (a release after the focus moved away still goes where its press went).
