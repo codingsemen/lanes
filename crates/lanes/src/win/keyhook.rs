@@ -230,8 +230,7 @@ unsafe extern "system" fn hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRE
         // Keys sent by other software (a keyboard tool, a remapper) count too.
         if k.vkCode < 256 {
             let (vk, up) = (k.vkCode as usize, k.flags.0 & LLKHF_UP.0 != 0);
-            let event =
-                InputEvent::Key { scancode: k.scanCode as u16, extended: k.flags.0 & LLKHF_EXTENDED.0 != 0, down: !up };
+            let (scancode, extended) = (k.scanCode as u16, k.flags.0 & LLKHF_EXTENDED.0 != 0);
             let mut taken = TAKEN.lock().expect("lock");
             let target = if up {
                 std::mem::take(&mut taken[vk]).then(|| foreground_lane().or_else(any_lane)).flatten()
@@ -284,13 +283,20 @@ unsafe extern "system" fn hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRE
             }
             if let Some(input) = target {
                 SENT[vk][!up as usize].store(now_ms().max(1), Ordering::Relaxed);
-                let _ = input.send(event);
+                to_lane(&input, scancode, extended, vk, !up);
                 return LRESULT(1); // Windows doesn't see it
             }
         }
     }
     // SAFETY: passes the event on as every hook must.
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+/// Sends a key to a lane's session, as a Windows shortcut turned into the Mac's where that's on.
+pub fn to_lane(input: &UnboundedSender<InputEvent>, scancode: u16, extended: bool, vk: usize, down: bool) {
+    for (scancode, extended, down) in crate::keys::key((scancode, extended), vk as u8, down) {
+        let _ = input.send(InputEvent::Key { scancode, extended, down });
+    }
 }
 
 /// The session of the lane window with the keyboard focus, if one has it.

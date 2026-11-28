@@ -24,6 +24,9 @@ New ideas go to **Backlog**.
 - [x] Screen capture with ScreenCaptureKit (macOS 12.3+), Retina screens up to 2560×1600
 - [x] Mouse and keyboard with CGEvent: PC keys by position, Ctrl→⌘, Windows key→⌃, Alt→⌥,
       double-clicks, scrolling, modifier flags on every event
+- [x] Windows shortcuts on a Mac (Keys page, on by default): Home/End, Ctrl+arrows,
+      Ctrl+Backspace/Del, Ctrl+Y, Ctrl+Tab, Alt+Tab, Alt+F4, Win alone (Spotlight), Win+Tab,
+      Win+Shift+S, Print, Win+. turned into the Mac's shortcuts on the PC
 - [x] Screen Recording / Accessibility: checked, macOS prompts, permission card with
       "Open System Settings" and "Restart Lanes"
 - [x] App Nap off; closing the window minimizes to the Dock while the Mac is shared
@@ -139,6 +142,8 @@ New ideas go to **Backlog**.
 - Mac: stable code-signing identity so macOS keeps the permissions across updates (ad-hoc
   signatures change with every build); Developer ID + notarization if it gets shared wider
 - Windows: CLI commands started from PowerShell return at once (windowed exe); bash/cmd wait
+- Windows shortcuts: AltGr characters as typed on the PC (@ € { } come from other keys on a
+  Mac layout), Win+E (Finder), Win+D (show desktop), Alt+←/→ (back/forward in browsers)
 - Kick a single viewer (today: "Stop sharing" ends all)
 - Light theme / follow system theme
 - Show the other PC's real screen count in lane settings (instead of Screen 1–3)

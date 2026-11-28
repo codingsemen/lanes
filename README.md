@@ -96,7 +96,10 @@ for, while its own outgoing connections work. Lanes handles that from the Mac's 
 
 Keys go by position (your Mac's layout decides the character). **Ctrl is ⌘** (Ctrl+C/V copy
 and paste, Ctrl+Tab switches apps, Ctrl+Space opens Spotlight), **the Windows key is ⌃**
-(Windows+C stops a command in Terminal), **Alt is ⌥**;
+(Windows+C stops a command in Terminal), **Alt is ⌥**. **Windows shortcuts** (Keys page, on by
+default) make Windows habits work on a Mac: Home/End go to the line's ends, Ctrl+←/→ jumps words,
+Ctrl+Backspace deletes a word, Alt+Tab switches apps, the Windows key alone opens Spotlight,
+Windows+Shift+S takes a screenshot (Shift selects as on Windows);
 the Windows key's shortcuts go to the Mac while a lane window is in front. Closing the window minimizes Lanes to the Dock
 while the Mac is shared. **Settings → Check this Mac** checks permissions, firewall, network
 (asks who's there and lists every Lanes that answers) and screen capture, with a Copy button.

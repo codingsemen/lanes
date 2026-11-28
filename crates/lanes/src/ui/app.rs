@@ -940,6 +940,18 @@ impl LanesApp {
         card(ui, |ui| {
             ui.set_width(ui.available_width());
             section_title(ui, "Keyboard on the Mac");
+            let mut windows = self.ctl.settings().client.windows_shortcuts;
+            setting_row(
+                ui,
+                "Windows shortcuts",
+                "On a Mac, your Windows shortcuts do what they do on Windows: Home goes to the start of the line, Ctrl + ← jumps a word, Alt + Tab switches apps. Off: the Mac's own shortcuts.",
+                |ui| {
+                    if toggle(ui, &mut windows).changed() {
+                        self.ctl.set_windows_shortcuts(windows);
+                    }
+                },
+            );
+            ui.add_space(6.0);
             ui.label(muted(
                 "Keys go by position: the Mac's keyboard layout decides the letter. The bottom row becomes:",
             ));
@@ -976,14 +988,21 @@ impl LanesApp {
                 }
             });
             ui.add_space(18.0);
-            let to_mac = [
-                ("Ctrl + C / V", "Copy and paste"),
-                ("Ctrl + Tab", "Switch apps"),
-                ("Ctrl + Space", "Spotlight"),
-                ("Ctrl + Q", "Quit the app"),
-                ("Win + C", "Stop a command in Terminal"),
-                ("Alt + Tab", "Option + Tab"),
-            ];
+            let to_mac: Vec<(&str, &str)> = if windows {
+                let mut list =
+                    vec![("Ctrl + C / V / Z", "Copy, paste, undo"), ("Win + C", "Stop a command in Terminal")];
+                list.extend(crate::keys::shortcuts());
+                list
+            } else {
+                vec![
+                    ("Ctrl + C / V", "Copy and paste"),
+                    ("Ctrl + Tab", "Switch apps"),
+                    ("Ctrl + Space", "Spotlight"),
+                    ("Ctrl + Q", "Quit the app"),
+                    ("Win + C", "Stop a command in Terminal"),
+                    ("Alt + Tab", "Option + Tab"),
+                ]
+            };
             let here = [
                 ("Ctrl + Alt + Shift + F", "Lane full screen"),
                 ("Ctrl + Alt + Shift + Q", "Disconnect"),

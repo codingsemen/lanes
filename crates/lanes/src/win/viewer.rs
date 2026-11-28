@@ -719,7 +719,7 @@ fn key(v: &mut LaneWindow, hwnd: HWND, scancode: u16, extended: bool, down: bool
         ));
     }
     if !super::keyhook::sent_by_hook(vk, down) {
-        let _ = v.input.send(InputEvent::Key { scancode, extended, down });
+        super::keyhook::to_lane(&v.input, scancode, extended, vk, down);
     }
 }
 
@@ -777,6 +777,12 @@ fn handle(v: &mut LaneWindow, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
             }
         }
         send(move_to(x, y));
+        if down {
+            // The Mac's modifiers as held here (a Windows shortcut may have swapped them).
+            for (scancode, extended, down) in crate::keys::click() {
+                send(InputEvent::Key { scancode, extended, down });
+            }
+        }
         send(InputEvent::MouseButton { button: b, down });
         Some(LRESULT(0))
     };
@@ -917,6 +923,7 @@ fn handle(v: &mut LaneWindow, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
         WM_SYSCHAR => Some(LRESULT(0)),
         WM_KILLFOCUS => {
             send(InputEvent::ReleaseAll);
+            crate::keys::reset();
             None
         }
         WM_EXITSIZEMOVE if !v.fullscreen => {

@@ -10,6 +10,7 @@ mod diagnose;
 mod download;
 #[cfg(any(test, target_os = "macos"))]
 mod keymap;
+mod keys;
 #[cfg(target_os = "macos")]
 mod mac;
 #[cfg(any(windows, target_os = "macos"))]

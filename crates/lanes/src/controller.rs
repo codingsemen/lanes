@@ -263,6 +263,8 @@ pub struct Controller {
     client_state: ClientState,
     /// Where the current/last session goes, for reconnecting after a lanes change.
     client_target: Option<(String, Option<Fingerprint>, String)>,
+    /// The PC being viewed is a Mac (as it says on the network).
+    client_mac: bool,
 
     toasts: Vec<Toast>,
 
@@ -413,6 +415,7 @@ impl Controller {
             client: None,
             client_state: ClientState::Idle,
             client_target: None,
+            client_mac: false,
             toasts: Vec::new(),
         };
         me.apply_host();
@@ -529,6 +532,12 @@ impl Controller {
         self.client_target.as_ref().and_then(|(_, fp, _)| *fp)
     }
 
+    /// Windows shortcuts on a Mac, from now on (also in the session running).
+    pub fn set_windows_shortcuts(&mut self, on: bool) {
+        self.update_settings(|s| s.client.windows_shortcuts = on);
+        crate::keys::set_windows_shortcuts(self.client_mac && on);
+    }
+
     pub fn set_show_host_cursor(&mut self, on: bool) {
         self.update_settings(|s| s.client.show_host_cursor = on);
     }
@@ -629,6 +638,9 @@ impl Controller {
                 _ => "",
             }
         ));
+        // Windows shortcuts are turned into the Mac's only when the other PC is a Mac.
+        self.client_mac = expected.is_some_and(|fp| self.peers().iter().any(|p| p.id == fp && p.os == "macos"));
+        crate::keys::set_windows_shortcuts(self.client_mac && self.settings.client.windows_shortcuts);
         self.client = Some(self.opts_viewer.start(self.rt.handle(), &self.settings, cfg, self.wake.clone()));
         self.client_state = ClientState::Connecting { to: label.clone() };
         self.client_target = Some((target, expected, label));

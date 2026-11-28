@@ -206,6 +206,9 @@ pub struct ClientSettings {
     pub camera_on_demand: bool,
     /// Share the clipboard's text with the PC being viewed, both ways.
     pub clipboard: bool,
+    /// On a Mac, Windows shortcuts do what they do on Windows (Home → start of the line,
+    /// Ctrl+← → a word back, Alt+Tab → switch apps, …). Off: the Mac's own shortcuts.
+    pub windows_shortcuts: bool,
     pub decoder: DecoderPref,
     pub pacing: Pacing,
 }
@@ -252,6 +255,7 @@ impl Default for ClientSettings {
             camera_height: 1080,
             camera_on_demand: true,
             clipboard: true,
+            windows_shortcuts: true,
             decoder: DecoderPref::Auto,
             pacing: Pacing::LowestLatency,
         }
