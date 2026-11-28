@@ -127,8 +127,10 @@ New ideas go to **Backlog**.
       record from a tap-backed device; needs the System Audio Recording permission.
       First result: worked in the first call (after macOS asked for the permission), silent from
       the second call on. The Mac's log shows "Lanes Microphone" carrying the voice through both
-      calls (peaks up to 0.65), so the call app didn't take it the second time (its microphone
-      choice?)
+      calls (peaks up to 0.65), so the call app didn't take it the second time. macOS marks the
+      tap-backed device as not allowed to be the default microphone (CanBeDefaultDevice false;
+      setting it is ignored), so apps following "System default" never get it and may drop back
+      to it between calls. BlackHole stays the way for calls
 - [ ] Option: an Apple Developer account ($99/yr) would let Lanes ship its own signed mic and
       camera drivers in one install
 

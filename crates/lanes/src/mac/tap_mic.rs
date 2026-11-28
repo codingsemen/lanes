@@ -33,7 +33,6 @@ const DEFAULT_OUTPUT: u32 = fourcc(b"dOut");
 const DEVICE_UID: u32 = fourcc(b"uid ");
 const TAP_LIST: u32 = fourcc(b"tps#");
 const TAP_DESCRIPTION: u32 = fourcc(b"tdsc");
-const DEFAULT_INPUT: u32 = fourcc(b"dIn ");
 const CAN_BE_DEFAULT: u32 = fourcc(b"dflt");
 const SCOPE_INPUT: u32 = fourcc(b"inpt");
 const MUTED: isize = 1; // CATapMuted
@@ -61,14 +60,6 @@ unsafe extern "C" {
         qualifier_size: u32,
         qualifier: *const c_void,
         size: *mut u32,
-    ) -> i32;
-    fn AudioObjectSetPropertyData(
-        object: u32,
-        address: *const Address,
-        qualifier_size: u32,
-        qualifier: *const c_void,
-        size: u32,
-        data: *const c_void,
     ) -> i32;
     fn AudioHardwareCreateProcessTap(description: *const AnyObject, tap: *mut u32) -> i32;
     fn AudioHardwareDestroyProcessTap(tap: u32) -> i32;
@@ -165,32 +156,6 @@ fn can_be_default(device: u32) -> Option<bool> {
         AudioObjectGetPropertyData(device, &address, 0, std::ptr::null(), &mut size, (&mut v as *mut u32).cast())
     };
     (err == 0).then_some(v != 0)
-}
-
-/// Makes "Lanes Microphone" the Mac's default microphone (apps set to "System default" use it).
-/// Err: why not (it isn't made yet, or macOS doesn't take it).
-pub fn make_default() -> Result<()> {
-    let device = DEVICE
-        .lock()
-        .expect("lock")
-        .as_ref()
-        .map(|d| d.device)
-        .ok_or_else(|| anyhow!("\"{NAME}\" isn't there yet: it's made when the PC connects (or with Test tone)"))?;
-    let address = Address { selector: DEFAULT_INPUT, scope: SCOPE_GLOBAL, element: 0 };
-    // SAFETY: sets a u32 property (a device id).
-    let err = unsafe {
-        AudioObjectSetPropertyData(SYSTEM_OBJECT, &address, 0, std::ptr::null(), 4, (&device as *const u32).cast())
-    };
-    let now = get::<u32>(SYSTEM_OBJECT, DEFAULT_INPUT, None);
-    lanes_core::logging::info(format!(
-        "microphone: make \"{NAME}\" the default: {err}, default now {now:?} (device {device}, can be default {:?})",
-        can_be_default(device)
-    ));
-    if now == Some(device) {
-        Ok(())
-    } else {
-        bail!("macOS doesn't take it as the default microphone ({err}); choose \"{NAME}\" in the app instead")
-    }
 }
 
 /// This process's Core Audio object (it exists once Lanes plays something).
