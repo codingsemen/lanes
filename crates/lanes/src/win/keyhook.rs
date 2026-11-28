@@ -5,22 +5,38 @@
 //! anyone take them), and so does Ctrl+Shift+Esc (Task Manager, a way out).
 //!
 //! The hook runs on its own thread (Windows drops a hook that answers slowly, and the lane
-//! windows' thread also draws).
+//! windows' thread also draws), does no file work itself (its notes go to a logging thread), and
+//! is put in again whenever a lane window gets the focus: Windows removes a low-level hook without
+//! a word if it ever answers too slowly.
 
 use lanes_core::logging;
 use lanes_engine::InputEvent;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, Once};
+use std::sync::{Mutex, Once, mpsc};
 use tokio::sync::mpsc::UnboundedSender;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_RWIN, VK_SHIFT, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetForegroundWindow, GetMessageW, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, LLKHF_EXTENDED, LLKHF_INJECTED,
-    LLKHF_UP, MSG, SetWindowsHookExW, WH_KEYBOARD_LL,
+    CallNextHookEx, GetForegroundWindow, GetMessageW, HHOOK, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, LLKHF_EXTENDED,
+    LLKHF_INJECTED, LLKHF_UP, MSG, PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP,
 };
+
+/// Asks the hook thread to put the hook in again.
+const RENEW: u32 = WM_APP + 1;
+/// The hook thread (for `RENEW`); 0 until it runs.
+static THREAD: AtomicU32 = AtomicU32::new(0);
+/// Notes for the log, written by their own thread.
+static NOTES: Mutex<Option<mpsc::Sender<String>>> = Mutex::new(None);
+
+fn note(text: String) {
+    if let Some(tx) = NOTES.lock().expect("lock").as_ref() {
+        let _ = tx.send(text);
+    }
+}
 
 /// Lane windows and where their keys go.
 static LANES: Mutex<Vec<(isize, UnboundedSender<InputEvent>)>> = Mutex::new(Vec::new());
@@ -31,9 +47,25 @@ static TAKEN: Mutex<[bool; 256]> = Mutex::new([false; 256]);
 pub fn register(hwnd: HWND, input: UnboundedSender<InputEvent>) {
     static START: Once = Once::new();
     START.call_once(|| {
+        let (tx, rx) = mpsc::channel::<String>();
+        *NOTES.lock().expect("lock") = Some(tx);
+        let _ = std::thread::Builder::new().name("keyboard-log".into()).spawn(move || {
+            for text in rx {
+                logging::info(text);
+            }
+        });
         let _ = std::thread::Builder::new().name("keyboard-hook".into()).spawn(run);
     });
     LANES.lock().expect("lock").push((hwnd.0 as isize, input));
+}
+
+/// Puts the hook in again (a lane window got the focus): in case Windows dropped it.
+pub fn renew() {
+    let thread = THREAD.load(Ordering::Relaxed);
+    if thread != 0 {
+        // SAFETY: posts a message without pointers to the hook thread.
+        let _ = unsafe { PostThreadMessageW(thread, RENEW, WPARAM(0), LPARAM(0)) };
+    }
 }
 
 pub fn unregister(hwnd: HWND) {
@@ -44,14 +76,30 @@ fn run() {
     // SAFETY: the hook procedure is 'static; this thread pumps messages for as long as the
     // process runs (a low-level hook is called through its installing thread's message loop).
     unsafe {
-        let module = GetModuleHandleW(None).ok().map(|m| m.into());
-        if let Err(e) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook), module, 0) {
-            logging::warn(format!("keyboard: Windows' shortcuts stay on this PC ({e})"));
-            return;
+        let install = || -> Option<HHOOK> {
+            let module = GetModuleHandleW(None).ok().map(|m| m.into());
+            match SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook), module, 0) {
+                Ok(h) => Some(h),
+                Err(e) => {
+                    logging::warn(format!("keyboard: Windows' shortcuts stay on this PC ({e})"));
+                    None
+                }
+            }
+        };
+        let mut current = install();
+        if current.is_some() {
+            logging::info("keyboard: the Windows key's shortcuts go to the lane window in front");
         }
-        logging::info("keyboard: the Windows key's shortcuts go to the lane window in front");
+        THREAD.store(GetCurrentThreadId(), Ordering::Relaxed);
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {}
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+            if msg.message == RENEW {
+                if let Some(h) = current.take() {
+                    let _ = UnhookWindowsHookEx(h);
+                }
+                current = install();
+            }
+        }
     }
 }
 
@@ -84,14 +132,16 @@ unsafe extern "system" fn hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRE
                     .filter(|_| taken[vk] || takes(vk as u16, win, alt, held(VK_CONTROL), held(VK_SHIFT)))
                     .inspect(|_| taken[vk] = true)
             };
-            // The first few Windows key presses are logged (to see why one isn't taken).
+            // Windows key presses are noted (the first 40), to see why one isn't taken.
             static TOLD: AtomicU32 = AtomicU32::new(0);
-            if !up && (vk == VK_LWIN.0 as usize || vk == VK_RWIN.0 as usize) && TOLD.fetch_add(1, Ordering::Relaxed) < 3
+            if !up
+                && (vk == VK_LWIN.0 as usize || vk == VK_RWIN.0 as usize)
+                && TOLD.fetch_add(1, Ordering::Relaxed) < 40
             {
                 // SAFETY: plain Win32 call.
                 let front = unsafe { GetForegroundWindow() }.0 as isize;
                 let lanes: Vec<isize> = LANES.lock().expect("lock").iter().map(|(h, _)| *h).collect();
-                logging::info(format!(
+                note(format!(
                     "keyboard: Windows key: window in front {front:#x}, lane windows {lanes:x?}, from other software {}, \
                      sent to the other PC {}",
                     k.flags.0 & LLKHF_INJECTED.0 != 0,

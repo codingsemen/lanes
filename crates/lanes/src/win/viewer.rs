@@ -52,8 +52,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetForegroundWindow, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow, WINDOW_EX_STYLE,
     WINDOW_STYLE, WINDOWPLACEMENT, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_KEYUP,
     WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+    WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -840,6 +840,10 @@ fn handle(v: &mut LaneWindow, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
             send(InputEvent::ReleaseAll);
             None
         }
+        WM_SETFOCUS => {
+            super::keyhook::renew(); // in case Windows dropped the keyboard hook
+            None
+        }
         WM_EXITSIZEMOVE if !v.fullscreen => {
             remember_place(v, hwnd); // moved or resized by hand
             None
@@ -1066,7 +1070,9 @@ fn stats_box(shared: &Shared, desktop: u8, frame: (u32, u32), area: Rect) -> (Re
     if s.frames_lost > 0 {
         text += &format!(" · {} lost", s.frames_lost);
     }
-    let width = (text.chars().count() as i32 * 7 + 32).min(area.width());
+    // Room for the text in Consolas 13 px (about 7.2 px a character) and its padding; the bar
+    // is drawn as wide as the text measures, centred here.
+    let width = (text.chars().count() as i32 * 8 + 40).min(area.width());
     (Rect::new(area.left + (area.width() - width) / 2, area.top + 8, width, 30), text)
 }
 
@@ -1077,9 +1083,6 @@ fn stats_box(shared: &Shared, desktop: u8, frame: (u32, u32), area: Rect) -> (Re
 unsafe fn draw_stats(hdc: HDC, r: Rect, text: &str) {
     // SAFETY: the canvas lives within this call; GDI objects are selected, used and deleted here.
     unsafe {
-        if let Some(c) = draw::Canvas::new(hdc) {
-            c.rounded_alpha(r, 0, rgb(0x0E, 0x0F, 0x10), 0xD8, Some(BORDER));
-        }
         let font = CreateFontW(
             -13,
             0,
@@ -1097,10 +1100,18 @@ unsafe fn draw_stats(hdc: HDC, r: Rect, text: &str) {
             w!("Consolas"),
         );
         let old_font = SelectObject(hdc, HGDIOBJ(font.0));
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        // The bar is as wide as the text measures (plus padding), centred where it was placed.
+        let mut size = SIZE::default();
+        let _ = GetTextExtentPoint32W(hdc, &wide, &mut size);
+        let width = size.cx + 32;
+        let bar = Rect::new(r.left + (r.width() - width) / 2, r.top, width, r.height());
+        if let Some(c) = draw::Canvas::new(hdc) {
+            c.rounded_alpha(bar, 0, rgb(0x0E, 0x0F, 0x10), 0xD8, Some(BORDER));
+        }
         SetBkMode(hdc, TRANSPARENT);
         SetTextColor(hdc, TEXT);
-        let wide: Vec<u16> = text.encode_utf16().collect();
-        let _ = TextOutW(hdc, r.left + 16, r.top + (r.height() - 16) / 2, &wide);
+        let _ = TextOutW(hdc, bar.left + 16, bar.top + (bar.height() - size.cy.max(16)) / 2, &wide);
         SelectObject(hdc, old_font);
         let _ = DeleteObject(HGDIOBJ(font.0));
     }
