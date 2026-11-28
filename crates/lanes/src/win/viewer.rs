@@ -853,7 +853,9 @@ fn handle(v: &mut LaneWindow, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
             }
             let scancode = ((lparam.0 >> 16) & 0xFF) as u16;
             let extended = (lparam.0 >> 24) & 1 == 1;
-            send(InputEvent::Key { scancode, extended, down });
+            if !super::keyhook::sent_by_hook(wparam.0, down) {
+                send(InputEvent::Key { scancode, extended, down });
+            }
             Some(LRESULT(0)) // never let Windows act on keys locally (Alt menu, Alt+F4)
         }
         WM_SYSCHAR => Some(LRESULT(0)),

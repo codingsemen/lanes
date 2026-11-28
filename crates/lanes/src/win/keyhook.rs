@@ -2,8 +2,11 @@
 //! (⌘ on a Mac) and everything pressed with it, Alt+Tab, Alt+Esc and Ctrl+Esc. Windows acts on
 //! those before any window sees them, so a low-level keyboard hook takes them first and sends
 //! them to the lane's session. Ctrl+Alt+Del and Windows+L stay with Windows (it doesn't let
-//! anyone take them), and so do Windows+C (Copilot) and Windows+G (Game Bar), which Windows
-//! handles before any hook; Ctrl+Shift+Esc (Task Manager, a way out) is left alone on purpose.
+//! anyone take them); Ctrl+Shift+Esc (Task Manager, a way out) is left alone on purpose.
+//!
+//! The hook alone isn't enough on Windows 11: Explorer's Windows-key shortcuts (Start, Copilot)
+//! can act before the hook answers. So the lane with the keyboard also asks Windows for raw
+//! keyboard input with "no hotkeys", which turns Explorer's shortcuts off while it's in front.
 //!
 //! The hook runs on its own thread (Windows drops a hook that answers slowly, and the lane
 //! windows' thread also draws), does no file work itself (its notes go to a logging thread), and
@@ -17,10 +20,14 @@ use std::sync::{Mutex, Once, mpsc};
 use tokio::sync::mpsc::UnboundedSender;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::SystemInformation::GetTickCount;
+use windows::Win32::System::Threading::{
+    GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_RWIN, VK_SHIFT, VK_TAB,
 };
+use windows::Win32::UI::Input::{RAWINPUTDEVICE, RIDEV_NOHOTKEYS, RIDEV_REMOVE, RegisterRawInputDevices};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetClassNameW, GetForegroundWindow, GetMessageW, HHOOK, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN,
     LLKHF_EXTENDED, LLKHF_INJECTED, LLKHF_UP, MSG, PostMessageW, PostThreadMessageW, SetTimer, SetWindowsHookExW,
@@ -43,7 +50,38 @@ pub fn trace(text: String) {
 pub fn focused(hwnd: HWND) {
     trace(format!("lane {:#x} has the keyboard", hwnd.0 as isize));
     FOCUSED.store(hwnd.0 as isize, Ordering::Relaxed);
+    hotkeys_off(Some(hwnd));
     renew(); // in case Windows dropped the hook
+}
+
+/// Turns Explorer's Windows-key shortcuts off while `lane` is in front (raw keyboard input with
+/// "no hotkeys" for it), or back on (`None`). Lanes' main window has no use for raw keyboard input.
+fn hotkeys_off(lane: Option<HWND>) {
+    let device = RAWINPUTDEVICE {
+        usUsagePage: 0x01, // generic desktop
+        usUsage: 0x06,     // keyboard
+        dwFlags: if lane.is_some() { RIDEV_NOHOTKEYS } else { RIDEV_REMOVE },
+        hwndTarget: lane.unwrap_or_default(),
+    };
+    // SAFETY: one plain struct of the size given.
+    let done = unsafe { RegisterRawInputDevices(&[device], size_of::<RAWINPUTDEVICE>() as u32) };
+    if let Err(e) = done {
+        note(format!(
+            "keyboard: Windows' shortcuts can't be turned {} ({e})",
+            if lane.is_some() { "off" } else { "on" }
+        ));
+    }
+}
+
+/// When the hook sent each key's last press and release to a lane (ms; 0: never), so the lane
+/// window doesn't send it again if Windows delivers it there too (when the hook answered late).
+static SENT: [[AtomicU64; 2]; 256] = [const { [const { AtomicU64::new(0) }; 2] }; 256];
+
+/// Whether the hook already sent this key press or release (virtual key `vk`) in the last half
+/// second; it counts once (the next one is a new press).
+pub fn sent_by_hook(vk: usize, down: bool) -> bool {
+    let at = SENT.get(vk).map_or(0, |k| k[down as usize].swap(0, Ordering::Relaxed));
+    at != 0 && now_ms().saturating_sub(at) < 500
 }
 
 /// A lane window lost it.
@@ -52,6 +90,7 @@ pub fn unfocused(hwnd: HWND) {
     if FOCUSED.compare_exchange(hwnd.0 as isize, 0, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
         LOST.store(hwnd.0 as isize, Ordering::Relaxed);
         LOST_AT.store(now_ms(), Ordering::Relaxed);
+        hotkeys_off(None);
     }
 }
 
@@ -138,6 +177,8 @@ fn run() {
             logging::info("keyboard: the Windows key's shortcuts go to the lane window in front");
         }
         THREAD.store(GetCurrentThreadId(), Ordering::Relaxed);
+        // Windows waits for the hook on every key: it must never wait behind video work.
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
         // Low-level hooks run newest first, and other programs (Windows' Copilot shortcut, for
         // one) put in their own: while a lane has the keyboard, Lanes' hook is put in again every
         // half second so it stays the newest and sees the Windows key first.
@@ -146,10 +187,12 @@ fn run() {
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let due = msg.message == RENEW || (msg.message == WM_TIMER && FOCUSED.load(Ordering::Relaxed) != 0);
             if due {
-                if let Some(h) = current.take() {
+                // The new hook goes in before the old one comes out: no key slips past.
+                let old = current.take();
+                current = install();
+                if let Some(h) = old {
                     let _ = UnhookWindowsHookEx(h);
                 }
-                current = install();
             }
         }
     }
@@ -209,8 +252,11 @@ unsafe extern "system" fn hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRE
                     v if v == VK_TAB.0 => "Tab",
                     _ => "Space",
                 };
+                // How long after the key Windows asked the hook (it acts on its own after a while).
+                // SAFETY: a plain clock read.
+                let late = unsafe { GetTickCount() }.wrapping_sub(k.time);
                 note(format!(
-                    "keyboard: {name} {}: lane with the focus {:#x}, in front {front:#x} ({class}){}, to the Mac {}",
+                    "keyboard: {name} {} ({late} ms after the key): lane with the focus {:#x}, in front {front:#x} ({class}){}, to the Mac {}",
                     if up { "up" } else { "down" },
                     FOCUSED.load(Ordering::Relaxed),
                     if k.flags.0 & LLKHF_INJECTED.0 != 0 { ", from other software" } else { "" },
@@ -218,6 +264,7 @@ unsafe extern "system" fn hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRE
                 ));
             }
             if let Some(input) = target {
+                SENT[vk][!up as usize].store(now_ms().max(1), Ordering::Relaxed);
                 let _ = input.send(event);
                 return LRESULT(1); // Windows doesn't see it
             }
