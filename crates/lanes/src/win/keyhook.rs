@@ -2,7 +2,8 @@
 //! (⌘ on a Mac) and everything pressed with it, Alt+Tab, Alt+Esc and Ctrl+Esc. Windows acts on
 //! those before any window sees them, so a low-level keyboard hook takes them first and sends
 //! them to the lane's session. Ctrl+Alt+Del and Windows+L stay with Windows (it doesn't let
-//! anyone take them), and so does Ctrl+Shift+Esc (Task Manager, a way out).
+//! anyone take them), and so do Windows+C (Copilot) and Windows+G (Game Bar), which Windows
+//! handles before any hook; Ctrl+Shift+Esc (Task Manager, a way out) is left alone on purpose.
 //!
 //! The hook runs on its own thread (Windows drops a hook that answers slowly, and the lane
 //! windows' thread also draws), does no file work itself (its notes go to a logging thread), and

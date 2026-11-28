@@ -988,6 +988,7 @@ impl LanesApp {
                 ("Ctrl + Alt + Shift + Q", "Disconnect"),
                 ("Ctrl + Shift + Esc", "Task Manager"),
                 ("Win + L", "Lock this PC"),
+                ("Win + C, Win + G", "Copilot, Game Bar"),
                 ("Ctrl + Alt + Del", "Windows security"),
             ];
             let half = (ui.available_width() - 24.0) / 2.0;
