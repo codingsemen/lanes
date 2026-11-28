@@ -759,6 +759,16 @@ impl LanesApp {
             });
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if via_tap
+                        && secondary_button(ui, "Make default")
+                            .on_hover_text("Make it the Mac's microphone for apps set to \"System default\"")
+                            .clicked()
+                    {
+                        match crate::mac::tap_mic::make_default() {
+                            Ok(()) => self.ctl.toast(Level::Info, "\"Lanes Microphone\" is the Mac's microphone now"),
+                            Err(e) => self.ctl.toast(Level::Error, format!("{e:#}")),
+                        }
+                    }
                     if secondary_button(ui, "Test tone")
                         .on_hover_text("3 seconds of a tone into the microphone chosen above, for an app's level meter")
                         .clicked()

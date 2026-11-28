@@ -31,6 +31,11 @@ const UID_TO_DEVICE: u32 = fourcc(b"uidd");
 const TAP_UID: u32 = fourcc(b"tuid");
 const DEFAULT_OUTPUT: u32 = fourcc(b"dOut");
 const DEVICE_UID: u32 = fourcc(b"uid ");
+const TAP_LIST: u32 = fourcc(b"tps#");
+const TAP_DESCRIPTION: u32 = fourcc(b"tdsc");
+const DEFAULT_INPUT: u32 = fourcc(b"dIn ");
+const CAN_BE_DEFAULT: u32 = fourcc(b"dflt");
+const SCOPE_INPUT: u32 = fourcc(b"inpt");
 const MUTED: isize = 1; // CATapMuted
 
 #[repr(C)]
@@ -56,6 +61,14 @@ unsafe extern "C" {
         qualifier_size: u32,
         qualifier: *const c_void,
         size: *mut u32,
+    ) -> i32;
+    fn AudioObjectSetPropertyData(
+        object: u32,
+        address: *const Address,
+        qualifier_size: u32,
+        qualifier: *const c_void,
+        size: u32,
+        data: *const c_void,
     ) -> i32;
     fn AudioHardwareCreateProcessTap(description: *const AnyObject, tap: *mut u32) -> i32;
     fn AudioHardwareDestroyProcessTap(tap: u32) -> i32;
@@ -94,6 +107,90 @@ fn get<T: Default>(object: u32, selector: u32, qualifier: Option<&[u8]>) -> Opti
     // SAFETY: a property read into a value of the property's size.
     let err = unsafe { AudioObjectGetPropertyData(object, &address, qs, q, &mut size, (&mut out as *mut T).cast()) };
     (err == 0).then_some(out)
+}
+
+/// Every tap on the Mac (any app's).
+fn taps() -> Vec<u32> {
+    let address = Address { selector: TAP_LIST, scope: SCOPE_GLOBAL, element: 0 };
+    let mut size = 0u32;
+    // SAFETY: a size query, then a read into a buffer of that size.
+    unsafe {
+        if AudioObjectGetPropertyDataSize(SYSTEM_OBJECT, &address, 0, std::ptr::null(), &mut size) != 0 {
+            return Vec::new();
+        }
+        let mut out = vec![0u32; size as usize / 4];
+        let mut size = (out.len() * 4) as u32;
+        if AudioObjectGetPropertyData(SYSTEM_OBJECT, &address, 0, std::ptr::null(), &mut size, out.as_mut_ptr().cast())
+            != 0
+        {
+            return Vec::new();
+        }
+        out.truncate(size as usize / 4);
+        out
+    }
+}
+
+/// A tap's name (from its description).
+fn tap_name(tap: u32) -> Option<String> {
+    let raw = get::<usize>(tap, TAP_DESCRIPTION, None)? as *mut AnyObject;
+    if raw.is_null() {
+        return None;
+    }
+    // SAFETY: the property is a CATapDescription we own (released below); `name` is an NSString.
+    unsafe {
+        let name: Option<Retained<NSString>> = msg_send![&*raw, name];
+        CFRelease(raw.cast());
+        name.map(|n| n.to_string())
+    }
+}
+
+/// Taps named "Lanes Microphone" left over from earlier runs (Lanes was ended without cleaning
+/// up, e.g. by an update): each would show as another "Lanes Microphone" in Audio MIDI Setup.
+fn remove_leftover_taps() {
+    for tap in taps() {
+        if tap_name(tap).as_deref() == Some(NAME) {
+            // SAFETY: destroying a tap; macOS refuses taps it doesn't let us touch.
+            let err = unsafe { AudioHardwareDestroyProcessTap(tap) };
+            lanes_core::logging::info(format!("microphone: leftover tap {tap} removed ({err})"));
+        }
+    }
+}
+
+/// Whether macOS lets "Lanes Microphone" be the default microphone (as it says).
+fn can_be_default(device: u32) -> Option<bool> {
+    let address = Address { selector: CAN_BE_DEFAULT, scope: SCOPE_INPUT, element: 0 };
+    let (mut v, mut size) = (0u32, 4u32);
+    // SAFETY: a u32 property read.
+    let err = unsafe {
+        AudioObjectGetPropertyData(device, &address, 0, std::ptr::null(), &mut size, (&mut v as *mut u32).cast())
+    };
+    (err == 0).then_some(v != 0)
+}
+
+/// Makes "Lanes Microphone" the Mac's default microphone (apps set to "System default" use it).
+/// Err: why not (it isn't made yet, or macOS doesn't take it).
+pub fn make_default() -> Result<()> {
+    let device = DEVICE
+        .lock()
+        .expect("lock")
+        .as_ref()
+        .map(|d| d.device)
+        .ok_or_else(|| anyhow!("\"{NAME}\" isn't there yet: it's made when the PC connects (or with Test tone)"))?;
+    let address = Address { selector: DEFAULT_INPUT, scope: SCOPE_GLOBAL, element: 0 };
+    // SAFETY: sets a u32 property (a device id).
+    let err = unsafe {
+        AudioObjectSetPropertyData(SYSTEM_OBJECT, &address, 0, std::ptr::null(), 4, (&device as *const u32).cast())
+    };
+    let now = get::<u32>(SYSTEM_OBJECT, DEFAULT_INPUT, None);
+    lanes_core::logging::info(format!(
+        "microphone: make \"{NAME}\" the default: {err}, default now {now:?} (device {device}, can be default {:?})",
+        can_be_default(device)
+    ));
+    if now == Some(device) {
+        Ok(())
+    } else {
+        bail!("macOS doesn't take it as the default microphone ({err}); choose \"{NAME}\" in the app instead")
+    }
 }
 
 /// This process's Core Audio object (it exists once Lanes plays something).
@@ -167,6 +264,7 @@ fn ensure_device() -> Result<()> {
         // SAFETY: a device of ours left over from an earlier run.
         unsafe { AudioHardwareDestroyAggregateDevice(old) };
     }
+    remove_leftover_taps();
     // SAFETY: CATapDescription's initializer and setters (macOS 14.2 API) with valid objects;
     // the tap and device are destroyed again on failure.
     unsafe {
@@ -222,7 +320,11 @@ fn ensure_device() -> Result<()> {
             AudioHardwareDestroyProcessTap(tap);
             bail!("macOS refused the \"{NAME}\" device ({err})");
         }
-        lanes_core::logging::info(format!("microphone: \"{NAME}\" made (tap {tap}, device {device})"));
+        lanes_core::logging::info(format!(
+            "microphone: \"{NAME}\" made (tap {tap}, device {device}, clock {:?}, can be the default microphone {:?})",
+            default_output_uid(),
+            can_be_default(device)
+        ));
         *slot = Some(Device { tap, device });
     }
     Ok(())
