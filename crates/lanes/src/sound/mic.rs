@@ -22,12 +22,23 @@ impl MicIn {
     /// Starts capturing `device` (its name; None or not found: the default microphone) on its
     /// own thread (cpal streams stay on the thread that made them).
     pub fn open(device: Option<String>) -> Result<Self> {
+        Self::start(device, false)
+    }
+
+    /// What this PC plays (its default speakers), for a viewer: WASAPI loopback on Windows.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn loopback() -> Result<Self> {
+        Self::start(None, true)
+    }
+
+    fn start(device: Option<String>, loopback: bool) -> Result<Self> {
+        let what = if loopback { "this PC's sound" } else { "the microphone" };
         let (tx, rx) = sync_channel(100);
         let (ready_tx, ready_rx) = sync_channel::<Result<String, String>>(1);
         let stop = Arc::new(AtomicBool::new(false));
         let s = stop.clone();
         let thread = std::thread::Builder::new().name("mic".into()).spawn(move || {
-            let stream = match open(tx, device.as_deref()) {
+            let stream = match open(tx, device.as_deref(), loopback) {
                 Ok((stream, name)) => {
                     let _ = ready_tx.send(Ok(name));
                     stream
@@ -40,9 +51,10 @@ impl MicIn {
             drop(stream);
         })?;
         match ready_rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(Ok(name)) if loopback => logging::info(format!("sound: sending what {name} plays")),
             Ok(Ok(name)) => logging::info(format!("microphone: sending {name}")),
-            Ok(Err(e)) => return Err(anyhow!("can't use the microphone: {e}")),
-            Err(_) => return Err(anyhow!("the microphone didn't start")),
+            Ok(Err(e)) => return Err(anyhow!("can't use {what}: {e}")),
+            Err(_) => return Err(anyhow!("{what} didn't start")),
         }
         Ok(Self { rx, stop, thread: Some(thread) })
     }
@@ -82,15 +94,31 @@ pub fn devices() -> Vec<String> {
     names
 }
 
-fn open(tx: SyncSender<Vec<i16>>, wanted: Option<&str>) -> Result<(cpal::Stream, String), String> {
+fn open(tx: SyncSender<Vec<i16>>, wanted: Option<&str>, loopback: bool) -> Result<(cpal::Stream, String), String> {
     let host = cpal::default_host();
+    if loopback {
+        // An input stream on an output device is WASAPI's loopback: what the device plays.
+        let device = host.default_output_device().ok_or("no speakers")?;
+        let supported = device.default_output_config().map_err(|e| e.to_string())?;
+        return build(tx, device, supported, "sound");
+    }
     let chosen = wanted.filter(|w| !w.is_empty()).and_then(|w| host.input_devices().ok()?.find(|d| d.to_string() == w));
     if let (Some(w), None) = (wanted.filter(|w| !w.is_empty()), &chosen) {
         logging::warn(format!("microphone: {w} isn't there; using the default one"));
     }
     let device = chosen.or_else(|| host.default_input_device()).ok_or("no microphone")?;
-    let name = device.to_string();
     let supported = device.default_input_config().map_err(|e| e.to_string())?;
+    build(tx, device, supported, "microphone")
+}
+
+/// A capture stream delivering 48 kHz stereo pieces to `tx`.
+fn build(
+    tx: SyncSender<Vec<i16>>,
+    device: cpal::Device,
+    supported: cpal::SupportedStreamConfig,
+    what: &'static str,
+) -> Result<(cpal::Stream, String), String> {
+    let name = device.to_string();
     let format = supported.sample_format();
     let config: cpal::StreamConfig = supported.into();
     let channels = config.channels.max(1) as usize;
@@ -98,7 +126,7 @@ fn open(tx: SyncSender<Vec<i16>>, wanted: Option<&str>) -> Result<(cpal::Stream,
     let mut warned = false;
     let on_error = move |e: cpal::Error| {
         if !std::mem::replace(&mut warned, true) {
-            logging::warn(format!("microphone: {e}"));
+            logging::warn(format!("{what}: {e}"));
         }
     };
     let mut to48 = To48k::new(rate);
@@ -126,7 +154,7 @@ fn open(tx: SyncSender<Vec<i16>>, wanted: Option<&str>) -> Result<(cpal::Stream,
             on_error,
             None,
         ),
-        other => return Err(format!("the microphone delivers {other:?} samples")),
+        other => return Err(format!("the {what} delivers {other:?} samples")),
     }
     .map_err(|e| e.to_string())?;
     stream.play().map_err(|e| e.to_string())?;

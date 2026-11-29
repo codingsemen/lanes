@@ -34,6 +34,11 @@ impl HostPlatform for WinPlatform {
     fn clipboard(&self) -> Option<lanes_engine::clipboard::ClipboardSource> {
         Some(crate::clipboard::source())
     }
+
+    /// What this PC plays, for the viewer (WASAPI loopback of the default speakers).
+    fn audio(&self) -> Result<Box<dyn lanes_engine::media::AudioSource>> {
+        Ok(Box::new(crate::sound::mic::MicIn::loopback()?))
+    }
 }
 
 struct Output {
