@@ -147,6 +147,9 @@ New ideas go to **Backlog**.
   other things there; send Terminal the plain PC keys (needs the Mac to say which app is in front)
 - Windows shortcuts: AltGr characters as typed on the PC (@ € { } come from other keys on a
   Mac layout), Win+E (Finder), Win+D (show desktop), Alt+←/→ (back/forward in browsers)
+- Pairing code bound to the connection (TLS exporter) instead of the two fingerprints, which
+  are broadcast: a prepared man in the middle at the very first pairing could make both codes match
+- Standby connections only from paired devices
 - Kick a single viewer (today: "Stop sharing" ends all)
 - Light theme / follow system theme
 - Show the other PC's real screen count in lane settings (instead of Screen 1–3)

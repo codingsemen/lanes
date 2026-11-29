@@ -154,10 +154,12 @@ pub enum ClientState {
     Connecting {
         to: String,
     },
-    /// The other PC asks its user; show the code.
+    /// The other PC asks its user; show the code. `confirm`: a PC this one never connected to,
+    /// its user confirms the code here too.
     AwaitingApproval {
         to: String,
         code: u32,
+        confirm: bool,
     },
     Connected {
         host: String,
@@ -200,6 +202,9 @@ pub struct PeerView {
     /// "windows", "macos", … (empty if its Lanes is older).
     pub os: String,
 }
+
+/// A new PC's code and where its user's answer goes.
+type HostCheck = Arc<Mutex<Option<(u32, oneshot::Sender<bool>)>>>;
 
 /// Someone wants to connect to this PC.
 pub struct IncomingRequest {
@@ -265,6 +270,8 @@ pub struct Controller {
     client_target: Option<(String, Option<Fingerprint>, String)>,
     /// The PC being viewed is a Mac (as it says on the network).
     client_mac: bool,
+    /// A new PC's code, waiting for this PC's user to confirm it (the session waits for the answer).
+    host_check: HostCheck,
 
     toasts: Vec<Toast>,
 
@@ -416,6 +423,7 @@ impl Controller {
             client_state: ClientState::Idle,
             client_target: None,
             client_mac: false,
+            host_check: Arc::default(),
             toasts: Vec::new(),
         };
         me.apply_host();
@@ -623,6 +631,15 @@ impl Controller {
                 .flatten(),
             camera_on_demand: self.settings.client.camera_on_demand,
             clipboard: self.settings.client.clipboard.then(crate::clipboard::source),
+            confirm_new_host: Some({
+                let (slot, wake) = (self.host_check.clone(), self.wake.clone());
+                Arc::new(move |code| {
+                    let (tx, rx) = oneshot::channel();
+                    *slot.lock().expect("lock") = Some((code, tx));
+                    wake();
+                    rx
+                })
+            }),
             via: expected.map(|fp| {
                 let (from, out) = (self.standby.clone(), self.standby_out.clone());
                 Arc::new(move || host::standby_connection(&from, &fp).or_else(|| host::standby_connection(&out, &fp)))
@@ -652,12 +669,23 @@ impl Controller {
         }
     }
 
+    /// This PC's user saw the same code on the new PC: the session goes on.
+    pub fn confirm_new_host(&mut self) {
+        if let Some((_, answer)) = self.host_check.lock().expect("lock").take() {
+            let _ = answer.send(true);
+        }
+        if let ClientState::AwaitingApproval { confirm, .. } = &mut self.client_state {
+            *confirm = false;
+        }
+    }
+
     pub fn disconnect(&mut self) {
         self.stop_client();
         self.client_target = None;
     }
 
     fn stop_client(&mut self) {
+        self.host_check.lock().expect("lock").take(); // unanswered: not confirmed
         if let Some(mut c) = self.client.take() {
             c.stop();
         }
@@ -866,10 +894,17 @@ impl Controller {
         let stats = c.stats();
         let updates = c.pump();
         let label = self.client_target.as_ref().map(|t| t.2.clone()).unwrap_or_default();
+        let check = self.host_check.lock().expect("lock").as_ref().map(|(code, _)| *code);
+        if let Some(code) = check
+            && !matches!(self.client_state, ClientState::AwaitingApproval { confirm: true, .. })
+        {
+            self.client_state = ClientState::AwaitingApproval { to: label.clone(), code, confirm: true };
+        }
         for u in updates {
             match u {
                 SessionUpdate::Pairing { code } => {
-                    self.client_state = ClientState::AwaitingApproval { to: label.clone(), code };
+                    let confirm = self.host_check.lock().expect("lock").is_some();
+                    self.client_state = ClientState::AwaitingApproval { to: label.clone(), code, confirm };
                 }
                 SessionUpdate::Connected { host, lanes } => {
                     self.client_state = ClientState::Connected { host: host.clone(), lanes, stats };
@@ -1371,6 +1406,10 @@ mod tests {
         );
 
         a.ctl.answer(req_id, true);
+        until("the laptop asks its user too", &mut [&mut a, &mut b], |p| {
+            matches!(p[1].ctl.client_state(), ClientState::AwaitingApproval { confirm: true, .. })
+        });
+        b.ctl.confirm_new_host();
         until("connected with 2 lanes", &mut [&mut a, &mut b], |p| {
             matches!(p[1].ctl.client_state(), ClientState::Connected { lanes: 2, .. })
         });

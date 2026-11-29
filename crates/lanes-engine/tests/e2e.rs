@@ -194,6 +194,7 @@ fn client_cfg(host: &Host, name: &str, desktops: &[(u8, u32)]) -> ClientConfig {
         camera: None,
         camera_on_demand: false,
         clipboard: None,
+        confirm_new_host: None,
     }
 }
 
@@ -444,6 +445,43 @@ async fn declined_pairing_is_refused_and_not_remembered() {
     assert!(trust.lock().unwrap().host(&host.fingerprint).is_none());
     host.stop.send(true).unwrap();
     host.task.await.unwrap().unwrap();
+}
+
+/// A PC this one never connected to is confirmed here too (with the same code the host shows);
+/// unconfirmed, nothing goes on and it isn't remembered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_pc_must_be_confirmed_on_this_pc_too() {
+    for confirm in [false, true] {
+        let host = start_host(if confirm { "confirm-yes" } else { "confirm-no" }, vec![(320, 180)]).await;
+        let mut cfg = client_cfg(&host, "laptop", &[(1, 0)]);
+        let shown = Arc::new(Mutex::new(None));
+        let seen = shown.clone();
+        cfg.confirm_new_host = Some(Arc::new(move |code| {
+            *seen.lock().unwrap() = Some(code);
+            let (tx, rx) = oneshot::channel();
+            let _ = tx.send(confirm);
+            rx
+        }));
+        let expected = lanes_engine::trust::pairing_code(&host.fingerprint, &cfg.identity.fingerprint);
+        let trust = cfg.trust.clone();
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let (stop, stop_rx) = watch::channel(false);
+        let sink = Arc::new(Collect::default());
+        let run = tokio::spawn(client::run(cfg, sink.clone(), rx, stop_rx));
+        if confirm {
+            wait_for("frames", Duration::from_secs(10), || !sink.frames.lock().unwrap().is_empty()).await;
+            stop.send(true).unwrap();
+            run.await.unwrap().unwrap();
+            assert!(trust.lock().unwrap().host(&host.fingerprint).is_some());
+        } else {
+            let err = run.await.unwrap().unwrap_err();
+            assert!(format!("{err:#}").contains("wasn't confirmed"), "{err:#}");
+            assert!(trust.lock().unwrap().host(&host.fingerprint).is_none());
+        }
+        assert_eq!(*shown.lock().unwrap(), Some(expected), "the host's code is shown");
+        host.stop.send(true).unwrap();
+        host.task.await.unwrap().unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

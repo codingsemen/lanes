@@ -795,16 +795,32 @@ impl LanesApp {
                     disconnect = live_row(ui, &format!("Connecting to {to}"), "", "Cancel");
                 });
             }
-            ClientState::AwaitingApproval { to, code } => {
+            ClientState::AwaitingApproval { to, code, confirm } => {
+                let mut confirmed = false;
                 card(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    disconnect = live_row(ui, &format!("Waiting for {to} to allow this PC"), "", "Cancel");
-                    ui.add_space(6.0);
-                    ui.label(muted(format!(
-                        "First time only: check that {to} shows this code, then press Allow there."
-                    )));
-                    super::widgets::code(ui, *code);
+                    if *confirm {
+                        disconnect = live_row(ui, &format!("New PC: {to}"), "", "Cancel");
+                        ui.add_space(6.0);
+                        ui.label(muted(format!(
+                            "First time only: {to} shows a code too. Same code: press Allow there and confirm here. \
+                             Another code, or no question on {to}: cancel, it's another device using that name."
+                        )));
+                        super::widgets::code(ui, *code);
+                        ui.add_space(8.0);
+                        confirmed = styled_button(ui, "Same code, connect", PRIMARY, vec2(220.0, 40.0), 13.0).clicked();
+                    } else {
+                        disconnect = live_row(ui, &format!("Waiting for {to} to allow this PC"), "", "Cancel");
+                        ui.add_space(6.0);
+                        ui.label(muted(format!(
+                            "First time only: check that {to} shows this code, then press Allow there."
+                        )));
+                        super::widgets::code(ui, *code);
+                    }
                 });
+                if confirmed {
+                    self.ctl.confirm_new_host();
+                }
             }
             ClientState::Connected { host, lanes, stats } => {
                 let elapsed = self.since.map(|t| t.elapsed().as_secs()).unwrap_or(0);

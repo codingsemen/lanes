@@ -325,11 +325,30 @@ fn connect(target: &str, seconds: Option<u64>) -> Result<()> {
         while !ctl.toasts().is_empty() {
             ctl.dismiss_toast(0);
         }
+        let mut confirm = false;
         let state = match ctl.client_state() {
             ClientState::Idle => break,
             ClientState::Connecting { to } => format!("Connecting to {to}…"),
-            ClientState::AwaitingApproval { to, code } => {
+            ClientState::AwaitingApproval { to, code, confirm: false } => {
                 format!("Allow this PC on {to}. Code: {}", format_code(*code))
+            }
+            ClientState::AwaitingApproval { to, code, confirm: true } => {
+                // Enter confirms (read on a thread of its own, the loop keeps going).
+                static ENTER: std::sync::OnceLock<Arc<AtomicBool>> = std::sync::OnceLock::new();
+                let enter = ENTER.get_or_init(|| {
+                    let flag = Arc::new(AtomicBool::new(false));
+                    let set = flag.clone();
+                    std::thread::spawn(move || {
+                        let _ = std::io::stdin().read_line(&mut String::new());
+                        set.store(true, Ordering::Relaxed);
+                    });
+                    flag
+                });
+                confirm = enter.swap(false, Ordering::Relaxed);
+                format!(
+                    "New PC {to}, code {}. Same code shown there? Allow there, then press Enter here (Ctrl+C cancels).",
+                    format_code(*code)
+                )
             }
             ClientState::Connected { host, lanes, stats } => {
                 if last_print.elapsed() >= Duration::from_secs(1) {
@@ -342,6 +361,9 @@ fn connect(target: &str, seconds: Option<u64>) -> Result<()> {
                 "connected".into()
             }
         };
+        if confirm {
+            ctl.confirm_new_host();
+        }
         if state != last_state && state != "connected" {
             println!("{state}");
         }

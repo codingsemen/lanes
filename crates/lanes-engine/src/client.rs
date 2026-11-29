@@ -42,7 +42,14 @@ pub struct ClientConfig {
     pub camera_on_demand: bool,
     /// Shares the clipboard's text with the host; `None`: don't.
     pub clipboard: Option<crate::clipboard::ClipboardSource>,
+    /// A PC this one never connected to: its user compares the pairing code and confirms here
+    /// too, so a device on the network that calls itself like a paired PC (and skips asking
+    /// its own user) gets nothing. `None`: no check (tests, command line).
+    pub confirm_new_host: Option<ConfirmHost>,
 }
+
+/// Shows the pairing code (`u32`) and answers whether this PC's user confirmed it.
+pub type ConfirmHost = Arc<dyn Fn(u32) -> tokio::sync::oneshot::Receiver<bool> + Send + Sync>;
 
 pub type MicSource = Arc<dyn Fn() -> Result<Box<dyn AudioSource>> + Send + Sync>;
 pub type CameraSource = Arc<dyn Fn() -> Result<Box<dyn Capturer>> + Send + Sync>;
@@ -80,6 +87,12 @@ pub async fn run(
     let (conn, endpoint) = open(&cfg).await?;
     let over_standby = endpoint.is_none();
     let host_fp = trust::peer_fingerprint(&conn)?;
+    // A PC never connected to: this PC's user confirms its code too (shown while it asks its own).
+    let known = cfg.trust.lock().expect("lock").host(&host_fp).is_some();
+    let check = match (&cfg.confirm_new_host, known) {
+        (Some(confirm), false) => Some(confirm(trust::pairing_code(&host_fp, &cfg.identity.fingerprint))),
+        _ => None,
+    };
 
     let (mut send, mut recv) = conn.open_bi().await?;
     // Tags this session's video (an earlier session over the same connection may still have
@@ -114,6 +127,17 @@ pub async fn run(
             None => bail!("host closed the connection during setup"),
         }
     };
+    if let Some(answer) = check {
+        let confirmed = tokio::select! {
+            a = answer => a.unwrap_or(false),
+            _ = shutdown.changed() => false,
+            _ = conn.closed() => false,
+        };
+        if !confirmed {
+            conn.close(0u32.into(), b"not confirmed");
+            bail!("{} wasn't confirmed on this PC", welcome.host_name);
+        }
+    }
     cfg.trust.lock().expect("lock").trust_host(&host_fp, &welcome.host_name, &cfg.target)?;
     sink.on_welcome(&welcome);
 

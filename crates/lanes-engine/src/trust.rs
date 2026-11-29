@@ -5,6 +5,8 @@
 //! - The first connection between two PCs needs **pairing**: the host asks its user to allow the
 //!   new device and both sides show the same 6-digit code derived from both certificates, so a
 //!   man in the middle would show a different code.
+//! - The viewing PC confirms a PC it never connected to with the same code, so a device that
+//!   calls itself like a paired PC (and skips asking its own user) gets nothing.
 //! - Paired devices are remembered in `trusted.json` and connect without asking again.
 
 use anyhow::{Context, Result, bail};
