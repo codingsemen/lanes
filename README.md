@@ -20,7 +20,7 @@ clipboard travel with the picture, and your Windows shortcuts work on a Mac.
 - **Lanes:** 1–3 of the other machine's screens, each in its own window or full screen on the
   monitor you pick, up to 60 fps. A Mac without enough screens gets virtual ones, sized like
   your monitor.
-- **Every machine shares and connects**, at the same time. The Devices page shows who views whom.
+- **Every machine shares and connects**, at the same time. The PCs page shows who is viewing this one.
 - **Sound** from a Mac plays on the viewing PC.
 - **Microphone and camera** from the viewing PC reach a Mac as a normal microphone (BlackHole 2ch)
   and camera (OBS Virtual Camera), for calls on the Mac. The camera can run only while an app on
