@@ -29,6 +29,8 @@ Rule: fix and harden what exists before starting something new. New ideas go to 
 
 ## Ideas
 
+- Over the internet: paired machines only; Tailscale addresses first, then built in with iroh
+  (hole punching, relay fallback); needs real congestion control and adaptive bitrate
 - Windows PC as host: GPU encoding (NVENC/AMF/QSV), sound (WASAPI loopback), virtual displays (IddCx)
 - Mac as viewer
 - Windows shortcuts: plain keys in the Mac's Terminal (needs the front app), AltGr characters,
