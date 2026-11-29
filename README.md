@@ -85,4 +85,4 @@ Data: `%APPDATA%\Lanes\` or `~/Library/Application Support/Lanes/`.
 - A Windows PC being viewed: software H.264, no sound, no virtual screens.
 - Clipboard: text only. AltGr characters may differ on a Mac layout.
 
-[Roadmap](docs/ROADMAP.md) · [Building](docs/BUILD.md) · [Design notes](docs/EVALUATION.md)
+[Roadmap](docs/ROADMAP.md) · [Building](docs/BUILD.md) · [Design notes](docs/DESIGN.md)
