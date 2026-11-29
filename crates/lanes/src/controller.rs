@@ -1142,7 +1142,9 @@ pub fn local_monitors() -> Vec<geometry::Monitor> {
         geometry::sort_left_to_right(&mut m);
         m
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    return crate::mac::viewer::monitors();
+    #[cfg(not(any(windows, target_os = "macos")))]
     Vec::new()
 }
 

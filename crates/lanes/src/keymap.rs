@@ -151,9 +151,58 @@ pub fn pc_to_mac(scancode: u16, extended: bool) -> Option<MacKey> {
     }
 }
 
+/// Mac keyboard → PC keyboard, for a Mac viewing a PC: the same table the other way round
+/// (⌘ → Ctrl, ⌃ → Windows key, ⌥ → Alt; keys by position). `None`: no PC key for it.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn mac_to_pc(code: u16) -> Option<(u16, bool)> {
+    static TABLE: std::sync::OnceLock<std::collections::HashMap<u16, (u16, bool)>> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let mut t = std::collections::HashMap::new();
+        // Plain keys first, so where two PC keys give one Mac key (keypad Enter and Enter don't,
+        // but Ctrl and right Ctrl do), the plain one wins.
+        for extended in [false, true] {
+            for sc in 0..0x80u16 {
+                if let Some(k) = pc_to_mac(sc, extended) {
+                    t.entry(k.code).or_insert((sc, extended));
+                }
+            }
+        }
+        // Mac keys whose PC twin the table above leaves out.
+        t.insert(0x36, (0x1D, true)); // right ⌘ → right Ctrl
+        t.insert(0x3E, (0x5C, true)); // right ⌃ → right Windows key
+        t.insert(0x3B, (0x5B, true)); // ⌃ → Windows key
+        t.insert(0x37, (0x1D, false)); // ⌘ → Ctrl
+        t
+    });
+    table.get(&code).copied()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mac_keys_go_back_to_the_same_pc_keys() {
+        assert_eq!(mac_to_pc(0x08), Some((0x2E, false)), "C");
+        assert_eq!(mac_to_pc(0x37), Some((0x1D, false)), "⌘ → Ctrl");
+        assert_eq!(mac_to_pc(0x36), Some((0x1D, true)), "right ⌘ → right Ctrl");
+        assert_eq!(mac_to_pc(0x3B), Some((0x5B, true)), "⌃ → Windows key");
+        assert_eq!(mac_to_pc(0x3A), Some((0x38, false)), "⌥ → Alt");
+        assert_eq!(mac_to_pc(0x7B), Some((0x4B, true)), "←");
+        assert_eq!(mac_to_pc(0x24), Some((0x1C, false)), "Return → Enter");
+        assert_eq!(mac_to_pc(0x4C), Some((0x1C, true)), "keypad Enter");
+        assert_eq!(mac_to_pc(0x33), Some((0x0E, false)), "delete → Backspace");
+        // Every PC key the Mac knows comes back as itself (modifiers aside).
+        for extended in [false, true] {
+            for sc in 0..0x80u16 {
+                if let Some(k) = pc_to_mac(sc, extended)
+                    && k.modifier.is_none()
+                {
+                    assert_eq!(mac_to_pc(k.code), Some((sc, extended)), "{sc:#x} {extended}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn letters_and_shortcut_modifiers() {

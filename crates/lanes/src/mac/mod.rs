@@ -4,6 +4,7 @@
 pub mod audio;
 pub mod blackhole;
 pub mod capture;
+pub mod decode;
 pub mod encode;
 pub mod firewall;
 pub mod input;
@@ -12,6 +13,7 @@ pub mod obs_install;
 pub mod permissions;
 pub mod screens;
 pub mod update;
+pub mod viewer;
 
 /// Must match `CFBundleIdentifier` in packaging/macos/Info.plist and the signing identifier.
 pub const BUNDLE_ID: &str = "io.github.codingsemen.lanes";

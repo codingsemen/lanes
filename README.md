@@ -16,7 +16,8 @@ open as windows on your monitors. Each remote screen is a **lane** (1–3, switc
 ## Features
 
 - 1–3 lanes at 30–120 fps, windowed or full screen; a Mac adds virtual screens when it has too few
-- Sound from a Mac; microphone and camera from the PC to a Mac (BlackHole, OBS Virtual Camera)
+- A PC views a Mac, and a Mac views a PC (new, being tried)
+- Sound both ways; microphone and camera from the PC to a Mac (BlackHole, OBS Virtual Camera)
 - Clipboard text both ways
 - Full keyboard: Windows key, Alt+Tab and Ctrl+Esc go to the other machine
 - Every machine shares and connects at the same time
@@ -49,7 +50,7 @@ diagnoses the rest.
 ## Keys on a Mac
 
 Keys go by position (the Mac's layout decides the character). **Ctrl → ⌘**, **Windows → ⌃**,
-**Alt → ⌥**. With **Windows shortcuts** on (Keys page, default), Windows habits work on the Mac:
+**Alt → ⌥** (and back when a Mac views a PC: ⌘C copies there). With **Windows shortcuts** on (Keys page, default), Windows habits work on the Mac:
 
 | PC | Mac | PC | Mac |
 |---|---|---|---|
@@ -81,8 +82,8 @@ Data: `%APPDATA%\Lanes\` or `~/Library/Application Support/Lanes/`.
 
 ## Limitations
 
-- A Mac can be viewed but can't view other machines yet.
-- A Windows PC being viewed: software H.264, no sound, no virtual screens.
+- A Windows PC being viewed: software H.264, no virtual screens.
+- A Mac viewing a PC: no overlay menu yet; ⌘Tab and ⌘Space need the Accessibility permission.
 - Clipboard: text only. AltGr characters may differ on a Mac layout.
 
 [Roadmap](docs/ROADMAP.md) · [Building](docs/BUILD.md) · [Design notes](docs/DESIGN.md)

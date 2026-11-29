@@ -14,11 +14,15 @@ Rule: fix and harden what exists before starting something new. New ideas go to 
   while an app uses it; clipboard text both ways
 - Keyboard: Windows key and its shortcuts, Alt+Tab, Ctrl+Esc; Ctrl → ⌘, Windows → ⌃, Alt → ⌥;
   Windows shortcuts on a Mac
+- Mac views a PC: VideoToolbox decoding into IOSurfaces, lane windows, keys through an event
+  tap (⌘ → Ctrl, ⌃ → Windows, ⌥ → Alt), mouse and scrolling; sound from a PC (WASAPI loopback)
 - Download page with one-line installers; updates between paired PCs; start at login
 - "Signal" design
 
 ## Next
 
+- Try a Mac viewing the PC: picture, keys (⌘Tab), mouse, scrolling speed, sound
+- Mac lane windows: overlay menu, remembered placement, lane switching while connected
 - Try camera on demand on a real call
 - The PC's own standby connection to the Mac times out every few seconds (the Mac's works)
 - Mac sends ~30 fps when 60 is asked for: find out why
@@ -31,8 +35,8 @@ Rule: fix and harden what exists before starting something new. New ideas go to 
 
 - Over the internet: paired machines only; Tailscale addresses first, then built in with iroh
   (hole punching, relay fallback); needs real congestion control and adaptive bitrate
-- Windows PC as host: GPU encoding (NVENC/AMF/QSV), sound (WASAPI loopback), virtual displays (IddCx)
-- Mac as viewer
+- Windows PC as host: GPU encoding (NVENC/AMF/QSV), virtual displays (IddCx)
+- Mac viewing a PC: Mac shortcuts turned into Windows' (⌘← → Home, …), microphone and camera to the PC
 - Windows shortcuts: plain keys in the Mac's Terminal (needs the front app), AltGr characters,
   Win+E, Win+D, Alt+←/→
 - Pairing: code bound to the connection (TLS exporter), or typed instead of compared;

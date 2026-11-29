@@ -22,7 +22,9 @@ pub fn icon_data() -> egui::IconData {
 fn viewer() -> Box<dyn Viewer> {
     #[cfg(windows)]
     return Box::new(crate::win::viewer::WinViewer);
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    return Box::new(crate::mac::viewer::MacViewer);
+    #[cfg(not(any(windows, target_os = "macos")))]
     Box::new(crate::controller::HeadlessViewer)
 }
 
