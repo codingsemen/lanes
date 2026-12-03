@@ -264,9 +264,11 @@ static FEEDS: AtomicU64 = AtomicU64::new(0);
 /// The first look at whether an app still uses the camera, after the feed starts.
 const FIRST_CHECK: Duration = Duration::from_secs(20);
 /// The next looks, while an app uses it (each pause shows the app OBS's placeholder briefly).
-const CHECK_IN_USE: Duration = Duration::from_secs(120);
-/// How long a paused feed waits for the device to stop (it does at once when no app reads).
-const PAUSE: Duration = Duration::from_millis(1000);
+const CHECK_IN_USE: Duration = Duration::from_secs(300);
+/// How long a paused feed waits for the device to stop. It stops within a few dozen
+/// milliseconds when no app reads; if it hasn't by then, an app reads and the feed goes on at
+/// once (a slow stop only means the camera stays on until the next look).
+const PAUSE: Duration = Duration::from_millis(250);
 
 pub struct ObsCamera {
     /// This feed's number (see `FEEDER`).
@@ -379,7 +381,7 @@ impl ObsCamera {
         self.stop();
         let t = Instant::now();
         while running(self.device).0 && t.elapsed() < PAUSE {
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(15));
         }
         running(self.device).0
     }
