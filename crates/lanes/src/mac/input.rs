@@ -33,6 +33,12 @@ pub struct MacInjector {
     modifiers: BTreeMap<u16, MacModifier>,
     last_click: Option<(MouseButton, Instant, CGPoint, i64)>,
     click_count: i64,
+    /// The display the pointer is on, and the one clicked last (a click on another display has
+    /// to make that display's window the one typed into).
+    display_now: Option<usize>,
+    display_clicked: Option<usize>,
+    /// Clicks on another display noted in the log so far.
+    switches_noted: u32,
 }
 
 // SAFETY: CGEventSource is an immutable CF object; CGEvent calls are thread-safe.
@@ -56,6 +62,9 @@ impl MacInjector {
             keys: BTreeSet::new(),
             modifiers: BTreeMap::new(),
             last_click: None,
+            display_now: None,
+            display_clicked: None,
+            switches_noted: 0,
             click_count: 1,
         }
     }
@@ -99,6 +108,9 @@ impl MacInjector {
 
     fn button(&mut self, button: MouseButton, down: bool) {
         let id = button as u8;
+        if down && button == MouseButton::Left && self.display_now != self.display_clicked {
+            self.switch_display();
+        }
         if down {
             // macOS apps read the click count from the event: count clicks at the same spot.
             let now = Instant::now();
@@ -132,6 +144,32 @@ impl MacInjector {
             CGEvent::set_integer_value_field(Some(e), CGEventField::MouseEventButtonNumber, cg.0 as i64);
         }
         self.post(event);
+    }
+
+    /// A click on another display than the last: the window there should take the keyboard.
+    /// The pointer arrives there first and the window server gets a moment to see it, and the
+    /// log notes which app is in front before and after (the first few times).
+    fn switch_display(&mut self) {
+        self.display_clicked = self.display_now;
+        let p = self.pos;
+        self.post(self.mouse_event(CGEventType::MouseMoved, CGMouseButton::Left));
+        std::thread::sleep(Duration::from_millis(30));
+        self.pos = p;
+        if self.switches_noted < 20 {
+            self.switches_noted += 1;
+            let before = front_app();
+            let display = self.display_now;
+            let _ = std::thread::Builder::new().name("click-check".into()).spawn(move || {
+                std::thread::sleep(Duration::from_millis(400));
+                lanes_core::logging::info(format!(
+                    "input: click on display {} at ({:.0}, {:.0}): in front before {before}, after {}",
+                    display.map_or(0, |d| d + 1),
+                    p.x,
+                    p.y,
+                    front_app()
+                ));
+            });
+        }
     }
 
     fn wheel(&self, delta: i16, horizontal: bool) {
@@ -173,6 +211,7 @@ impl InputInjector for MacInjector {
                 }
                 let index = display.map(super::capture::display_index);
                 let Some(r) = index.and_then(|d| self.displays.get(d)) else { return };
+                self.display_now = index;
                 let p = CGPoint {
                     x: r.origin.x + x as f64 / 65535.0 * (r.size.width - 1.0).max(0.0),
                     y: r.origin.y + y as f64 / 65535.0 * (r.size.height - 1.0).max(0.0),
@@ -203,4 +242,12 @@ impl InputInjector for MacInjector {
             }
         }
     }
+}
+
+/// The app in front (whose window takes the keyboard), by name.
+fn front_app() -> String {
+    objc2_app_kit::NSWorkspace::sharedWorkspace()
+        .frontmostApplication()
+        .and_then(|a| a.localizedName())
+        .map_or_else(|| "?".into(), |n| n.to_string())
 }
