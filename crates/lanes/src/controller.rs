@@ -627,7 +627,14 @@ impl Controller {
                 .settings
                 .client
                 .camera
-                .then(|| camera_source(self.settings.client.camera_device.clone(), self.settings.client.camera_height))
+                // At most 1080p: the Mac's camera (OBS Virtual Camera) is 1080p, so a bigger
+                // picture only costs encoding time here and decoding time there.
+                .then(|| {
+                    camera_source(
+                        self.settings.client.camera_device.clone(),
+                        self.settings.client.camera_height.min(1080),
+                    )
+                })
                 .flatten(),
             camera_on_demand: self.settings.client.camera_on_demand,
             clipboard: self.settings.client.clipboard.then(crate::clipboard::source),

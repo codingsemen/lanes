@@ -200,7 +200,7 @@ pub struct ClientSettings {
     pub mic_device: String,
     /// Which camera to send (its name; empty: the first one).
     pub camera_device: String,
-    /// Largest camera picture height sent (720, 1080, 2160); the camera's nearest size below.
+    /// Largest camera picture height sent (720 or 1080; more is sent as 1080); the camera's nearest size below.
     pub camera_height: u32,
     /// Turn the camera on only while an app on the other PC uses it (where that PC can tell).
     pub camera_on_demand: bool,
