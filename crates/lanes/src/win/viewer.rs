@@ -94,7 +94,9 @@ enum UiEvent {
 /// State shared between session threads and the UI thread.
 struct Shared {
     wake: Wake,
-    frames: Mutex<HashMap<u8, (isize, Option<BgraFrame>)>>,
+    /// Each lane's window and newest picture. Held only to swap or clone a picture: never while
+    /// drawing, or one window stuck in Present would stall decoding and the other lanes.
+    frames: Mutex<Pictures>,
     events: Mutex<Vec<UiEvent>>,
     stats: Mutex<SessionStats>,
     disconnect: AtomicBool,
@@ -140,7 +142,7 @@ impl FrameSink for Sink {
     fn on_frame(&self, desktop: u8, frame: BgraFrame) {
         let mut frames = self.0.frames.lock().expect("lock");
         let slot = frames.entry(desktop).or_insert((0, None));
-        slot.1 = Some(frame);
+        slot.1 = Some(Arc::new(frame));
         if slot.0 != 0 {
             // SAFETY: InvalidateRect may be called from any thread; a stale handle just fails.
             let _ = unsafe { InvalidateRect(Some(HWND(slot.0 as *mut _)), None, false) };
@@ -160,6 +162,9 @@ impl FrameSink for Sink {
         self.0.invalidate_all(); // stats line and panel header (once a second)
     }
 }
+
+/// Each lane's window handle and newest picture, by desktop.
+type Pictures = HashMap<u8, (isize, Option<Arc<BgraFrame>>)>;
 
 /// Dragging the overlay button.
 struct Drag {
@@ -976,9 +981,9 @@ fn paint(v: &mut LaneWindow, hwnd: HWND) {
         if let Some(((r, _), _)) = &panel {
             ExcludeClipRect(hdc, r.left, r.top, r.right, r.bottom);
         }
-        let frames = v.shared.frames.lock().expect("lock");
+        let frame = v.shared.frames.lock().expect("lock").get(&v.desktop).and_then(|s| s.1.clone());
         let black = HBRUSH(GetStockObject(BLACK_BRUSH).0);
-        match frames.get(&v.desktop).and_then(|s| s.1.as_ref()) {
+        match frame.as_deref() {
             Some(f) if f.data.len() >= (f.width * f.height * 4) as usize => {
                 v.frame_size = (f.width, f.height);
                 let dst = geometry::fit(f.width, f.height, area);
@@ -1020,11 +1025,7 @@ fn paint(v: &mut LaneWindow, hwnd: HWND) {
                 FillRect(hdc, &RECT { left: area.left, top: area.top, right: area.right, bottom: area.bottom }, black);
             }
         }
-        let sizes = frames
-            .get(&v.desktop)
-            .and_then(|s| s.1.as_ref())
-            .map(|f| format!("{}x{} → {}x{}", f.width, f.height, area.width(), area.height()));
-        drop(frames);
+        let sizes = frame.as_deref().map(|f| format!("{}x{} → {}x{}", f.width, f.height, area.width(), area.height()));
         SelectClipRgn(hdc, None);
         draw_button(hdc, v.button, v.hover || v.drag.is_some());
         if let Some((r, text)) = stats {
@@ -1052,9 +1053,8 @@ fn paint_d3d(v: &mut LaneWindow, hwnd: HWND) -> Result<()> {
         .then(|| stats_box(&v.shared, v.desktop, v.frame_size, area));
     let panel = v.panel.map(|hover| (panel_layout(&v.shared, v.button, area, v.fullscreen), hover));
     let (button, lit) = (v.button, v.hover || v.drag.is_some());
-    let shared = v.shared.clone();
-    let frames = shared.frames.lock().expect("lock");
-    let frame = frames.get(&v.desktop).and_then(|s| s.1.as_ref());
+    let frame = v.shared.frames.lock().expect("lock").get(&v.desktop).and_then(|s| s.1.clone());
+    let frame = frame.as_deref();
     // A GPU picture may be padded (e.g. 1088 lines for 1080): the lane's size is the picture.
     if let Some(f) = frame.filter(|f| f.native.is_none()) {
         v.frame_size = (f.width, f.height);
@@ -1076,7 +1076,6 @@ fn paint_d3d(v: &mut LaneWindow, hwnd: HWND) -> Result<()> {
         }
     })?;
     let sizes = frame.map(|_| format!("{}x{} → {}x{}, Direct3D", source.0, source.1, area.width(), area.height()));
-    drop(frames);
     // SAFETY: this thread's window; the frame was presented, nothing left to paint.
     let _ = unsafe { ValidateRect(Some(hwnd), None) };
     if let Some(sizes) = sizes {
