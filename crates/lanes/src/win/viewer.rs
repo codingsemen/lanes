@@ -48,14 +48,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Input::{GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTHEADER, RID_INPUT, RIM_TYPEKEYBOARD};
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_STYLE, GetClientRect,
-    GetWindowPlacement, HWND_TOP, IDC_ARROW, LoadCursorW, LoadIconW, RI_KEY_BREAK, RI_KEY_E0, RI_KEY_E1,
+    GetWindowPlacement, HWND_TOP, IDC_ARROW, KillTimer, LoadCursorW, LoadIconW, RI_KEY_BREAK, RI_KEY_E0, RI_KEY_E1,
     RegisterClassExW, SIZE_MAXIMIZED, SIZE_RESTORED, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, SWP_FRAMECHANGED,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPlacement,
-    SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WINDOWPLACEMENT, WM_ACTIVATE, WM_CLOSE, WM_DESTROY,
-    WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SETFOCUS, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW,
-    WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    SetWindowPlacement, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WINDOWPLACEMENT, WM_ACTIVATE,
+    WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SETFOCUS, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    WNDCLASSEXW, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -65,6 +65,8 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 /// The overlay button's size and its distance from the window's corner, in pixels.
 const BUTTON: i32 = 36;
 const BUTTON_MARGIN: i32 = 16;
+/// Draws again after a picture was dropped (Windows wasn't ready to show it).
+const REDRAW_TIMER: usize = 0x4C52;
 
 /// What the overlay menu shows as chosen (fixed for a session: a change reconnects).
 struct MenuState {
@@ -797,6 +799,15 @@ fn handle(v: &mut LaneWindow, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
             Some(LRESULT(0))
         }
         WM_ERASEBKGND => Some(LRESULT(1)),
+        WM_TIMER if wparam.0 == REDRAW_TIMER => {
+            // A picture was dropped because Windows wasn't ready: draw the newest one now.
+            // SAFETY: this thread's window and timer.
+            unsafe {
+                let _ = KillTimer(Some(hwnd), REDRAW_TIMER);
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            Some(LRESULT(0))
+        }
         WM_MOUSEMOVE => {
             if let Some(Drag { grab, start, moved }) = &mut v.drag {
                 // Dragging the overlay button: keep it inside the window.
@@ -1063,7 +1074,7 @@ fn paint_d3d(v: &mut LaneWindow, hwnd: HWND) -> Result<()> {
     let dst = geometry::fit(source.0, source.1, area);
     let present = v.present;
     let surface = v.surface.as_mut().expect("checked by the caller");
-    surface.draw(area, frame, source, dst, present, |hdc| {
+    let drawn = surface.draw(area, frame, source, dst, present, |hdc| {
         // SAFETY: a valid DC on the back buffer for the duration of the closure.
         unsafe {
             draw_button(hdc, button, lit);
@@ -1076,8 +1087,13 @@ fn paint_d3d(v: &mut LaneWindow, hwnd: HWND) -> Result<()> {
         }
     })?;
     let sizes = frame.map(|_| format!("{}x{} → {}x{}, Direct3D", source.0, source.1, area.width(), area.height()));
-    // SAFETY: this thread's window; the frame was presented, nothing left to paint.
-    let _ = unsafe { ValidateRect(Some(hwnd), None) };
+    // SAFETY: this thread's window; the frame was presented (or dropped: drawn again soon).
+    unsafe {
+        let _ = ValidateRect(Some(hwnd), None);
+        if drawn == super::render::Drawn::Skipped {
+            SetTimer(Some(hwnd), REDRAW_TIMER, 8, None);
+        }
+    }
     if let Some(sizes) = sizes {
         let mut p = v.shared.paint.lock().expect("lock");
         p.0 += started.elapsed().as_micros() as u64;

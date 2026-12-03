@@ -34,10 +34,11 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_FEATURE_PRESENT_ALLOW_TEARING, DXGI_MWA_NO_ALT_ENTER,
-    DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING, DXGI_SCALING_NONE, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
-    DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_CHAIN_FLAG_GDI_COMPATIBLE, DXGI_SWAP_EFFECT_FLIP_DISCARD,
-    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice1, IDXGIFactory2, IDXGIFactory5, IDXGISurface1, IDXGISwapChain1,
+    CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_ERROR_WAS_STILL_DRAWING, DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+    DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING, DXGI_PRESENT_DO_NOT_WAIT, DXGI_SCALING_NONE,
+    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,
+    DXGI_SWAP_CHAIN_FLAG_GDI_COMPATIBLE, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice1,
+    IDXGIFactory2, IDXGIFactory5, IDXGISurface1, IDXGISwapChain1,
 };
 use windows::Win32::Graphics::Gdi::HDC;
 use windows::core::Interface;
@@ -174,6 +175,14 @@ pub struct Surface {
     upload: Option<(ID3D11Texture2D, (u32, u32))>,
 }
 
+/// What became of a picture handed to `Surface::draw`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Drawn {
+    Shown,
+    /// Windows wasn't ready for it: dropped, draw again (the newest picture) shortly.
+    Skipped,
+}
+
 /// How to present.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Present {
@@ -215,6 +224,9 @@ impl Surface {
     }
 
     /// Draws `frame` into `dst` (the rest black), lets `overlay` paint with GDI, and presents.
+    /// Presenting never waits: when Windows isn't ready for another picture, this one is
+    /// dropped (`Drawn::Skipped`) and the next one goes instead, so a stalled screen or driver
+    /// doesn't hold up the lane (or, through the shared device, decoding).
     pub fn draw(
         &mut self,
         area: Rect,
@@ -223,9 +235,11 @@ impl Surface {
         dst: Rect,
         present: Present,
         overlay: impl FnOnce(HDC),
-    ) -> Result<()> {
+    ) -> Result<Drawn> {
+        let started = std::time::Instant::now();
         let gpu = self.gpu.clone();
         let _guard = gpu.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let locked = started.elapsed();
         let size = (area.width().max(1) as u32, area.height().max(1) as u32);
         // SAFETY: Direct3D calls on objects owned by this surface and the shared device, under the
         // device lock; no back-buffer references are held across ResizeBuffers.
@@ -265,9 +279,24 @@ impl Surface {
                 Present::Immediate => (0, DXGI_PRESENT(0)),
                 Present::VSync => (1, DXGI_PRESENT(0)),
             };
-            self.swap.Present(interval, flags).ok()?;
+            let drawn = started.elapsed();
+            let result = self.swap.Present(interval, flags | DXGI_PRESENT_DO_NOT_WAIT);
+            let total = started.elapsed();
+            if total > std::time::Duration::from_millis(500) {
+                lanes_core::logging::warn(format!(
+                    "lane window: drawing took {} ms (waiting for the other lane {} ms, drawing {} ms, presenting {} ms)",
+                    total.as_millis(),
+                    locked.as_millis(),
+                    (drawn - locked).as_millis(),
+                    (total - drawn).as_millis()
+                ));
+            }
+            if result == DXGI_ERROR_WAS_STILL_DRAWING {
+                return Ok(Drawn::Skipped);
+            }
+            result.ok()?;
         }
-        Ok(())
+        Ok(Drawn::Shown)
     }
 
     /// The texture to process: the decoder's (NV12) or the CPU picture uploaded (BGRA).
