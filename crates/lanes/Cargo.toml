@@ -36,6 +36,8 @@ objc2-video-toolbox = "0.3"
 objc2-app-kit = "0.3"
 objc2-quartz-core = "0.3"
 objc2-io-surface = "0.3"
+serde = { workspace = true }
+serde_json = { workspace = true }
 objc2-core-audio-types = "0.3"
 
 [target.'cfg(windows)'.dependencies]

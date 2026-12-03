@@ -9,6 +9,7 @@ Rule: fix and harden what exists before starting something new. New ideas go to 
 - 1–3 lanes at 30–120 fps, overlay menu, full screen, live switching; virtual screens on a Mac
 - Mac: ScreenCaptureKit capture, VideoToolbox H.264/HEVC, permissions and firewall checks,
   stable signing, VPN support (remembered PCs, standby connections, LAN-pinned sockets)
+- Windows on the Mac's virtual screens go back there when Lanes makes them again
 - Viewing PC: Media Foundation hardware decoding, Direct3D 11 lane windows
 - Sound from a Mac; microphone (BlackHole) and camera (OBS Virtual Camera) to a Mac; camera only
   while an app uses it; clipboard text both ways

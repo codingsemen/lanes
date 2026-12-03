@@ -167,6 +167,18 @@ pub fn ids() -> Vec<CGDirectDisplayID> {
     SCREENS.lock().expect("lock").slots.iter().flatten().map(|s| s.id).collect()
 }
 
+/// The virtual screens that exist: (slot, bounds in points).
+pub fn slots() -> Vec<(usize, objc2_core_foundation::CGRect)> {
+    SCREENS
+        .lock()
+        .expect("lock")
+        .slots
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| s.as_ref().map(|s| (i, objc2_core_graphics::CGDisplayBounds(s.id))))
+        .collect()
+}
+
 /// The virtual screens' sizes in pixels, in slot order.
 pub fn sizes() -> Vec<(u32, u32)> {
     SCREENS.lock().expect("lock").slots.iter().flatten().map(|s| s.size).collect()
@@ -185,6 +197,7 @@ pub fn ensure(slot: usize, size: (u32, u32)) -> Result<CGDirectDisplayID> {
         screens.slots.resize_with(slot + 1, || None);
     }
     let mut changed = Vec::new();
+    let mut added = Vec::new();
     for (i, entry) in screens.slots.iter_mut().enumerate().take(slot + 1) {
         match entry {
             Some(s) if s.size == (w, h) || i != slot => {}
@@ -199,6 +212,7 @@ pub fn ensure(slot: usize, size: (u32, u32)) -> Result<CGDirectDisplayID> {
                 let s = create(i, w, h, &queue)?;
                 lanes_core::logging::info(format!("virtual screen {} added: {w}x{h} (display {})", i + 1, s.id));
                 changed.push(s.id);
+                added.push((i, s.id));
                 *existing = Some(s);
             }
         }
@@ -208,6 +222,11 @@ pub fn ensure(slot: usize, size: (u32, u32)) -> Result<CGDirectDisplayID> {
     for c in changed {
         wait_active(c)?;
     }
+    // Windows that were on a screen before it ended (Lanes restarted) go back onto it.
+    for (i, display) in added {
+        super::window_places::restore_later(i, display);
+    }
+    super::window_places::start_noting();
     Ok(id)
 }
 

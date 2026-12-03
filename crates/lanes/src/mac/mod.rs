@@ -14,6 +14,7 @@ pub mod permissions;
 pub mod screens;
 pub mod update;
 pub mod viewer;
+pub mod window_places;
 
 /// Must match `CFBundleIdentifier` in packaging/macos/Info.plist and the signing identifier.
 pub const BUNDLE_ID: &str = "io.github.codingsemen.lanes";

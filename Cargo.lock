@@ -1697,6 +1697,8 @@ dependencies = [
  "objc2-screen-capture-kit",
  "objc2-video-toolbox",
  "ring",
+ "serde",
+ "serde_json",
  "tokio",
  "tray-icon",
  "windows",
