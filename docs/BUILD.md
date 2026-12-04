@@ -7,27 +7,31 @@ Rust workspace:
 - `lanes-engine`: QUIC sessions, discovery, pairing, codecs, host and client (+ end-to-end tests)
 - `lanes`: the app: window (egui), controller, CLI, Windows and Mac platform code
 
-## Windows
+## Build it yourself
 
-```
-winget install Rustlang.Rustup     # MSVC Build Tools, or: rustup default stable-x86_64-pc-windows-gnu
-cargo build --release              # target\release\lanes.exe
-```
+No accounts, keys or certificates are needed. Build it on each machine you want to use (or
+build it once and let the other machines get it from its download page, see the README).
 
-Checks (as in CI): `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
-`cargo test --workspace`.
+### Windows
 
-From Linux: `scripts/build-windows-on-linux.sh` (mingw-w64, `rust-1.97-src`) → `dist/lanes.exe`.
+1. Install Rust and the C++ build tools: `winget install Rustlang.Rustup` and
+   `winget install Microsoft.VisualStudio.2022.BuildTools` (pick "Desktop development with C++").
+2. Get the code and build it:
 
-## Mac (Apple Silicon)
+   ```
+   git clone https://github.com/codingsemen/lanes
+   cd lanes
+   cargo build --release
+   ```
 
-`scripts/mac-build-local.sh` builds, replaces the installed Lanes.app and starts it.
-`scripts/build-macos-app.sh` only builds `dist/Lanes.app` and `dist/Lanes-macOS.zip` (as CI does).
-No certificate is needed: without one, builds are signed ad hoc. That works, but macOS asks for
-its permissions again after every build.
+3. Start `target\release\lanes.exe`. It needs no installer: copy it wherever you like, and
+   **Settings → Start with Windows** keeps it running in the tray.
 
-To keep the permissions, make a signing certificate of your own once (OpenSSL 3, e.g.
-`brew install openssl@3`) and pass it the first time:
+### Mac signing
+
+Without a certificate, Mac builds are signed ad hoc. That works, but macOS asks for its
+permissions again after every build. To keep them, make a signing certificate of your own once
+(OpenSSL 3, e.g. `brew install openssl@3`) and pass it the first time:
 
 ```
 openssl req -x509 -newkey rsa:2048 -keyout key.pem -out cert.pem -days 3650 -nodes \
@@ -38,6 +42,7 @@ scripts/mac-build-local.sh path/to/lanes.p12
 ```
 
 It goes into your login keychain. Keep `lanes.p12` and its password out of the repo.
+`scripts/build-macos-app.sh` only builds `dist/Lanes.app` and `dist/Lanes-macOS.zip`, as CI does.
 
 The official builds are signed in CI with the maintainer's certificate, kept as the GitHub
 secrets `MACOS_CERT_P12` and `MACOS_CERT_PASSWORD`. Forks and pull requests don't get them and

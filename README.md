@@ -64,7 +64,7 @@ other machine and paste the line it shows:
 - **Windows:** `irm http://…/install.ps1 | iex` (no admin rights needed)
 - **Mac:** `curl -fsSL http://…/install-mac.sh | sh`
 
-Building it yourself: [docs/BUILD.md](docs/BUILD.md).
+Or build it yourself, no accounts or certificates needed: [docs/BUILD.md](docs/BUILD.md).
 
 ## Use
 
