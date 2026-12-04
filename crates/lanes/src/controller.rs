@@ -565,6 +565,21 @@ impl Controller {
         self.applied(&old);
     }
 
+    /// Like `update_settings`, for what a running session already shows (where its windows are):
+    /// saved for the next session, nothing restarts.
+    fn update_settings_quietly(&mut self, f: impl FnOnce(&mut Settings)) {
+        let mut next = self.settings.clone();
+        f(&mut next);
+        next.normalize();
+        if next == self.settings {
+            return;
+        }
+        self.settings = next;
+        if let Err(e) = self.store.save(&self.settings) {
+            self.toast(Level::Error, format!("Couldn't save settings: {e}"));
+        }
+    }
+
     fn applied(&mut self, old: &Settings) {
         let direct = direct_addresses(&self.settings);
         self.direct_tx.send_if_modified(|d| std::mem::replace(d, direct.clone()) != direct);
@@ -636,7 +651,8 @@ impl Controller {
                     )
                 })
                 .flatten(),
-            camera_on_demand: self.settings.client.camera_on_demand,
+            // Only while an app on the other PC uses it, where that PC can tell (a Mac can).
+            camera_on_demand: true,
             clipboard: self.settings.client.clipboard.then(crate::clipboard::source),
             confirm_new_host: Some({
                 let (slot, wake) = (self.host_check.clone(), self.wake.clone());
@@ -929,7 +945,21 @@ impl Controller {
                     return;
                 }
                 SessionUpdate::WindowPlaced { lane, rect, maximized } => {
-                    self.update_settings(|s| {
+                    // A lane moved to another monitor belongs there from now on (the Lanes page
+                    // and the PCs page show it).
+                    let monitors = local_monitors();
+                    let (cx, cy) = (rect[0] + rect[2] / 2, rect[1] + rect[3] / 2);
+                    let now = monitors
+                        .iter()
+                        .position(|m| m.rect.left <= cx && cx < m.rect.right && m.rect.top <= cy && cy < m.rect.bottom);
+                    self.update_settings_quietly(|s| {
+                        let i = (lane as usize).saturating_sub(1);
+                        if let (Some(k), Some(d)) = (now, s.desktops.get_mut(i)) {
+                            let before = geometry::target_monitor(&monitors, i, d.monitor);
+                            if before.map(|m| m.rect) != Some(monitors[k].rect) {
+                                d.monitor = Some(k as u32);
+                            }
+                        }
                         s.lane_windows.insert(lane, rect);
                         if maximized {
                             s.lane_maximized.insert(lane);

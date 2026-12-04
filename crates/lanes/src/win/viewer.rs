@@ -419,8 +419,9 @@ impl LaneSession {
                 .unwrap_or_else(|| format!("Desktop {}", d.desktop));
             let Some(mon) = geometry::target_monitor(&monitors, idx, wanted) else { continue };
             let title = format!("{name} · {} · {}", w.host_name, brand::NAME);
-            // Where this lane's window was (this run, else the settings), if that's still on a
-            // monitor; else maximized on the lane's monitor.
+            // Where this lane's window was (this run, else the settings), if that's on the lane's
+            // monitor; else maximized there. The monitor decides: choosing another one for the
+            // lane (Lanes page, PCs page) moves it.
             let saved = self.settings.lane_windows.get(&d.desktop).map(|r| Place {
                 normal: Rect::new(r[0], r[1], r[2], r[3]),
                 maximized: self.settings.lane_maximized.contains(&d.desktop),
@@ -431,7 +432,14 @@ impl LaneSession {
                 .or(saved)
                 .filter(|p| {
                     let r = p.normal;
-                    r.width() >= 200 && r.height() >= 150 && monitors.iter().any(|m| overlaps(m.rect, r))
+                    let (cx, cy) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+                    let m = mon.rect;
+                    r.width() >= 200
+                        && r.height() >= 150
+                        && m.left <= cx
+                        && cx < m.right
+                        && m.top <= cy
+                        && cy < m.bottom
                 })
                 .unwrap_or_else(|| Place {
                     normal: placement(mon.rect, false, None).1,
@@ -653,10 +661,6 @@ fn create_window(title: &str, monitor: Rect, fullscreen: bool, windowed: Option<
         )?
     };
     Ok(hwnd)
-}
-
-fn overlaps(a: Rect, b: Rect) -> bool {
-    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
 }
 
 fn client_rect(hwnd: HWND) -> Rect {

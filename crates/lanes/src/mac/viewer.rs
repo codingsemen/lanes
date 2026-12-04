@@ -301,7 +301,7 @@ impl MacSession {
             self.windows.push(LaneWindow { window, _view: view, _delegate: delegate });
         }
         logging::info(format!(
-            "lane windows: {} open; keys {}",
+            "lane windows: {} open, keys {}",
             self.windows.len(),
             if TAP_ON.load(Ordering::Relaxed) {
                 "taken while a lane is in front (⌘Tab and ⌘Space too)"

@@ -519,6 +519,8 @@ impl LanesApp {
         let lanes = prefs.lanes.unwrap_or(settings.desktop_count).max(1) as usize;
         let mut change: Option<HostPrefs> = None;
         let mut connect = false;
+        // A lane tag dropped on a monitor: (lane index, monitor index).
+        let mut moved: Option<(usize, usize)> = None;
         card(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -690,7 +692,7 @@ impl LanesApp {
             };
             head(rect.left_top(), "Their screens");
             let mon_area = Rect::from_min_max(rect.left_top() + vec2(left_w + 90.0, 0.0), rect.right_bottom());
-            head(mon_area.left_top(), "Your monitors");
+            head(mon_area.left_top(), "Your monitors (drag a lane to move it)");
             // Their screens as boxes.
             let mut sources = Vec::new();
             for (i, name) in theirs.iter().enumerate() {
@@ -732,9 +734,15 @@ impl LanesApp {
                 Rect::from_min_size(a, vec2(r.width() as f32 * scale, r.height() as f32 * scale)).shrink(gap / 2.0)
             };
             let mut tags_on: Vec<usize> = vec![0; monitors.len()];
+            // Lane tags can be dragged onto another monitor.
+            let tag_id = |i: usize| Id::unique(("lane-tag", p.id, i));
+            let pointer = ui.ctx().pointer_latest_pos();
+            let over = pointer.and_then(|p| monitors.iter().position(|m| to_screen(m.rect).contains(p)));
+            let dragging = (0..lanes).any(|i| ui.ctx().is_being_dragged(tag_id(i)));
+            let drop_on = over.filter(|_| dragging);
             for (k, m) in monitors.iter().enumerate() {
                 let r = to_screen(m.rect);
-                let lit = (0..lanes).any(|i| target(i) == k && i == 0);
+                let lit = drop_on == Some(k) || (drop_on.is_none() && (0..lanes).any(|i| target(i) == k && i == 0));
                 painter.rect_stroke(
                     r,
                     CornerRadius::ZERO,
@@ -752,6 +760,16 @@ impl LanesApp {
                     vec2((r.width() - 16.0).max(40.0), 22.0),
                 );
                 tags_on[k] += 1;
+                let resp = ui.interact(tag, tag_id(i), egui::Sense::drag()).on_hover_cursor(egui::CursorIcon::Grab);
+                if resp.drag_stopped()
+                    && let Some(k) = over
+                {
+                    moved = Some((i, k));
+                }
+                let tag = match (resp.dragged(), pointer) {
+                    (true, Some(p)) => Rect::from_center_size(p, tag.size()),
+                    _ => tag,
+                };
                 let (fill, text_color) = if i == 0 { (ACCENT, BG) } else { (SURFACE_3, TEXT) };
                 painter.rect_filled(tag, CornerRadius::ZERO, fill);
                 painter.text(
@@ -769,6 +787,13 @@ impl LanesApp {
         });
         if let Some(next) = change {
             self.ctl.set_host_prefs(&p.id, |p| *p = next);
+        }
+        if let Some((i, k)) = moved {
+            self.ctl.update_settings(|s| {
+                if let Some(d) = s.desktops.get_mut(i) {
+                    d.monitor = Some(k as u32);
+                }
+            });
         }
         if connect {
             self.ctl.connect_peer(p);
@@ -899,11 +924,7 @@ impl LanesApp {
                                 });
                         };
                         tile(ui, "Microphone →", if settings.mic { "on" } else { "off" }, settings.mic);
-                        let camera = match (settings.camera, settings.camera_on_demand) {
-                            (false, _) => "off",
-                            (true, true) => "when the Mac uses it",
-                            (true, false) => "on",
-                        };
+                        let camera = if settings.camera { "when the Mac uses it" } else { "off" };
                         tile(ui, "Camera →", camera, settings.camera);
                         tile(ui, "← Sound", if settings.sound { "on" } else { "off" }, settings.sound);
                         tile(ui, "⇄ Clipboard", if settings.clipboard { "on" } else { "off" }, settings.clipboard);
@@ -1081,6 +1102,8 @@ impl LanesApp {
         card(ui, |ui| {
             ui.set_width(ui.available_width());
             section_title(ui, "This PC");
+            ui.add_space(6.0);
+            ui.label(muted("How others find and reach this PC. Size, frame rate and quality are theirs to choose."));
             ui.add_space(12.0);
             ui.label(strong("Name", 13.0));
             let r = ui.add(
@@ -1104,7 +1127,7 @@ impl LanesApp {
                 let (title, help) = if cfg!(windows) {
                     ("Keep running in the tray", "Closing the window keeps this PC reachable")
                 } else {
-                    ("Keep running when closed", "Closing the window minimizes it; quit with ⌘Q")
+                    ("Keep running when closed", "Closing the window minimizes it. Quit with ⌘Q")
                 };
                 setting_row(ui, title, help, |ui| {
                     let mut on = self.ctl.settings().ui.close_to_tray;
@@ -1453,7 +1476,12 @@ impl LanesApp {
     fn lanes_card(&mut self, ui: &mut Ui) {
         card(ui, |ui| {
             ui.set_width(ui.available_width());
-            section_title(ui, "Lanes");
+            section_title(ui, "When you view another PC");
+            ui.add_space(6.0);
+            ui.label(muted(
+                "What you get from the PC you view and where its screens show up here. That PC sends what you \
+                 choose. What others get from this PC, they choose themselves.",
+            ));
             ui.add_space(12.0);
             setting_row(ui, "Lanes per connection", "For PCs without their own choice (set it on a PC's card)", |ui| {
                 if let Some(n) = segmented(ui, self.ctl.settings().desktop_count, MAX_DESKTOPS) {
@@ -1465,7 +1493,7 @@ impl LanesApp {
             // The lane label's column, then four choices filling the rest (10 px apart).
             let w = ((ui.available_width() - 52.0 - 4.0 * 10.0) / 4.0).clamp(90.0, 240.0);
             egui::Grid::new("lanes").num_columns(5).spacing([10.0, 10.0]).show(ui, |ui| {
-                for h in ["", "Their screen", "Your monitor", "Smoothness", "Quality"] {
+                for h in ["", "Their screen", "Your monitor", "Frame rate", "Quality"] {
                     ui.label(label(h));
                 }
                 ui.end_row();
@@ -1557,7 +1585,7 @@ impl LanesApp {
             setting_row(
                 ui,
                 "Decoder",
-                "Hardware: the graphics card (Windows Media Foundation); Software: openh264",
+                "Hardware: the graphics card (Windows Media Foundation). Software: openh264",
                 |ui| {
                     let current = self.ctl.settings().client.decoder;
                     combo(ui, "decoder", 110.0, decoder_label(current), |ui| {
@@ -1572,7 +1600,7 @@ impl LanesApp {
             setting_row(
                 ui,
                 "Frame pacing",
-                "Lowest latency shows each frame at once (may tear slightly); Smooth waits for the screen's refresh",
+                "Lowest latency shows each frame at once (may tear slightly). Smooth waits for the screen's refresh",
                 |ui| {
                     let current = self.ctl.settings().client.pacing;
                     combo(ui, "pacing", 130.0, pacing_label(current), |ui| {
@@ -1602,7 +1630,7 @@ impl LanesApp {
     fn media_card(&mut self, ui: &mut Ui) {
         card(ui, |ui| {
             ui.set_width(ui.available_width());
-            section_title(ui, "Sound, camera and clipboard");
+            section_title(ui, "Sound, camera and clipboard while you view");
             ui.add_space(12.0);
             setting_row(
                 ui,
@@ -1615,7 +1643,7 @@ impl LanesApp {
                     }
                 },
             );
-            setting_row(ui, "Sound", "Play the other PC's sound here (a Mac sends it; Windows PCs can't yet)", |ui| {
+            setting_row(ui, "Sound", "Play the other PC's sound here (a Mac or a Windows PC sends it)", |ui| {
                 let mut on = self.ctl.settings().client.sound;
                 if toggle(ui, &mut on).changed() {
                     self.ctl.update_settings(|s| s.client.sound = on);
@@ -1668,7 +1696,7 @@ impl LanesApp {
                 setting_row(
                     ui,
                     "Send my camera",
-                    "The Mac you view shows it as \"OBS Virtual Camera\" (its Lanes installs OBS for that)",
+                    "The Mac you view offers it as \"OBS Virtual Camera\". It turns on only while an app there uses it",
                     |ui| {
                         let mut on = self.ctl.settings().client.camera;
                         if toggle(ui, &mut on).changed() {
@@ -1676,19 +1704,6 @@ impl LanesApp {
                         }
                     },
                 );
-                if self.ctl.settings().client.camera {
-                    setting_row(
-                        ui,
-                        "Only while the Mac uses it",
-                        "The camera turns on when an app on the Mac picks OBS Virtual Camera, and off a little after",
-                        |ui| {
-                            let mut on = self.ctl.settings().client.camera_on_demand;
-                            if toggle(ui, &mut on).changed() {
-                                self.ctl.update_settings(|s| s.client.camera_on_demand = on);
-                            }
-                        },
-                    );
-                }
             }
             #[cfg(windows)]
             if camera_on {
@@ -1822,7 +1837,7 @@ impl LanesApp {
         }
         for p in &peers {
             lines.push(format!(
-                "Lanes lists: {} at {}{}; its connection to this PC: {}; this PC's connection to it: {}",
+                "Lanes lists: {} at {}{}. Its connection to this PC: {}. This PC's connection to it: {}",
                 p.name,
                 p.address,
                 if p.sharing { "" } else { " (not sharing)" },
