@@ -111,8 +111,11 @@ pub enum Pacing {
 
 /// Picture heights offered for `HostPrefs::max_height` (0 = full size).
 pub const RESOLUTIONS: [u32; 4] = [0, 1440, 1080, 720];
+/// The highest frame rate Lanes asks for and sends. A Mac's virtual screens refresh at 60 Hz, so
+/// more would only repeat pictures. Faster screens are on the roadmap.
+pub const MAX_FPS: u32 = 60;
 /// Frame rates offered for `HostPrefs::fps`.
-pub const FRAME_RATES: [u32; 3] = [30, 60, 120];
+pub const FRAME_RATES: [u32; 2] = [30, MAX_FPS];
 
 /// Finding other PCs beyond broadcasts.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -349,7 +352,7 @@ impl Settings {
 
         for prefs in self.hosts.values_mut() {
             prefs.lanes = prefs.lanes.map(|n| n.clamp(MIN_DESKTOPS, MAX_DESKTOPS));
-            prefs.fps = prefs.fps.map(|f| f.clamp(5, 240));
+            prefs.fps = prefs.fps.map(|f| f.clamp(5, MAX_FPS));
             prefs.max_height = prefs.max_height.min(4320);
         }
         self.hosts.retain(|_, p| *p != HostPrefs::default());
@@ -379,7 +382,9 @@ impl Settings {
 
         for (i, d) in self.desktops.iter_mut().enumerate() {
             let label = format!("desktop {}", i + 1);
-            clamp_field(&mut d.fps, 5, 240, &label, "fps", &mut warnings);
+            // Earlier builds offered up to 120 fps: quietly the most there is now.
+            d.fps = d.fps.min(MAX_FPS);
+            clamp_field(&mut d.fps, 5, MAX_FPS, &label, "fps", &mut warnings);
             clamp_field(&mut d.bitrate_kbps, 1_000, 500_000, &label, "bitrate_kbps", &mut warnings);
             if d.name.trim().is_empty() {
                 d.name = format!("Desktop {}", i + 1);
@@ -461,9 +466,9 @@ mod tests {
         let w = s.normalize();
         assert_eq!(s.desktop_count, 3);
         assert_eq!(s.desktops.len(), 3);
-        assert_eq!(s.desktops[0].fps, 240);
+        assert_eq!(s.desktops[0].fps, MAX_FPS);
         assert_eq!(s.host.port, DEFAULT_PORT);
-        assert!(w.len() >= 4, "{w:?}");
+        assert!(w.len() >= 3, "{w:?}");
     }
 
     #[test]
@@ -504,6 +509,7 @@ mod tests {
         assert_eq!(s.lanes_for(None), 2);
         assert!(!s.hosts.contains_key("plain"), "entries without a choice aren't kept");
         assert_eq!(s.hosts["wild"], HostPrefs { lanes: Some(3), max_height: 4320, fps: Some(5), ..Default::default() });
+        assert_eq!(s.hosts["mac"].fps, Some(MAX_FPS), "120 fps from earlier builds becomes the most there is");
         assert!(!s.client.show_host_cursor, "the other PC's pointer is hidden by default");
     }
 }

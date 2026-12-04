@@ -1512,7 +1512,7 @@ impl LanesApp {
                         }
                     });
                     combo(ui, ("fps", i), w, &format!("{} fps", d.fps), |ui| {
-                        for f in [30u32, 60, 90, 120] {
+                        for f in FRAME_RATES {
                             if ui.selectable_label(d.fps == f, format!("{f} fps")).clicked() {
                                 d.fps = f;
                             }

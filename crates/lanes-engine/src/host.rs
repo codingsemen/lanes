@@ -13,6 +13,7 @@ use crate::{DesktopInfo, DesktopRequest, InputEvent, Welcome};
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use lanes_core::logging;
+use lanes_core::settings::MAX_FPS;
 use lanes_proto::msg::{ClientMsg, HostMsg, PROTOCOL_VERSION, StreamStats};
 use lanes_proto::video::{CAMERA, DEFAULT_FEC_GROUP, EncodedFrame, Packetizer, Reassembler, peek_desktop};
 use std::collections::HashMap;
@@ -358,7 +359,7 @@ async fn session_on(
             req.source_display,
             CaptureOptions {
                 max_height: req.max_height,
-                fps: req.fps.clamp(1, 240),
+                fps: req.fps.clamp(1, MAX_FPS),
                 show_cursor: req.show_cursor,
                 virtual_size: req.virtual_size,
                 place: req.place,
@@ -372,7 +373,7 @@ async fn session_on(
             let spec = EncoderSpec {
                 width,
                 height,
-                fps: r.fps.clamp(1, 240),
+                fps: r.fps.clamp(1, MAX_FPS),
                 bitrate_kbps: r.bitrate_kbps,
                 codec: r.codec,
                 choice: r.encoder,
@@ -386,7 +387,13 @@ async fn session_on(
             Ok((cap, encoder)) => {
                 let (w, h) = encoder.size();
                 let codec = encoder.codec();
-                infos.push(DesktopInfo { desktop: req.desktop, width: w, height: h, fps: req.fps, codec });
+                infos.push(DesktopInfo {
+                    desktop: req.desktop,
+                    width: w,
+                    height: h,
+                    fps: req.fps.clamp(1, MAX_FPS),
+                    codec,
+                });
                 desktops.push((req.clone(), cap, encoder));
             }
             Err(e) => {
@@ -833,7 +840,7 @@ fn stream_loop(
     let Lane { req, stream_tag, keyframe_wanted, stop, stats } = lane;
     let stream_tag = *stream_tag;
     let (w, h) = capturer.size();
-    let fps = req.fps.clamp(1, 240);
+    let fps = req.fps.clamp(1, MAX_FPS);
     let interval = Duration::from_secs_f64(1.0 / fps as f64);
     logging::info(format!(
         "desktop {}: {w}x{h} at up to {fps} fps, {} with {}",
