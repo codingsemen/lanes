@@ -1633,9 +1633,9 @@ mod tests {
         let s = shared(true);
         let (_, items) = panel_layout(&s, Rect::new(16, 16, BUTTON, BUTTON), Rect::new(0, 0, 1920, 1080), false);
         let clickable: Vec<_> = items.iter().filter_map(|it| it.action().map(|a| (it.rect, a))).collect();
-        // Unselected buttons (lanes 2, resolution 3, frame rate 3, new screens 4, codec 1,
+        // Unselected buttons (lanes 2, resolution 3, frame rate 2, new screens 4, codec 1,
         // encoder 2, decoder 2, pacing 1), 6 switches, Disconnect.
-        assert_eq!(clickable.len(), 25);
+        assert_eq!(clickable.len(), 24);
         for (r, action) in clickable {
             let (x, y) = (r.left + r.width() / 2, r.top + r.height() / 2);
             assert!(panel_hit(&items, x, y) == Some(action), "control at {x},{y}");
