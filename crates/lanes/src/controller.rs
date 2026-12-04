@@ -913,6 +913,12 @@ impl Controller {
                     let confirm = self.host_check.lock().expect("lock").is_some();
                     self.client_state = ClientState::AwaitingApproval { to: label.clone(), code, confirm };
                 }
+                SessionUpdate::Connected { host, lanes: 0 } => {
+                    // Nothing to show (the other PC said why in a notice): don't look connected.
+                    self.disconnect();
+                    self.toast(Level::Error, format!("{host} has no screen to show right now"));
+                    return;
+                }
                 SessionUpdate::Connected { host, lanes } => {
                     self.client_state = ClientState::Connected { host: host.clone(), lanes, stats };
                     self.toast(Level::Success, format!("Connected to {host}"));
