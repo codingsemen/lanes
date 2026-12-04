@@ -345,11 +345,8 @@ impl LanesApp {
         self.session_card(ui);
 
         let peers = self.ctl.peers();
-        ui.horizontal(|ui| {
-            let n = peers.len();
-            ui.label(label(format!("Network — {n} PC{} found", if n == 1 { "" } else { "s" })));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(label("Looking all the time")));
-        });
+        let n = peers.len();
+        ui.label(label(format!("Network — {n} PC{} found", if n == 1 { "" } else { "s" })));
         ui.add_space(6.0);
         if let Some(e) = self.ctl.discovery_error().map(str::to_string) {
             notice_card(ui, WARNING, "Can't search the network", &e);
