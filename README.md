@@ -44,14 +44,6 @@ each other on your network and talk directly, encrypted, and nothing is uploaded
 anywhere but on your own machines. Lanes even updates itself from a paired machine instead of the
 internet.
 
-| | Lanes | KVM switch | Cloud remote desktop |
-|---|---|---|---|
-| Extra hardware | None | Switch and cables | None |
-| Both machines at once | Yes, side by side | No, you switch | Usually one window |
-| Account | None | None | Usually required |
-| Your screen travels through | Your network only | Cables | Often the vendor's servers |
-| Works away from home | No, local network only | No | Yes |
-
 ## Features
 
 - **Feels local:** 1–3 lanes at up to 60 fps (virtual screens run at 60 Hz) over QUIC, with
