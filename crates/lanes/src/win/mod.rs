@@ -4,6 +4,7 @@ pub mod camera;
 pub mod capture;
 pub mod decode;
 pub mod draw;
+pub mod encode;
 pub mod input;
 pub mod keyhook;
 pub mod render;

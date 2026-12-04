@@ -159,6 +159,8 @@ pub fn report(checks: Checks, out: &mut dyn FnMut(&str)) -> bool {
     }
     #[cfg(target_os = "macos")]
     frame_rate_check(platform.as_ref(), &mut say);
+    #[cfg(windows)]
+    frame_rate_check_windows(&mut say);
     if checks.input {
         // Centre of display 0, then read back where the pointer is.
         let mut inj = platform.input();
@@ -367,4 +369,47 @@ fn virtual_screen_rate(
     unsafe { CGWarpMouseCursorPosition(home) };
     let delivered = cap.delivered().unwrap_or(0);
     Ok((reported, delivered as f32 / secs))
+}
+
+/// How many frames per second this PC can really send: how fast the graphics card encodes at the
+/// largest display's size, and how often the displays refresh (capture gets no more).
+#[cfg(windows)]
+fn frame_rate_check_windows(say: &mut dyn FnMut(String)) {
+    use lanes_core::settings::{BASE_FPS, MAX_FPS};
+    let rects = crate::win::capture::display_rects();
+    let rates = crate::win::capture::refresh_rates();
+    for (i, hz) in rates.iter().enumerate() {
+        say(format!("frame rate: display {i} refreshes at {hz:.0} Hz"));
+    }
+    let (w, h) = rects
+        .iter()
+        .map(|r| (r.width() as u32 & !1, r.height() as u32 & !1))
+        .max_by_key(|(w, h)| w * h)
+        .unwrap_or((1920, 1080));
+    let encoder_fps = match crate::win::encode::speed(w, h) {
+        Ok((waiting_ms, background_fps)) => {
+            say(format!(
+                "frame rate: the graphics card encodes {w}x{h} in {waiting_ms:.1} ms a frame, {background_fps:.0} fps \
+                 in the background"
+            ));
+            background_fps
+        }
+        Err(e) => {
+            say(format!("frame rate: the graphics card can't encode here ({e:#}), openh264 sends up to {BASE_FPS}"));
+            0.0
+        }
+    };
+    let slowest = rates.iter().copied().filter(|&r| r > 0.0).fold(f32::MAX, f32::min);
+    let top = if encoder_fps >= 110.0 && slowest != f32::MAX && slowest >= 119.0 { MAX_FPS } else { BASE_FPS };
+    MEASURED_TOP_FPS.store(top, std::sync::atomic::Ordering::Relaxed);
+    say(format!(
+        "frame rate: this PC sends up to {top} fps{}",
+        if top == MAX_FPS {
+            " (one lane at 120, more lanes share the encoder)".to_string()
+        } else if encoder_fps < 110.0 {
+            format!(" (120 needs the encoder at 110 fps or more, it managed {encoder_fps:.0})")
+        } else {
+            " (120 needs every display at 120 Hz or more)".to_string()
+        }
+    ));
 }

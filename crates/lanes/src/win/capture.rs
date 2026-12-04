@@ -3,14 +3,17 @@
 use crate::win::input::WinInjector;
 use anyhow::{Context, Result, anyhow};
 use lanes_core::geometry::Rect;
-use lanes_engine::media::{BgraFrame, CaptureOptions, Capturer, HostPlatform, InputInjector};
+use lanes_engine::codec::{H264Encoder, VideoEncoder};
+use lanes_engine::media::{BgraFrame, CaptureOptions, Capturer, EncoderSpec, HostPlatform, InputInjector, NativeImage};
+use lanes_engine::{Codec, EncoderChoice};
+use std::sync::Arc;
 use std::time::Duration;
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
-    D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
-    ID3D11Texture2D,
+    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_READ,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
@@ -38,6 +41,43 @@ impl HostPlatform for WinPlatform {
     /// What this PC plays, for the viewer (WASAPI loopback of the default speakers).
     fn audio(&self) -> Result<Box<dyn lanes_engine::media::AudioSource>> {
         Ok(Box::new(crate::sound::mic::MicIn::loopback()?))
+    }
+
+    /// The graphics card's encoder unless software is asked for; if it can't do the codec,
+    /// H.264 there; if it can't start at all, openh264.
+    fn encoder(&self, spec: EncoderSpec) -> Result<Box<dyn VideoEncoder>> {
+        if spec.choice != EncoderChoice::Software {
+            match super::encode::MfEncoder::new(&spec) {
+                Ok(e) => return Ok(Box::new(e)),
+                Err(e) if spec.codec == Codec::Hevc => {
+                    lanes_core::logging::info(format!("HEVC on the graphics card: {e:#}, trying H.264"));
+                    match super::encode::MfEncoder::new(&EncoderSpec { codec: Codec::H264, ..spec }) {
+                        Ok(e) => return Ok(Box::new(e)),
+                        Err(e) => lanes_core::logging::info(format!("encoding on the graphics card: {e:#}")),
+                    }
+                }
+                Err(e) => lanes_core::logging::info(format!("encoding on the graphics card: {e:#}")),
+            }
+        }
+        Ok(Box::new(H264Encoder::new(spec.width, spec.height, spec.fps, spec.bitrate_kbps)?))
+    }
+}
+
+/// A desktop picture on the graphics card, for the encoder there. The capture's pool reuses it
+/// once nothing holds it any more.
+pub struct DesktopTexture {
+    pub texture: ID3D11Texture2D,
+}
+
+// SAFETY: the texture's device is multithread-protected; the capture writes a pooled texture
+// only while no one else holds it.
+unsafe impl Send for DesktopTexture {}
+unsafe impl Sync for DesktopTexture {}
+
+impl DesktopTexture {
+    pub fn device(&self) -> Result<ID3D11Device> {
+        // SAFETY: plain getter.
+        Ok(unsafe { self.texture.GetDevice()? })
     }
 }
 
@@ -81,6 +121,30 @@ fn outputs() -> Result<Vec<Output>> {
     }
 }
 
+/// Each display's refresh rate in Hz, numbered like `open_display` (0 where Windows says none).
+pub fn refresh_rates() -> Vec<f32> {
+    outputs()
+        .map(|v| {
+            v.into_iter()
+                .map(|o| {
+                    // SAFETY: plain getter; the duplication-free mode query needs no device.
+                    let mode = unsafe { o.output.GetDesc() }.ok().and_then(|d| current_mode(&d.DeviceName));
+                    mode.unwrap_or(0.0)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The refresh rate of a display's current mode (from its device name).
+fn current_mode(name: &[u16; 32]) -> Option<f32> {
+    use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
+    let mut mode = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
+    // SAFETY: a NUL-terminated device name and a sized DEVMODEW.
+    let ok = unsafe { EnumDisplaySettingsW(windows::core::PCWSTR(name.as_ptr()), ENUM_CURRENT_SETTINGS, &mut mode) };
+    (ok.as_bool() && mode.dmDisplayFrequency > 1).then_some(mode.dmDisplayFrequency as f32)
+}
+
 /// Display rectangles in virtual-screen pixels, numbered like `open_display`.
 pub fn display_rects() -> Vec<Rect> {
     outputs().map(|v| v.into_iter().map(|o| o.rect).collect()).unwrap_or_default()
@@ -93,6 +157,10 @@ pub struct DxgiCapturer {
     output: IDXGIOutput1,
     duplication: Option<IDXGIOutputDuplication>,
     staging: Option<ID3D11Texture2D>,
+    /// Textures handed out to an encoder on the graphics card (none while pixels are wanted).
+    pool: Vec<Arc<DesktopTexture>>,
+    /// Pixels for the encoder (openh264); otherwise textures.
+    cpu: bool,
     width: u32,
     height: u32,
     /// False until the first image after (re)starting duplication was delivered.
@@ -110,29 +178,40 @@ impl DxgiCapturer {
             .into_iter()
             .nth(index as usize)
             .ok_or_else(|| anyhow!("display {index} does not exist ({count} available)"))?;
-        let (mut device, mut context) = (None, None);
-        // SAFETY: out pointers are valid locals.
-        unsafe {
-            D3D11CreateDevice(
-                &o.adapter.cast::<IDXGIAdapter>()?,
-                D3D_DRIVER_TYPE_UNKNOWN,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut context),
-            )
+        let adapter = o.adapter.cast::<IDXGIAdapter>()?;
+        let create = |flags| {
+            let (mut device, mut context) = (None, None);
+            // SAFETY: out pointers are valid locals.
+            unsafe {
+                D3D11CreateDevice(
+                    &adapter,
+                    D3D_DRIVER_TYPE_UNKNOWN,
+                    HMODULE::default(),
+                    flags,
+                    None,
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    Some(&mut context),
+                )
+            }
+            .map(|()| (device, context))
+        };
+        // Video support for the encoder on the graphics card, where the driver has it.
+        let (device, context) = create(D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT)
+            .or_else(|_| create(D3D11_CREATE_DEVICE_BGRA_SUPPORT))
             .context("creating D3D11 device")?;
-        }
+        let device: ID3D11Device = device.context("no D3D11 device")?;
+        super::encode::protect(&device);
         let mut cap = Self {
             index,
-            device: device.context("no D3D11 device")?,
+            device,
             context: context.context("no D3D11 context")?,
             output: o.output,
             duplication: None,
             staging: None,
+            pool: Vec::new(),
+            cpu: true,
             width: o.rect.width() as u32,
             height: o.rect.height() as u32,
             delivered: false,
@@ -166,8 +245,36 @@ impl DxgiCapturer {
         // SAFETY: desc and out pointer are valid locals.
         unsafe { self.device.CreateTexture2D(&tex_desc, None, Some(&mut staging))? };
         self.staging = staging;
+        self.pool.clear(); // the size may have changed
         self.duplication = Some(dup);
         Ok(())
+    }
+
+    /// A pooled texture no one holds any more (or a new one; a few at most).
+    fn free_texture(&mut self) -> Result<Arc<DesktopTexture>> {
+        if let Some(t) = self.pool.iter().find(|t| Arc::strong_count(t) == 1) {
+            return Ok(t.clone());
+        }
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: self.width,
+            Height: self.height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: super::encode::DESKTOP_BIND,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut texture = None;
+        // SAFETY: desc and out pointer are valid locals.
+        unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut texture))? };
+        let t = Arc::new(DesktopTexture { texture: texture.context("no texture")? });
+        if self.pool.len() < 6 {
+            self.pool.push(t.clone());
+        }
+        Ok(t)
     }
 }
 
@@ -200,6 +307,19 @@ impl Capturer for DxgiCapturer {
                 return Ok(None); // only the mouse pointer changed
             }
             let texture: ID3D11Texture2D = resource.context("no desktop image")?.cast()?;
+            if !self.cpu {
+                // For the encoder on the graphics card: a copy there, no pixels.
+                let target = self.free_texture()?;
+                // SAFETY: both textures belong to self.device.
+                unsafe { self.context.CopyResource(&target.texture, &texture) };
+                self.delivered = true;
+                return Ok(Some(BgraFrame {
+                    width: self.width,
+                    height: self.height,
+                    data: Vec::new(),
+                    native: Some(NativeImage(target)),
+                }));
+            }
             let staging = self.staging.as_ref().context("no staging texture")?;
             // SAFETY: both textures belong to self.device; Map/Unmap are paired.
             unsafe {
@@ -221,5 +341,9 @@ impl Capturer for DxgiCapturer {
         // SAFETY: pairs with the successful AcquireNextFrame above.
         let _ = unsafe { dup.ReleaseFrame() };
         result
+    }
+
+    fn set_cpu_pixels(&mut self, needed: bool) {
+        self.cpu = needed;
     }
 }
