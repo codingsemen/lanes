@@ -142,7 +142,7 @@ pub fn landing(p: &Landing) -> String {
     let smartscreen = if mac_offer {
         r#"<p class="small">Downloaded in a browser, macOS says Lanes <b>“can't be opened”</b> because it isn't signed by an Apple developer account yet. Unzip it into Applications and run <code>xattr -dr com.apple.quarantine /Applications/Lanes.app</code> once, or use the Terminal line above.</p>"#
     } else if HOST_OS == Os::Windows {
-        r#"<p class="small">Windows says <b>“Windows protected your PC”</b>? Click <b>More info</b>, then <b>Run anyway</b>. Lanes isn't code-signed yet; the PowerShell line above avoids the warning.</p>"#
+        r#"<p class="small">Windows says <b>“Windows protected your PC”</b>? Click <b>More info</b>, then <b>Run anyway</b>. Lanes isn't code-signed yet. The PowerShell line above avoids the warning.</p>"#
     } else {
         r#"<p class="small">Make it executable (<code>chmod +x lanes</code>) and start it.</p>"#
     };
@@ -416,7 +416,7 @@ footer{margin-top:28px;color:var(--faint);font-size:12.5px;display:flex;gap:8px;
 <main><section class="lead">
 <p class="eyebrow">Download</p>
 <h1>Get Lanes from <span class="grad">%NAME%</span></h1>
-<p class="sub">Lanes puts your other PCs' screens on your monitors, up to three at once, straight over your network. Install it here and %NAME% shows up by itself.</p>
+<p class="sub">Lanes puts your other PCs' screens on your monitors, up to three at once, straight over your network. No account, no cloud. Install it here and %NAME% shows up by itself.</p>
 %NOTICE%
 %INSTALL%
 <p class="meta">%OS%%SIZE% · version %VERSION%</p>
