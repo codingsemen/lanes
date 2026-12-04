@@ -146,6 +146,55 @@ fn restore(slot: usize, display: CGDirectDisplayID) {
     logging::info(format!("virtual screen {}: {moved} of {} window(s) moved back", slot + 1, wanted.len()));
 }
 
+/// The app (process id) of the frontmost normal window at `p` (global coordinates), if any.
+pub fn owner_at(p: CGPoint) -> Option<i32> {
+    let option = CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
+    let list = CGWindowListCopyWindowInfo(option, kCGNullWindowID)?;
+    // Front to back: the first window holding the point is the one clicked.
+    for i in 0..list.count() {
+        // SAFETY: the list holds window dictionaries; keys and value types as documented.
+        let dict = unsafe { &*(list.value_at_index(i) as *const CFDictionary) };
+        let (layer, pid, bounds) =
+            unsafe { (number(dict, kCGWindowLayer), number(dict, kCGWindowOwnerPID), rect(dict, kCGWindowBounds)) };
+        let Some(bounds) = bounds else { continue };
+        if !contains(&bounds, p) {
+            continue;
+        }
+        // Menus, the Dock, the menu bar and panels above apps: not a window to switch to.
+        return if layer == Some(0) { pid.map(|p| p as i32) } else { None };
+    }
+    None
+}
+
+/// The process id of the app in front.
+pub fn front_pid() -> Option<i32> {
+    objc2_app_kit::NSWorkspace::sharedWorkspace().frontmostApplication().map(|a| a.processIdentifier())
+}
+
+pub fn app_name(pid: i32) -> String {
+    objc2_app_kit::NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+        .and_then(|a| a.localizedName())
+        .map_or_else(|| format!("process {pid}"), |n| n.to_string())
+}
+
+/// Brings an app to the front through Accessibility (works when the click didn't).
+pub fn bring_to_front(pid: i32) -> bool {
+    let frontmost = attr("AXFrontmost");
+    // SAFETY: an AX element made and released here; kCFBooleanTrue is a valid static.
+    unsafe {
+        let app = AXUIElementCreateApplication(pid);
+        if app.is_null() {
+            return false;
+        }
+        let yes = objc2_core_foundation::CFBoolean::new(true);
+        let ok =
+            AXUIElementSetAttributeValue(app, cf(&frontmost), (yes as *const objc2_core_foundation::CFBoolean).cast())
+                == 0;
+        CFRelease(app.cast_const());
+        ok
+    }
+}
+
 fn center(r: &CGRect) -> CGPoint {
     CGPoint { x: r.origin.x + r.size.width / 2.0, y: r.origin.y + r.size.height / 2.0 }
 }

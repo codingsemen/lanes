@@ -39,6 +39,8 @@ pub struct MacInjector {
     display_clicked: Option<usize>,
     /// Clicks on another display noted in the log so far.
     switches_noted: u32,
+    /// Clicks whose app Lanes brought to the front, noted in the log so far.
+    fronts_noted: u32,
 }
 
 // SAFETY: CGEventSource is an immutable CF object; CGEvent calls are thread-safe.
@@ -65,6 +67,7 @@ impl MacInjector {
             display_now: None,
             display_clicked: None,
             switches_noted: 0,
+            fronts_noted: 0,
             click_count: 1,
         }
     }
@@ -144,6 +147,39 @@ impl MacInjector {
             CGEvent::set_integer_value_field(Some(e), CGEventField::MouseEventButtonNumber, cg.0 as i64);
         }
         self.post(event);
+        if down && button == MouseButton::Left {
+            self.check_front(self.pos);
+        }
+    }
+
+    /// After a click on a window, its app should be in front (typing and ⌘C go there). Some
+    /// apps keep the front when a click comes from Lanes (seen with Citrix Viewer): then Lanes
+    /// brings the clicked app to the front itself.
+    fn check_front(&mut self, at: CGPoint) {
+        let Some(owner) = super::window_places::owner_at(at) else { return };
+        if owner as u32 == std::process::id() {
+            return;
+        }
+        let noted = self.fronts_noted < 50;
+        if noted {
+            self.fronts_noted += 1;
+        }
+        let _ = std::thread::Builder::new().name("click-front".into()).spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            let front = super::window_places::front_pid();
+            if front == Some(owner) {
+                return;
+            }
+            let ok = super::window_places::bring_to_front(owner);
+            if noted {
+                lanes_core::logging::info(format!(
+                    "input: a click on {}'s window left {} in front: {}",
+                    super::window_places::app_name(owner),
+                    front.map_or_else(|| "nothing".into(), super::window_places::app_name),
+                    if ok { "brought it to the front" } else { "couldn't bring it to the front" }
+                ));
+            }
+        });
     }
 
     /// A click on another display than the last: the window there should take the keyboard.
