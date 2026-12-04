@@ -44,6 +44,8 @@ pub struct HostConfig {
     pub pin_to_lan: bool,
     /// What this PC hands out to paired PCs that run an older Lanes (`update`).
     pub updates: Option<Arc<dyn crate::update::UpdateFiles>>,
+    /// The most frames per second sent (`HostSettings::top_fps`); may change while serving.
+    pub top_fps: Arc<std::sync::atomic::AtomicU32>,
 }
 
 /// Standby connections from other PCs, by their ID (see `net::ALPN_STANDBY`).
@@ -350,16 +352,19 @@ async fn session_on(
         old.close(1u32.into(), b"replaced by a new session");
     }
 
-    // Open every requested display.
+    // Open every requested display, at no more frames per second than this PC sends.
+    let top = cfg.top_fps.load(Ordering::Relaxed).clamp(1, MAX_FPS);
     let mut desktops = Vec::new();
     let mut infos = Vec::new();
-    for req in &hello.desktops {
+    let requests: Vec<DesktopRequest> =
+        hello.desktops.iter().map(|r| DesktopRequest { fps: r.fps.clamp(1, top), ..r.clone() }).collect();
+    for req in &requests {
         let p = platform.clone();
         let (display, options) = (
             req.source_display,
             CaptureOptions {
                 max_height: req.max_height,
-                fps: req.fps.clamp(1, MAX_FPS),
+                fps: req.fps,
                 show_cursor: req.show_cursor,
                 virtual_size: req.virtual_size,
                 place: req.place,
@@ -373,7 +378,7 @@ async fn session_on(
             let spec = EncoderSpec {
                 width,
                 height,
-                fps: r.fps.clamp(1, MAX_FPS),
+                fps: r.fps,
                 bitrate_kbps: r.bitrate_kbps,
                 codec: r.codec,
                 choice: r.encoder,
@@ -387,13 +392,7 @@ async fn session_on(
             Ok((cap, encoder)) => {
                 let (w, h) = encoder.size();
                 let codec = encoder.codec();
-                infos.push(DesktopInfo {
-                    desktop: req.desktop,
-                    width: w,
-                    height: h,
-                    fps: req.fps.clamp(1, MAX_FPS),
-                    codec,
-                });
+                infos.push(DesktopInfo { desktop: req.desktop, width: w, height: h, fps: req.fps, codec });
                 desktops.push((req.clone(), cap, encoder));
             }
             Err(e) => {
@@ -856,7 +855,7 @@ fn stream_loop(
     encoder: &mut dyn VideoEncoder,
     lane: &Lane,
 ) -> Result<()> {
-    let Lane { req, stream_tag, keyframe_wanted, stop, stats } = lane;
+    let Lane { req, stream_tag, keyframe_wanted, stop, .. } = lane;
     let stream_tag = *stream_tag;
     let (w, h) = capturer.size();
     let fps = req.fps.clamp(1, MAX_FPS);
@@ -868,15 +867,45 @@ fn stream_loop(
         encoder.name()
     ));
     let mut packetizer = Packetizer::new(req.desktop, DEFAULT_FEC_GROUP).with_stream(stream_tag);
+    let sent = Arc::new(Mutex::new(Sent::default()));
+    // An encoder that works on several frames at once: its frames go out from their own thread
+    // the moment each is done, while this loop already hands over the next one.
+    let failed = Arc::new(Mutex::new(None::<String>));
+    if let Some(finished) = encoder.finished() {
+        let (conn, sent, failed) = (conn.clone(), sent.clone(), failed.clone());
+        let mut packetizer = Packetizer::new(req.desktop, DEFAULT_FEC_GROUP).with_stream(stream_tag);
+        std::thread::Builder::new().name(format!("lanes-send-{}", req.desktop)).spawn(move || {
+            // Ends when the encoder goes (its sender with it) or the connection does.
+            for f in finished {
+                let problem = match f.unit {
+                    Ok(None) => continue,
+                    Ok(Some(unit)) => match send_unit(&conn, &mut packetizer, &unit) {
+                        Ok(true) => {
+                            sent.lock().unwrap_or_else(|e| e.into_inner()).add(unit.data.len(), f.took);
+                            continue;
+                        }
+                        Ok(false) => return,
+                        Err(e) => format!("{e:#}"),
+                    },
+                    Err(e) => e,
+                };
+                *failed.lock().unwrap_or_else(|e| e.into_inner()) = Some(problem);
+                return;
+            }
+        })?;
+    }
     let mut last = None;
     // Frames are encoded the moment they arrive; only a frame that comes sooner than the
     // requested rate allows waits (the capture is capped to that rate, so that's rare), and then
     // the newest one is taken after the wait.
     let min_gap = interval.mul_f32(0.85);
     let mut last_sent: Option<Instant> = None;
-    let (mut frames, mut bytes, mut window, mut encode_time) = (0u32, 0usize, Instant::now(), Duration::ZERO);
+    let mut window = Instant::now();
 
     while !stop.load(Ordering::Relaxed) && conn.close_reason().is_none() {
+        if let Some(e) = failed.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            anyhow::bail!(e);
+        }
         let captured = capturer.capture(interval)?;
         let force_key = keyframe_wanted.swap(false, Ordering::Relaxed);
         if let Some(f) = captured {
@@ -895,41 +924,79 @@ fn stream_loop(
 
         let started = Instant::now();
         let unit = encoder.encode(frame, force_key)?;
-        encode_time += started.elapsed();
-        let Some(unit) = unit else { continue };
-        let max = conn.max_datagram_size().context("peer does not accept datagrams")?;
-        for dg in packetizer.packetize(&unit.data, unit.keyframe, max)? {
-            if conn.send_datagram(Bytes::from(dg)).is_err() {
+        let took = started.elapsed();
+        if let Some(unit) = unit {
+            if !send_unit(conn, &mut packetizer, &unit)? {
                 return Ok(()); // connection gone
             }
+            sent.lock().unwrap_or_else(|e| e.into_inner()).add(unit.data.len(), took);
         }
-        frames += 1;
-        bytes += unit.data.len();
-        if window.elapsed() >= Duration::from_secs(3) {
-            let secs = window.elapsed().as_secs_f32();
-            let delivered = capturer.delivered();
-            let encode_us = encode_time.as_micros() as u32 / frames.max(1);
-            logging::info(format!(
-                "desktop {}: {:.0} fps ({} captured), {:.1} Mbit/s, encode {:.1} ms ({w}x{h})",
-                req.desktop,
-                frames as f32 / secs,
-                delivered.map_or("?".into(), |d| format!("{:.0}", d as f32 / secs)),
-                bytes as f32 * 8.0 / secs / 1e6,
-                encode_us as f32 / 1000.0
-            ));
-            let _ = stats.send(StreamStats {
-                desktop: req.desktop,
-                fps_x10: (frames as f32 * 10.0 / secs) as u32,
-                captured_fps_x10: delivered.map_or(0, |d| (d as f32 * 10.0 / secs) as u32),
-                encode_us,
-                width: w,
-                height: h,
-                encoder: encoder.name().to_string(),
-            });
-            (frames, bytes, window, encode_time) = (0, 0, Instant::now(), Duration::ZERO);
-        }
+        report(capturer, encoder, lane, &sent, &mut window, (w, h));
     }
     Ok(())
+}
+
+/// Frames sent since the last report.
+#[derive(Default)]
+struct Sent {
+    frames: u32,
+    bytes: usize,
+    encode_time: Duration,
+}
+
+impl Sent {
+    fn add(&mut self, bytes: usize, took: Duration) {
+        self.frames += 1;
+        self.bytes += bytes;
+        self.encode_time += took;
+    }
+}
+
+/// One frame as datagrams. False if the connection is gone.
+fn send_unit(conn: &quinn::Connection, packetizer: &mut Packetizer, unit: &crate::codec::EncodedUnit) -> Result<bool> {
+    let max = conn.max_datagram_size().context("peer does not accept datagrams")?;
+    for dg in packetizer.packetize(&unit.data, unit.keyframe, max)? {
+        if conn.send_datagram(Bytes::from(dg)).is_err() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Every 3 seconds: the lane's frame rate, bandwidth and encode time, to the log and the viewer.
+fn report(
+    capturer: &mut dyn Capturer,
+    encoder: &dyn VideoEncoder,
+    lane: &Lane,
+    sent: &Mutex<Sent>,
+    window: &mut Instant,
+    (w, h): (u32, u32),
+) {
+    if window.elapsed() < Duration::from_secs(3) {
+        return;
+    }
+    let secs = window.elapsed().as_secs_f32();
+    let Sent { frames, bytes, encode_time } = std::mem::take(&mut *sent.lock().unwrap_or_else(|e| e.into_inner()));
+    *window = Instant::now();
+    let delivered = capturer.delivered();
+    let encode_us = encode_time.as_micros() as u32 / frames.max(1);
+    let desktop = lane.req.desktop;
+    logging::info(format!(
+        "desktop {desktop}: {:.0} fps ({} captured), {:.1} Mbit/s, encode {:.1} ms ({w}x{h})",
+        frames as f32 / secs,
+        delivered.map_or("?".into(), |d| format!("{:.0}", d as f32 / secs)),
+        bytes as f32 * 8.0 / secs / 1e6,
+        encode_us as f32 / 1000.0
+    ));
+    let _ = lane.stats.send(StreamStats {
+        desktop,
+        fps_x10: (frames as f32 * 10.0 / secs) as u32,
+        captured_fps_x10: delivered.map_or(0, |d| (d as f32 * 10.0 / secs) as u32),
+        encode_us,
+        width: w,
+        height: h,
+        encoder: encoder.name().to_string(),
+    });
 }
 
 #[cfg(test)]

@@ -2,12 +2,15 @@
 //! openh264 needs tens at 2560×1440, and the CPU stays free.
 //!
 //! Low-latency rate control, no frame reordering, constrained baseline (openh264 on the other PC
-//! decodes it). Each frame is encoded and collected synchronously: `encode` hands the frame over
-//! and waits for its output (`complete_frames`), so the host loop keeps its simple shape.
+//! decodes it). While streaming, frames finish in the background: `encode` hands a frame over
+//! and returns, and each finished frame goes out through `finished` the moment it's done, so the
+//! next frame doesn't wait for the last one. Without `finished` (the checks), `encode` waits for
+//! each frame's output itself.
 
 use super::capture::MacPixelBuffer;
 use anyhow::{Result, anyhow, bail, ensure};
 use lanes_engine::Codec;
+use lanes_engine::codec::Finished;
 use lanes_engine::codec::{EncodedUnit, VideoEncoder};
 use lanes_engine::media::BgraFrame;
 use objc2_core_foundation::{CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType};
@@ -34,13 +37,24 @@ use objc2_video_toolbox::{
 };
 use std::ffi::c_void;
 use std::ptr::{NonNull, null_mut};
-use std::sync::Mutex;
+use std::sync::mpsc;
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+/// Frames in the media engine at once while streaming. More would only add delay.
+const IN_FLIGHT: usize = 2;
 
 /// What the output callback leaves for `encode`.
 #[derive(Default)]
 struct Slot {
     hevc: bool,
+    /// Waiting for its own output: where it's left.
     result: Mutex<Option<Result<Option<EncodedUnit>, String>>>,
+    /// Finishing in the background: where each frame goes.
+    finished: Mutex<Option<mpsc::Sender<Finished>>>,
+    /// Frames handed over and not yet finished.
+    in_flight: Mutex<usize>,
+    done: Condvar,
 }
 
 pub struct VtEncoder {
@@ -52,6 +66,8 @@ pub struct VtEncoder {
     fps: i32,
     frame: i64,
     codec: Codec,
+    /// Frames finish in the background (`finished` was asked for).
+    background: bool,
 }
 
 // SAFETY: the session is only used from the thread that owns the encoder; VideoToolbox sessions
@@ -156,7 +172,7 @@ impl VtEncoder {
             let _ = set(kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, yes.as_ref());
             session.prepare_to_encode_frames();
         }
-        Ok(Self { session, slot, width, height, fps: fps.max(1) as i32, frame: 0, codec })
+        Ok(Self { session, slot, width, height, fps: fps.max(1) as i32, frame: 0, codec, background: false })
     }
 
     /// A pixel buffer from the session's pool with `frame` copied in (cropped to the encoder size).
@@ -188,6 +204,50 @@ impl VtEncoder {
     }
 }
 
+/// How fast VideoToolbox encodes `w`×`h` here: milliseconds per frame when waiting for each, and
+/// frames per second when they finish in the background. From the GPU, like while streaming (the
+/// pictures are made once up front).
+pub fn speed(w: u32, h: u32) -> Result<(f32, f32)> {
+    use lanes_engine::media::{Capturer, NativeImage, SyntheticCapturer};
+    let mut cap = SyntheticCapturer::new(w, h);
+    let maker = VtEncoder::new(w, h, 120, 40_000, Codec::H264)?;
+    let mut frames = Vec::new();
+    for _ in 0..8 {
+        let f = cap.capture(Duration::ZERO)?.ok_or_else(|| anyhow!("no test picture"))?;
+        let pb = maker.pixel_buffer(&f)?;
+        frames.push(BgraFrame {
+            width: w,
+            height: h,
+            data: Vec::new(),
+            native: Some(NativeImage(std::sync::Arc::new(MacPixelBuffer(pb)))),
+        });
+    }
+    // Waiting for each frame.
+    let mut enc = VtEncoder::new(w, h, 120, 40_000, Codec::H264)?;
+    enc.encode(&frames[0], true)?; // the first frame also sets it up
+    let n = 60;
+    let started = Instant::now();
+    for i in 0..n {
+        enc.encode(&frames[i % frames.len()], false)?;
+    }
+    let waiting_ms = started.elapsed().as_secs_f32() * 1000.0 / n as f32;
+    // In the background.
+    let mut enc = VtEncoder::new(w, h, 120, 40_000, Codec::H264)?;
+    let finished = enc.finished().expect("VideoToolbox works in the background");
+    enc.encode(&frames[0], true)?;
+    finished.recv_timeout(Duration::from_secs(2)).map_err(|_| anyhow!("no first frame"))?;
+    let n = 120;
+    let started = Instant::now();
+    let collector =
+        std::thread::spawn(move || (0..n).filter(|_| finished.recv_timeout(Duration::from_secs(2)).is_ok()).count());
+    for i in 0..n {
+        enc.encode(&frames[i % frames.len()], false)?;
+    }
+    let got = collector.join().map_err(|_| anyhow!("collector failed"))?;
+    let fps = got as f32 / started.elapsed().as_secs_f32();
+    Ok((waiting_ms, fps))
+}
+
 impl VideoEncoder for VtEncoder {
     fn size(&self) -> (u32, u32) {
         (self.width, self.height)
@@ -203,6 +263,13 @@ impl VideoEncoder for VtEncoder {
 
     fn codec(&self) -> Codec {
         self.codec
+    }
+
+    fn finished(&mut self) -> Option<mpsc::Receiver<Finished>> {
+        let (tx, rx) = mpsc::channel();
+        *self.slot.finished.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+        self.background = true;
+        Some(rx)
     }
 
     fn encode(&mut self, frame: &BgraFrame, force_keyframe: bool) -> Result<Option<EncodedUnit>> {
@@ -227,17 +294,43 @@ impl VideoEncoder for VtEncoder {
                 &[CFBoolean::new(true).as_ref()],
             )
         });
-        // SAFETY: valid session and buffer; the output arrives in the slot by complete_frames.
+        if self.background {
+            // Wait while the media engine already has its fill (the capture keeps the newest
+            // picture meanwhile).
+            let until = Instant::now() + Duration::from_secs(2);
+            let mut n = self.slot.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            while *n >= IN_FLIGHT {
+                let left = until.saturating_duration_since(Instant::now());
+                ensure!(!left.is_zero(), "VideoToolbox stopped finishing frames");
+                n = self.slot.done.wait_timeout(n, left).unwrap_or_else(|e| e.into_inner()).0;
+            }
+            *n += 1;
+        }
+        // When it was handed over, for the encode time (the callback takes it back).
+        let handed: *mut c_void =
+            if self.background { Box::into_raw(Box::new(Instant::now())).cast() } else { null_mut() };
+        // SAFETY: valid session and buffer. In the background the callback takes `handed` back;
+        // otherwise the output arrives in the slot by complete_frames.
         unsafe {
             let status = self.session.encode_frame(
                 &pb,
                 pts,
                 duration,
                 options.as_deref().map(|d| d.as_opaque()),
-                null_mut(),
+                handed,
                 null_mut(),
             );
-            ensure!(status == 0, "VideoToolbox encode (error {status})");
+            if status != 0 {
+                if self.background {
+                    // The callback won't come for this frame.
+                    drop(Box::from_raw(handed.cast::<Instant>()));
+                    *self.slot.in_flight.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+                }
+                bail!("VideoToolbox encode (error {status})");
+            }
+            if self.background {
+                return Ok(None);
+            }
             let status = self.session.complete_frames(pts);
             ensure!(status == 0, "VideoToolbox complete (error {status})");
         }
@@ -255,10 +348,11 @@ impl Drop for VtEncoder {
     }
 }
 
-/// VideoToolbox's output callback: converts the sample to Annex B into the slot.
+/// VideoToolbox's output callback: converts the sample to Annex B, into the slot or out through
+/// `finished`.
 unsafe extern "C-unwind" fn on_output(
     refcon: *mut c_void,
-    _frame_refcon: *mut c_void,
+    frame_refcon: *mut c_void,
     status: i32,
     flags: VTEncodeInfoFlags,
     sample: *mut CMSampleBuffer,
@@ -273,7 +367,19 @@ unsafe extern "C-unwind" fn on_output(
         // SAFETY: a valid sample buffer for the duration of the callback.
         unsafe { annex_b(&*sample, slot.hevc) }.map(Some)
     };
-    *slot.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+    if frame_refcon.is_null() {
+        *slot.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+        return;
+    }
+    // SAFETY: a background frame's refcon is the Box<Instant> `encode` leaked for it.
+    let took = unsafe { Box::from_raw(frame_refcon.cast::<Instant>()) }.elapsed();
+    if let Some(tx) = slot.finished.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        let _ = tx.send(Finished { unit: result, took });
+    }
+    let mut n = slot.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+    *n = n.saturating_sub(1);
+    drop(n);
+    slot.done.notify_one();
 }
 
 const START: [u8; 4] = [0, 0, 0, 1];
@@ -392,6 +498,32 @@ mod tests {
             }
         }
         assert!(decoded >= 5, "decoded {decoded} of 6");
+    }
+
+    /// In the background, every frame comes out through `finished`, in order, and decodes.
+    #[test]
+    fn background_frames_come_out_in_order() {
+        let (w, h) = (640, 360);
+        let mut cap = SyntheticCapturer::new(w, h);
+        let mut enc = VtEncoder::new(w, h, 60, 8000, Codec::H264).expect("VideoToolbox encoder");
+        let finished = enc.finished().expect("VideoToolbox works in the background");
+        for i in 0..12 {
+            let f = cap.capture(Duration::ZERO).unwrap().unwrap();
+            assert!(enc.encode(&f, i == 0).unwrap().is_none(), "the output comes through finished");
+        }
+        let mut dec = H264Decoder::new().unwrap();
+        let mut decoded = 0;
+        while let Ok(f) = finished.recv_timeout(Duration::from_secs(2)) {
+            if let Some(unit) = f.unit.unwrap()
+                && dec.decode(&unit.data).unwrap().is_some()
+            {
+                decoded += 1;
+            }
+            if decoded == 12 {
+                break;
+            }
+        }
+        assert!(decoded >= 10, "decoded {decoded} of 12");
     }
 
     /// HEVC keyframes start with the VPS, SPS and PPS (what a decoder on the PC needs first).

@@ -111,11 +111,12 @@ pub enum Pacing {
 
 /// Picture heights offered for `HostPrefs::max_height` (0 = full size).
 pub const RESOLUTIONS: [u32; 4] = [0, 1440, 1080, 720];
-/// The highest frame rate Lanes asks for and sends. A Mac's virtual screens refresh at 60 Hz, so
-/// more would only repeat pictures. Faster screens are on the roadmap.
-pub const MAX_FPS: u32 = 60;
-/// Frame rates offered for `HostPrefs::fps`.
-pub const FRAME_RATES: [u32; 2] = [30, MAX_FPS];
+/// The most a PC sends until "Check this PC" measured it can send more (`HostSettings::top_fps`).
+pub const BASE_FPS: u32 = 60;
+/// The most Lanes asks for and sends, from a PC that measured it can.
+pub const MAX_FPS: u32 = 120;
+/// Frame rates offered, each only up to what the PC being viewed can send.
+pub const FRAME_RATES: [u32; 3] = [30, BASE_FPS, MAX_FPS];
 
 /// Finding other PCs beyond broadcasts.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -181,6 +182,8 @@ pub struct HostSettings {
     pub port: u16,
     /// Shown to other PCs. Empty = computer name.
     pub name: String,
+    /// The most frames per second this PC sends: `BASE_FPS` until "Check this PC" measured more.
+    pub top_fps: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -238,7 +241,7 @@ impl Default for DesktopProfile {
 
 impl Default for HostSettings {
     fn default() -> Self {
-        Self { enabled: true, port: DEFAULT_PORT, name: String::new() }
+        Self { enabled: true, port: DEFAULT_PORT, name: String::new(), top_fps: BASE_FPS }
     }
 }
 
@@ -379,8 +382,6 @@ impl Settings {
 
         for (i, d) in self.desktops.iter_mut().enumerate() {
             let label = format!("desktop {}", i + 1);
-            // Earlier builds offered up to 120 fps: quietly the most there is now.
-            d.fps = d.fps.min(MAX_FPS);
             clamp_field(&mut d.fps, 5, MAX_FPS, &label, "fps", &mut warnings);
             clamp_field(&mut d.bitrate_kbps, 1_000, 500_000, &label, "bitrate_kbps", &mut warnings);
             if d.name.trim().is_empty() {
@@ -388,6 +389,7 @@ impl Settings {
             }
         }
 
+        self.host.top_fps = self.host.top_fps.clamp(BASE_FPS, MAX_FPS);
         if self.host.port < 1024 {
             warnings.push(format!("host port {} reserved, using {DEFAULT_PORT}", self.host.port));
             self.host.port = DEFAULT_PORT;
@@ -506,7 +508,7 @@ mod tests {
         assert_eq!(s.lanes_for(None), 2);
         assert!(!s.hosts.contains_key("plain"), "entries without a choice aren't kept");
         assert_eq!(s.hosts["wild"], HostPrefs { lanes: Some(3), max_height: 4320, fps: Some(5), ..Default::default() });
-        assert_eq!(s.hosts["mac"].fps, Some(MAX_FPS), "120 fps from earlier builds becomes the most there is");
+        assert_eq!(s.hosts["mac"].fps, Some(120), "120 fps stays (the PC being viewed sends what it can)");
         assert!(!s.client.show_host_cursor, "the other PC's pointer is hidden by default");
     }
 }

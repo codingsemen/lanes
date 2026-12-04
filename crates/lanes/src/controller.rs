@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use lanes_core::geometry;
 use lanes_core::logging;
 use lanes_core::settings::{
-    CodecPref, DISCOVERY_PORT, DecoderPref, EncoderPref, HostPrefs, Pacing, Settings, VirtualScreens,
+    BASE_FPS, CodecPref, DISCOVERY_PORT, DecoderPref, EncoderPref, HostPrefs, Pacing, Settings, VirtualScreens,
 };
 use lanes_core::store::{SettingsStore, data_dir, migrate_legacy_data_dir};
 use lanes_engine::client::{self, ClientConfig, Ended};
@@ -201,6 +201,16 @@ pub struct PeerView {
     pub version: String,
     /// "windows", "macos", … (empty if its Lanes is older).
     pub os: String,
+    /// The most frames per second it sends.
+    pub top_fps: u32,
+}
+
+/// The most frames per second the PC being viewed sends (for the lane windows' menu).
+static VIEWED_TOP_FPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(BASE_FPS);
+
+#[cfg_attr(not(windows), allow(dead_code))] // the Mac's lane windows have no menu yet
+pub fn viewed_top_fps() -> u32 {
+    VIEWED_TOP_FPS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// A new PC's code and where its user's answer goes.
@@ -251,6 +261,8 @@ pub struct Controller {
 
     peers: PeerTable,
     announce: watch::Sender<Announcement>,
+    /// The most frames per second this PC sends, shared with the running host.
+    top_fps: Arc<std::sync::atomic::AtomicU32>,
     discovery_stop: watch::Sender<bool>,
     discovery_error: Option<String>,
 
@@ -352,8 +364,13 @@ impl Controller {
         let (host_events_tx, host_events_rx) = mpsc::unbounded_channel();
 
         let name = settings.display_name(&opts.machine_name);
-        let (announce, announce_rx) =
-            watch::channel(Announcement { name, port: settings.host.port, sharing: settings.host.enabled });
+        let (announce, announce_rx) = watch::channel(Announcement {
+            name,
+            port: settings.host.port,
+            sharing: settings.host.enabled,
+            top_fps: settings.host.top_fps,
+        });
+        let top_fps = Arc::new(std::sync::atomic::AtomicU32::new(settings.host.top_fps));
         let (direct_tx, direct_rx) = watch::channel(direct_addresses(&settings));
         let (discovery_stop, stop_rx) = watch::channel(false);
         let peers: PeerTable = Arc::default();
@@ -408,6 +425,7 @@ impl Controller {
             wake,
             peers,
             announce,
+            top_fps,
             discovery_stop,
             discovery_error,
             host: None,
@@ -476,6 +494,7 @@ impl Controller {
                 sharing: p.sharing,
                 version: p.version,
                 os: p.os,
+                top_fps: p.top_fps,
             })
             .collect()
     }
@@ -583,6 +602,7 @@ impl Controller {
     fn applied(&mut self, old: &Settings) {
         let direct = direct_addresses(&self.settings);
         self.direct_tx.send_if_modified(|d| std::mem::replace(d, direct.clone()) != direct);
+        self.top_fps.store(self.settings.host.top_fps, std::sync::atomic::Ordering::Relaxed);
         self.apply_host();
         self.apply_page();
         self.announce.send_if_modified(|a| {
@@ -590,6 +610,7 @@ impl Controller {
                 name: self.settings.display_name(&self.machine),
                 port: self.settings.host.port,
                 sharing: self.settings.host.enabled,
+                top_fps: self.settings.host.top_fps,
             };
             let changed = *a != next;
             *a = next;
@@ -680,6 +701,8 @@ impl Controller {
         ));
         // Windows shortcuts are turned into the Mac's only when the other PC is a Mac.
         self.client_mac = expected.is_some_and(|fp| self.peers().iter().any(|p| p.id == fp && p.os == "macos"));
+        let top = expected.and_then(|fp| self.peers().into_iter().find(|p| p.id == fp)).map_or(BASE_FPS, |p| p.top_fps);
+        VIEWED_TOP_FPS.store(top, std::sync::atomic::Ordering::Relaxed);
         crate::keys::set_windows_shortcuts(self.client_mac && self.settings.client.windows_shortcuts);
         self.client = Some(self.opts_viewer.start(self.rt.handle(), &self.settings, cfg, self.wake.clone()));
         self.client_state = ClientState::Connecting { to: label.clone() };
@@ -1042,6 +1065,7 @@ impl Controller {
                 standby_out: Some(self.standby_out.clone()),
                 pin_to_lan: self.pin_to_lan,
                 updates: Some(Arc::new(LocalUpdates)),
+                top_fps: self.top_fps.clone(),
             };
             let (stop, stop_rx) = watch::channel(false);
             let (ready_tx, ready_rx) = oneshot::channel();
@@ -1327,6 +1351,7 @@ pub fn test_pattern_platform() -> Arc<dyn HostPlatform> {
         camera_seen: None,
         camera_used: None,
         clipboard: None,
+        background_encoder: false,
     })
 }
 

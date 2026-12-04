@@ -7,6 +7,14 @@ use std::time::{Duration, Instant};
 
 const VERSION: &str = crate::cli::VERSION;
 
+/// The most frames per second the last check measured this PC can send (0: not measured).
+static MEASURED_TOP_FPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// What the last check measured (once): the window saves it as `HostSettings::top_fps`.
+pub fn take_measured_top_fps() -> Option<u32> {
+    Some(MEASURED_TOP_FPS.swap(0, std::sync::atomic::Ordering::Relaxed)).filter(|&f| f > 0)
+}
+
 /// What to check besides the basics.
 #[derive(Debug, Clone, Copy)]
 pub struct Checks {
@@ -149,6 +157,8 @@ pub fn report(checks: Checks, out: &mut dyn FnMut(&str)) -> bool {
         ));
         captured += 1;
     }
+    #[cfg(target_os = "macos")]
+    frame_rate_check(platform.as_ref(), &mut say);
     if checks.input {
         // Centre of display 0, then read back where the pointer is.
         let mut inj = platform.input();
@@ -246,4 +256,115 @@ fn network_check(say: &mut dyn FnMut(String)) {
             ));
         }
     }
+}
+
+/// How many frames per second this Mac can really send: how fast the encoder is, and what a
+/// virtual screen at 60 and at 120 Hz delivers while the pointer moves across it.
+#[cfg(target_os = "macos")]
+fn frame_rate_check(platform: &dyn lanes_engine::media::HostPlatform, say: &mut dyn FnMut(String)) {
+    use crate::mac::screens;
+    use lanes_core::settings::{BASE_FPS, MAX_FPS};
+    let mut encoder_fps = 0.0;
+    let mut screen_fps = 0.0;
+    match crate::mac::encode::speed(2560, 1440) {
+        Ok((waiting_ms, background_fps)) => {
+            encoder_fps = background_fps;
+            say(format!(
+                "frame rate: VideoToolbox at 2560x1440 takes {waiting_ms:.1} ms a frame (up to {:.0} fps waiting \
+             for each), {background_fps:.0} fps in the background",
+                1000.0 / waiting_ms.max(0.1)
+            ))
+        }
+        Err(e) => say(format!("frame rate: encoder check failed: {e:#}")),
+    }
+    let before = screens::sizes();
+    for hz in [60, 120] {
+        match virtual_screen_rate(platform, hz) {
+            Ok((reported, fps)) => {
+                if hz == 120 {
+                    screen_fps = fps;
+                }
+                say(format!(
+                    "frame rate: virtual screen asked for {hz} Hz: {}, capture delivered {fps:.0} fps while the pointer moved",
+                    reported.map_or("macOS reports no rate".into(), |r| format!("macOS reports {r:.0} Hz"))
+                ))
+            }
+            Err(e) => say(format!("frame rate: virtual screen at {hz} Hz: {e:#}")),
+        }
+    }
+    // Leave the virtual screens as they were.
+    match before.first() {
+        Some(&size) => {
+            let _ = screens::ensure(0, size, 60);
+        }
+        None => {
+            screens::remove_all();
+        }
+    }
+    // 120 only with room to spare on both: a lane that can't keep it up stutters.
+    let top = if encoder_fps >= 110.0 && screen_fps >= 100.0 { MAX_FPS } else { BASE_FPS };
+    MEASURED_TOP_FPS.store(top, std::sync::atomic::Ordering::Relaxed);
+    say(format!(
+        "frame rate: this Mac sends up to {top} fps{}",
+        if top == MAX_FPS {
+            " (one lane at 120, more lanes share the encoder)".to_string()
+        } else if encoder_fps < 110.0 {
+            format!(" (120 needs the encoder at 110 fps or more, it managed {encoder_fps:.0})")
+        } else {
+            format!(" (120 needs a 120 Hz virtual screen to deliver 100 fps or more, it gave {screen_fps:.0})")
+        }
+    ));
+}
+
+/// Virtual screen 1 at `hz`: the rate macOS reports for it, and the frames per second capture
+/// delivers while the pointer moves across it for two seconds (then the pointer goes back).
+#[cfg(target_os = "macos")]
+fn virtual_screen_rate(
+    platform: &dyn lanes_engine::media::HostPlatform,
+    hz: u32,
+) -> anyhow::Result<(Option<f64>, f32)> {
+    use crate::mac::screens;
+    use objc2_core_foundation::CGPoint;
+    use objc2_core_graphics::CGEvent;
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGWarpMouseCursorPosition(point: CGPoint) -> i32;
+    }
+    let size = screens::sizes().first().copied().unwrap_or((1920, 1080));
+    let options = lanes_engine::media::CaptureOptions {
+        fps: hz,
+        show_cursor: true,
+        virtual_size: Some(size),
+        ..Default::default()
+    };
+    let mut cap = platform.open_display(lanes_engine::VIRTUAL_SCREEN, options)?;
+    let id = screens::id(0).ok_or_else(|| anyhow::anyhow!("no virtual screen"))?;
+    let reported = screens::refresh_rate(id);
+    let rect = crate::mac::capture::displays()
+        .into_iter()
+        .find(|(d, _)| *d == id)
+        .map(|(_, r)| r)
+        .ok_or_else(|| anyhow::anyhow!("the virtual screen isn't listed"))?;
+    let home = CGEvent::location(CGEvent::new(None).as_deref());
+    std::thread::sleep(Duration::from_millis(300)); // let it settle
+    while cap.capture(Duration::ZERO)?.is_some() {}
+    let _ = cap.delivered();
+    let started = Instant::now();
+    let mut step = 0u32;
+    while started.elapsed() < Duration::from_secs(2) {
+        // Back and forth along the middle, 500 moves a second (faster than any refresh).
+        let t = (step % 400) as f64 / 400.0;
+        let x = rect.origin.x + rect.size.width * (0.1 + 0.8 * (1.0 - (2.0 * t - 1.0).abs()));
+        let y = rect.origin.y + rect.size.height / 2.0;
+        // SAFETY: plain value argument.
+        unsafe { CGWarpMouseCursorPosition(CGPoint::new(x, y)) };
+        step += 1;
+        std::thread::sleep(Duration::from_millis(2));
+        let _ = cap.capture(Duration::ZERO)?;
+    }
+    let secs = started.elapsed().as_secs_f32();
+    // SAFETY: plain value argument.
+    unsafe { CGWarpMouseCursorPosition(home) };
+    let delivered = cap.delivered().unwrap_or(0);
+    Ok((reported, delivered as f32 / secs))
 }

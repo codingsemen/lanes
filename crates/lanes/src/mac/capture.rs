@@ -57,7 +57,8 @@ impl HostPlatform for MacPlatform {
             ids[..n as usize].iter().copied().filter(|d| !virtual_ids.contains(d)).collect()
         };
         let id = if let Some(slot) = index.checked_sub(lanes_engine::VIRTUAL_SCREEN) {
-            let id = screens::ensure(slot as usize, options.virtual_size.unwrap_or((1920, 1080)))?;
+            let size = options.virtual_size.unwrap_or((1920, 1080));
+            let id = screens::ensure(slot as usize, size, screens::hz_for(options.fps))?;
             if options.mirror_own
                 && let Err(e) = screens::mirror_own_onto(id, &own())
             {
@@ -69,7 +70,7 @@ impl HostPlatform for MacPlatform {
             if let Some(size) = options.virtual_size {
                 let physical = displays().len() - screens::ids().len();
                 if let Some(slot) = (index as usize).checked_sub(physical) {
-                    screens::ensure(slot, size)?;
+                    screens::ensure(slot, size, screens::hz_for(options.fps))?;
                 }
             }
             displays().get(index as usize).map(|(id, _)| *id)
@@ -448,7 +449,8 @@ impl SckCapturer {
             config.setPixelFormat(kCVPixelFormatType_32BGRA);
             config.setShowsCursor(options.show_cursor);
             config.setMinimumFrameInterval(CMTime::new(1, options.fps.clamp(1, 240) as i32));
-            config.setQueueDepth(5);
+            // Room for the frames the encoder still holds (two in flight, the last one sent).
+            config.setQueueDepth(8);
             let stream = SCStream::initWithFilter_configuration_delegate(
                 SCStream::alloc(),
                 &filter,

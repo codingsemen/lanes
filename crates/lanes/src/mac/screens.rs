@@ -24,6 +24,13 @@ struct Screen {
     display: Retained<AnyObject>,
     id: CGDirectDisplayID,
     size: (u32, u32),
+    /// Refresh rate asked for (60 or 120).
+    hz: u32,
+}
+
+/// The refresh rate for a lane at `fps` frames per second.
+pub fn hz_for(fps: u32) -> u32 {
+    if fps > 60 { 120 } else { 60 }
 }
 
 struct Screens {
@@ -49,6 +56,27 @@ unsafe extern "C" {
     fn CGConfigureDisplayMirrorOfDisplay(config: *mut std::ffi::c_void, display: u32, master: u32) -> i32;
     fn CGCompleteDisplayConfiguration(config: *mut std::ffi::c_void, option: u32) -> i32;
     fn CGCancelDisplayConfiguration(config: *mut std::ffi::c_void) -> i32;
+    fn CGDisplayCopyDisplayMode(display: u32) -> *mut std::ffi::c_void;
+    fn CGDisplayModeGetRefreshRate(mode: *mut std::ffi::c_void) -> f64;
+    fn CGDisplayModeRelease(mode: *mut std::ffi::c_void);
+}
+
+/// The refresh rate macOS reports for a display's current mode (None if it reports none).
+pub fn refresh_rate(id: CGDirectDisplayID) -> Option<f64> {
+    // SAFETY: the mode is checked for null and released after use.
+    unsafe {
+        let mode = CGDisplayCopyDisplayMode(id);
+        if mode.is_null() {
+            return None;
+        }
+        let hz = CGDisplayModeGetRefreshRate(mode);
+        CGDisplayModeRelease(mode);
+        (hz > 0.0).then_some(hz)
+    }
+}
+
+fn reported(id: CGDirectDisplayID) -> String {
+    refresh_rate(id).map_or("no rate reported".into(), |hz| format!("macOS reports {hz:.0} Hz"))
 }
 
 /// Until Lanes quits (or the user logs out); the virtual screens go with Lanes anyway.
@@ -184,9 +212,10 @@ pub fn sizes() -> Vec<(u32, u32)> {
     SCREENS.lock().expect("lock").slots.iter().flatten().map(|s| s.size).collect()
 }
 
-/// Makes sure slot `slot` (0-based) is a screen of `size` pixels, along with every slot before
-/// it (new ones get the same size). Returns once macOS lists it among the active displays.
-pub fn ensure(slot: usize, size: (u32, u32)) -> Result<CGDirectDisplayID> {
+/// Makes sure slot `slot` (0-based) is a screen of `size` pixels at `hz` (60 or 120), along with
+/// every slot before it (new ones get the same size, at 60 Hz). A screen macOS won't run at
+/// 120 Hz runs at 60. Returns once macOS lists it among the active displays.
+pub fn ensure(slot: usize, size: (u32, u32), hz: u32) -> Result<CGDirectDisplayID> {
     if slot >= MAX {
         bail!("Lanes makes at most {MAX} virtual screens");
     }
@@ -199,23 +228,38 @@ pub fn ensure(slot: usize, size: (u32, u32)) -> Result<CGDirectDisplayID> {
     let mut changed = Vec::new();
     let mut added = Vec::new();
     for (i, entry) in screens.slots.iter_mut().enumerate().take(slot + 1) {
-        match entry {
-            Some(s) if s.size == (w, h) || i != slot => {}
-            Some(s) if apply(&s.display, w, h) => {
-                lanes_core::logging::info(format!("virtual screen {}: now {w}x{h}", i + 1));
-                s.size = (w, h);
-                changed.push(s.id);
-            }
-            existing => {
-                // New, or the size doesn't fit the old one's limits: make it again.
-                existing.take();
-                let s = create(i, w, h, &queue)?;
-                lanes_core::logging::info(format!("virtual screen {} added: {w}x{h} (display {})", i + 1, s.id));
-                changed.push(s.id);
-                added.push((i, s.id));
-                *existing = Some(s);
-            }
+        let hz = if i == slot { hz } else { 60 };
+        // Reshaped in place where macOS takes the new mode.
+        let reshaped = match entry {
+            Some(s) if (s.size == (w, h) && s.hz == hz) || i != slot => continue,
+            Some(s) => apply_or_60(&s.display, w, h, hz).map(|got| {
+                (s.size, s.hz) = ((w, h), got);
+                lanes_core::logging::info(format!(
+                    "virtual screen {}: now {w}x{h} at {got} Hz ({})",
+                    i + 1,
+                    reported(s.id)
+                ));
+                s.id
+            }),
+            None => None,
+        };
+        if let Some(id) = reshaped {
+            changed.push(id);
+            continue;
         }
+        // New, or the size doesn't fit the old one's limits: make it again.
+        entry.take();
+        let s = create(i, w, h, hz, &queue)?;
+        lanes_core::logging::info(format!(
+            "virtual screen {} added: {w}x{h} at {} Hz (display {}, {})",
+            i + 1,
+            s.hz,
+            s.id,
+            reported(s.id)
+        ));
+        changed.push(s.id);
+        added.push((i, s.id));
+        *entry = Some(s);
     }
     let id = screens.slots[slot].as_ref().expect("made above").id;
     drop(screens);
@@ -247,7 +291,7 @@ fn class(name: &CStr) -> Result<&'static AnyClass> {
         .ok_or_else(|| anyhow!("this macOS has no {} (virtual screens need macOS 11+)", name.to_string_lossy()))
 }
 
-fn create(slot: usize, w: u32, h: u32, queue: &DispatchQueue) -> Result<Screen> {
+fn create(slot: usize, w: u32, h: u32, hz: u32, queue: &DispatchQueue) -> Result<Screen> {
     let descriptor_class = class(c"CGVirtualDisplayDescriptor")?;
     let display_class = class(c"CGVirtualDisplay")?;
     // About 110 pixels per inch, like a desktop monitor (macOS uses it for the default scaling).
@@ -268,20 +312,32 @@ fn create(slot: usize, w: u32, h: u32, queue: &DispatchQueue) -> Result<Screen> 
         let alloc: Allocated<AnyObject> = msg_send![display_class, alloc];
         let display: Option<Retained<AnyObject>> = msg_send![alloc, initWithDescriptor: &*descriptor];
         let display = display.ok_or_else(|| anyhow!("macOS refused to make a virtual screen"))?;
-        if !apply(&display, w, h) {
+        let Some(hz) = apply_or_60(&display, w, h, hz) else {
             bail!("macOS refused a {w}x{h} virtual screen");
-        }
+        };
         let id: u32 = msg_send![&*display, displayID];
         if id == 0 {
             bail!("the virtual screen got no display id");
         }
-        Ok(Screen { display, id, size: (w, h) })
+        Ok(Screen { display, id, size: (w, h), hz })
     }
 }
 
-/// Gives the screen one mode, `w`×`h` at 60 Hz, one pixel per point. False if macOS refuses it
+/// `apply` at `hz`, else at 60 Hz. The rate it took, or None if macOS refused both.
+fn apply_or_60(display: &AnyObject, w: u32, h: u32, hz: u32) -> Option<u32> {
+    if apply(display, w, h, hz) {
+        return Some(hz);
+    }
+    if hz != 60 {
+        lanes_core::logging::warn(format!("macOS refused a {w}x{h} virtual screen at {hz} Hz, using 60 Hz"));
+        return apply(display, w, h, 60).then_some(60);
+    }
+    None
+}
+
+/// Gives the screen one mode, `w`×`h` at `hz`, one pixel per point. False if macOS refuses it
 /// (e.g. larger than the screen was made for).
-fn apply(display: &AnyObject, w: u32, h: u32) -> bool {
+fn apply(display: &AnyObject, w: u32, h: u32, hz: u32) -> bool {
     let (Ok(mode_class), Ok(settings_class)) = (class(c"CGVirtualDisplayMode"), class(c"CGVirtualDisplaySettings"))
     else {
         return false;
@@ -289,7 +345,7 @@ fn apply(display: &AnyObject, w: u32, h: u32) -> bool {
     // SAFETY: as in `create`; the mode array holds valid objects.
     unsafe {
         let alloc: Allocated<AnyObject> = msg_send![mode_class, alloc];
-        let mode: Option<Retained<AnyObject>> = msg_send![alloc, initWithWidth: w, height: h, refreshRate: 60.0f64];
+        let mode: Option<Retained<AnyObject>> = msg_send![alloc, initWithWidth: w, height: h, refreshRate: hz as f64];
         let Some(mode) = mode else { return false };
         let settings: Retained<AnyObject> = msg_send![settings_class, new];
         let _: () = msg_send![&*settings, setHiDPI: 0u32];
@@ -324,11 +380,11 @@ mod tests {
     /// Needs a window server (a logged-in Mac); skips itself without one.
     #[test]
     fn a_virtual_screen_appears_and_goes() {
-        match ensure(0, (1920, 1080)) {
+        match ensure(0, (1920, 1080), 60) {
             Ok(id) => {
                 assert!(ids().contains(&id));
                 assert_eq!(sizes(), vec![(1920, 1080)]);
-                let again = ensure(0, (1280, 720)).expect("resize");
+                let again = ensure(0, (1280, 720), 60).expect("resize");
                 assert_eq!(sizes(), vec![(1280, 720)]);
                 assert!(again != 0);
                 assert_eq!(remove_all(), 1);

@@ -43,6 +43,13 @@ struct Beacon {
     query: bool,
     #[serde(default)]
     bye: bool,
+    /// The most frames per second it sends (older versions: `BASE_FPS`).
+    #[serde(default = "base_fps")]
+    top_fps: u32,
+}
+
+fn base_fps() -> u32 {
+    lanes_core::settings::BASE_FPS
 }
 
 /// What this PC tells the others.
@@ -52,6 +59,8 @@ pub struct Announcement {
     /// QUIC port for connections.
     pub port: u16,
     pub sharing: bool,
+    /// The most frames per second this PC sends (`HostSettings::top_fps`).
+    pub top_fps: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +73,8 @@ pub struct Peer {
     pub version: String,
     /// "windows", "macos", … (empty if its Lanes is older).
     pub os: String,
+    /// The most frames per second it sends.
+    pub top_fps: u32,
     pub last_seen: Instant,
     /// Where its beacons come from (its discovery socket), for answering directly.
     pub discovery: SocketAddr,
@@ -136,6 +147,7 @@ impl Discovery {
             os: std::env::consts::OS.into(),
             query,
             bye,
+            top_fps: a.top_fps,
         };
         let send_all = |b: &Beacon| {
             let bytes = serde_json::to_vec(b).expect("beacon serializes");
@@ -256,6 +268,7 @@ pub async fn probe(
         os: std::env::consts::OS.into(),
         query: true,
         bye: false,
+        top_fps: base_fps(),
     };
     let send = |b: &Beacon| serde_json::to_vec(b).expect("beacon serializes");
     for t in self::targets(targets) {
@@ -295,6 +308,7 @@ fn update(peers: &PeerTable, id: Fingerprint, b: &Beacon, from: SocketAddr) -> b
         sharing: b.sharing,
         version: b.version.clone(),
         os: b.os.clone(),
+        top_fps: b.top_fps.clamp(lanes_core::settings::BASE_FPS, lanes_core::settings::MAX_FPS),
         last_seen: Instant::now(),
         discovery: from,
     };
@@ -349,7 +363,8 @@ mod tests {
         let peers: PeerTable = Arc::default();
         let changes = Arc::new(AtomicUsize::new(0));
         let c = changes.clone();
-        let (me, me_rx) = watch::channel(Announcement { name: name.into(), port: 47800 + id as u16, sharing: true });
+        let (me, me_rx) =
+            watch::channel(Announcement { name: name.into(), port: 47800 + id as u16, sharing: true, top_fps: 60 });
         let (stop, stop_rx) = watch::channel(false);
         let direct = watch::channel(direct).1;
         let d = Discovery { socket, targets: Targets::Fixed(others), my_id: [id; 32], version: "test".into(), direct };

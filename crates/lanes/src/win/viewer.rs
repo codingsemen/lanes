@@ -84,6 +84,8 @@ struct MenuState {
     pacing: Pacing,
     /// Viewing a PC from the list (choices are saved for it); `false` for a typed address.
     known_host: bool,
+    /// The most frames per second that PC sends (higher rates aren't offered).
+    top_fps: u32,
 }
 
 enum UiEvent {
@@ -317,6 +319,7 @@ impl LaneSession {
             decoder: settings.client.decoder,
             pacing: settings.client.pacing,
             known_host: host.is_some(),
+            top_fps: crate::controller::viewed_top_fps(),
         };
         let shared = Arc::new(Shared {
             wake,
@@ -1335,7 +1338,7 @@ fn panel_layout(shared: &Shared, button: Rect, area: Rect, fullscreen: bool) -> 
             &mut y,
             "Frame rate",
             std::iter::once(None)
-                .chain(FRAME_RATES.iter().map(|&f| Some(f)))
+                .chain(FRAME_RATES.iter().filter(|&&f| f <= m.top_fps).map(|&f| Some(f)))
                 .map(|f| {
                     let t = f.map_or("Auto".to_string(), |f| f.to_string());
                     (t, f == m.fps, choice(OverlayChoice::Fps(f)))
@@ -1617,6 +1620,7 @@ mod tests {
                 decoder: DecoderPref::Auto,
                 pacing: Pacing::LowestLatency,
                 known_host,
+                top_fps: 60,
             },
             host_name: Mutex::new("Mac".into()),
             choices: Mutex::default(),

@@ -118,6 +118,7 @@ async fn start_host_with(
         camera_seen: Some(camera_seen.clone()),
         camera_used: Some(camera_used.clone()),
         clipboard: Some(clipboard.clone()),
+        background_encoder: tag.starts_with("background"),
     };
     let identity = Identity::load_or_create(&dir.join("host")).unwrap();
     let fingerprint = identity.fingerprint;
@@ -142,6 +143,7 @@ async fn start_host_with(
         standby_out: None,
         pin_to_lan: false,
         updates: Some(Arc::new(TestUpdates(dir.join("update.bin")))),
+        top_fps: Arc::new(std::sync::atomic::AtomicU32::new(60)),
     };
     let mut cfg = cfg;
     tweak(&mut cfg);
@@ -257,6 +259,50 @@ async fn streams_two_desktops_and_forwards_input() {
 
     host.stop.send(true).unwrap();
     host.task.await.unwrap().unwrap();
+}
+
+/// An encoder that finishes frames in the background (VideoToolbox) streams like one that
+/// returns each frame at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn streams_with_an_encoder_that_works_in_the_background() {
+    let host = start_host("background", vec![(320, 180)]).await;
+    let sink = Arc::new(Collect::default());
+    let (_input_tx, input_rx) = mpsc::unbounded_channel();
+    let (stop, stop_rx) = watch::channel(false);
+    let client = tokio::spawn(client::run(client_cfg(&host, "laptop", &[(1, 0)]), sink.clone(), input_rx, stop_rx));
+    wait_for("frames from the background encoder", Duration::from_secs(30), || {
+        sink.frames.lock().unwrap().get(&1).is_some_and(|v| v.len() >= 10)
+    })
+    .await;
+    assert!(sink.frames.lock().unwrap()[&1].iter().all(|&s| s == (320, 180)));
+    stop.send(true).unwrap();
+    assert_eq!(client.await.unwrap().unwrap(), Ended::Local);
+    host.stop.send(true).unwrap();
+    host.task.await.unwrap().unwrap();
+}
+
+/// A host sends no more frames per second than it measured it can, whatever is asked for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_host_sends_at_most_its_top_frame_rate() {
+    for (top, want) in [(60, 60), (120, 120)] {
+        let host = start_host_with(&format!("top{top}"), vec![(320, 180)], Answer::Allow, |c| {
+            c.top_fps.store(top, std::sync::atomic::Ordering::Relaxed)
+        })
+        .await;
+        let sink = Arc::new(Collect::default());
+        let (_input_tx, input_rx) = mpsc::unbounded_channel();
+        let (stop, stop_rx) = watch::channel(false);
+        let mut cfg = client_cfg(&host, "laptop", &[(1, 0)]);
+        cfg.desktops.iter_mut().for_each(|d| d.fps = 120);
+        let client = tokio::spawn(client::run(cfg, sink.clone(), input_rx, stop_rx));
+        wait_for("the welcome", Duration::from_secs(30), || sink.welcome.lock().unwrap().is_some()).await;
+        let welcome = sink.welcome.lock().unwrap().clone().unwrap();
+        assert_eq!(welcome.desktops[0].fps, want, "asked for 120 from a host that sends {top}");
+        stop.send(true).unwrap();
+        client.await.unwrap().unwrap();
+        host.stop.send(true).unwrap();
+        host.task.await.unwrap().unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

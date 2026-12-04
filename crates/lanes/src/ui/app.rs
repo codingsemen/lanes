@@ -6,8 +6,8 @@ use crate::controller::{ClientState, Controller, HostState, Level, PeerView};
 use eframe::egui::{self, Align, Align2, Color32, CornerRadius, Id, Layout, Margin, Rect, RichText, Stroke, Ui, vec2};
 use lanes_core::brand;
 use lanes_core::settings::{
-    CodecPref, DecoderPref, EncoderPref, FRAME_RATES, HostPrefs, MAX_DESKTOPS, Pacing, RESOLUTIONS, VIRTUAL_SIZES,
-    VirtualScreens,
+    BASE_FPS, CodecPref, DecoderPref, EncoderPref, FRAME_RATES, HostPrefs, MAX_DESKTOPS, Pacing, RESOLUTIONS,
+    VIRTUAL_SIZES, VirtualScreens,
 };
 use lanes_engine::trust::short_fingerprint;
 use std::time::Duration;
@@ -610,9 +610,10 @@ impl LanesApp {
                         });
                         ui.horizontal(|ui| {
                             field(ui, "Fps");
-                            let fps = prefs.fps.unwrap_or(0);
+                            // Shown as what it sends: no more than its top rate.
+                            let fps = prefs.fps.unwrap_or(0).min(p.top_fps);
                             combo(ui, ("fps", p.id), 90.0, &fps_label(fps), |ui| {
-                                for f in std::iter::once(0).chain(FRAME_RATES) {
+                                for f in std::iter::once(0).chain(FRAME_RATES).filter(|&f| f <= p.top_fps) {
                                     if ui.selectable_label(fps == f, fps_label(f)).clicked() {
                                         change = Some(HostPrefs { fps: (f > 0).then_some(f), ..prefs.clone() });
                                     }
@@ -1498,6 +1499,8 @@ impl LanesApp {
                 }
                 ui.end_row();
                 let lanes = self.ctl.settings().desktops.clone();
+                // Rates above 60 only once a PC around here measured it can send them.
+                let top = self.ctl.peers().iter().map(|p| p.top_fps).max().unwrap_or(BASE_FPS).max(BASE_FPS);
                 for (i, lane) in lanes.iter().enumerate() {
                     let on = i < active;
                     ui.label(RichText::new(format!("L{}", i + 1)).font(mono_semibold(13.0)).color(if on {
@@ -1540,7 +1543,7 @@ impl LanesApp {
                         }
                     });
                     combo(ui, ("fps", i), w, &format!("{} fps", d.fps), |ui| {
-                        for f in FRAME_RATES {
+                        for f in FRAME_RATES.into_iter().filter(|&f| f <= top) {
                             if ui.selectable_label(d.fps == f, format!("{f} fps")).clicked() {
                                 d.fps = f;
                             }
@@ -1988,6 +1991,10 @@ impl LanesApp {
     fn check_modal(&mut self, ctx: &egui::Context) {
         let Some(state) = self.check.clone() else { return };
         let (lines, done) = state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        // What the check measured this PC can send is what it offers from now on.
+        if done && let Some(top) = crate::diagnose::take_measured_top_fps() {
+            self.ctl.update_settings(|s| s.host.top_fps = top);
+        }
         let text = lines.join("\n");
         let mut close = false;
         let modal = egui::Modal::new(Id::unique("check"))

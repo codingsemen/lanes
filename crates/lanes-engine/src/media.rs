@@ -1,7 +1,7 @@
 //! Seams between the engine and the platform (screen capture, input injection, display).
 
 use crate::InputEvent;
-use crate::codec::{H264Encoder, VideoEncoder};
+use crate::codec::{EncodedUnit, H264Encoder, VideoEncoder};
 use anyhow::Result;
 use lanes_proto::msg::Welcome;
 use lanes_proto::msg::{Codec, EncoderChoice};
@@ -228,6 +228,8 @@ pub struct SyntheticPlatform {
     pub camera_used: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// The clipboard shared with viewers; None: not shared.
     pub clipboard: Option<crate::clipboard::MemoryClipboard>,
+    /// Encode like a hardware encoder: in the background, several frames at once.
+    pub background_encoder: bool,
 }
 
 impl HostPlatform for SyntheticPlatform {
@@ -260,6 +262,59 @@ impl HostPlatform for SyntheticPlatform {
     fn clipboard(&self) -> Option<crate::clipboard::ClipboardSource> {
         let clip = self.clipboard.clone()?;
         Some(Arc::new(move || Ok(Box::new(clip.clone()) as Box<dyn crate::clipboard::Clipboard>)))
+    }
+
+    fn encoder(&self, spec: EncoderSpec) -> Result<Box<dyn VideoEncoder>> {
+        let encoder = H264Encoder::new(spec.width, spec.height, spec.fps, spec.bitrate_kbps)?;
+        Ok(if self.background_encoder { Box::new(BackgroundEncoder::new(encoder)) } else { Box::new(encoder) })
+    }
+}
+
+/// openh264 on its own thread, handing frames out through `finished` a few milliseconds later,
+/// like VideoToolbox does (for the tests of that path).
+pub struct BackgroundEncoder {
+    size: (u32, u32),
+    to_worker: Option<std::sync::mpsc::Sender<(BgraFrame, bool, std::time::Instant)>>,
+    finished: Option<std::sync::mpsc::Receiver<crate::codec::Finished>>,
+}
+
+impl BackgroundEncoder {
+    pub fn new(mut encoder: H264Encoder) -> Self {
+        let size = encoder.size();
+        let (to_worker, frames) = std::sync::mpsc::channel::<(BgraFrame, bool, std::time::Instant)>();
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for (frame, key, handed) in frames {
+                std::thread::sleep(std::time::Duration::from_millis(3));
+                let unit = encoder.encode(&frame, key).map_err(|e| format!("{e:#}"));
+                if done.send(crate::codec::Finished { unit, took: handed.elapsed() }).is_err() {
+                    return;
+                }
+            }
+        });
+        Self { size, to_worker: Some(to_worker), finished: Some(finished) }
+    }
+}
+
+impl VideoEncoder for BackgroundEncoder {
+    fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
+    fn encode(&mut self, frame: &BgraFrame, force_keyframe: bool) -> Result<Option<EncodedUnit>> {
+        let worker = self.to_worker.as_ref().ok_or_else(|| anyhow::anyhow!("encoder stopped"))?;
+        worker
+            .send((frame.clone(), force_keyframe, std::time::Instant::now()))
+            .map_err(|_| anyhow::anyhow!("encoder stopped"))?;
+        Ok(None)
+    }
+
+    fn name(&self) -> &'static str {
+        "openh264 (background)"
+    }
+
+    fn finished(&mut self) -> Option<std::sync::mpsc::Receiver<crate::codec::Finished>> {
+        self.finished.take()
     }
 }
 

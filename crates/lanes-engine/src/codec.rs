@@ -26,6 +26,20 @@ pub trait VideoEncoder: Send {
     fn codec(&self) -> Codec {
         Codec::H264
     }
+    /// Encoders that work on several frames at once hand each finished frame out here, the moment
+    /// it's done, and `encode` returns None. Asked once, before the first frame. None (the
+    /// default): `encode` returns each frame's output itself.
+    fn finished(&mut self) -> Option<std::sync::mpsc::Receiver<Finished>> {
+        None
+    }
+}
+
+/// A frame an encoder finished in the background.
+pub struct Finished {
+    /// The output (None if the encoder dropped the frame), or what went wrong.
+    pub unit: std::result::Result<Option<EncodedUnit>, String>,
+    /// From handing the frame over to the output.
+    pub took: std::time::Duration,
 }
 
 /// Turns received access units back into pictures.
