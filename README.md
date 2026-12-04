@@ -21,7 +21,9 @@
 Open Lanes on two machines and they find each other. Pair once, and the other machine's screens
 open as windows on your monitors. Each remote screen is a **lane** (1–3, switch any time).
 
-![PCs on the network](docs/screenshots/pcs.png)
+![Lanes: connecting from a Windows PC and working on the Mac](docs/media/demo.gif)
+
+[Full demo video (MP4, 43 s)](docs/media/demo.mp4)
 
 ## Why Lanes
 
