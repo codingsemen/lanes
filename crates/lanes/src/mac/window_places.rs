@@ -162,6 +162,8 @@ pub struct Before {
     pub keys: Option<Win>,
     /// Every normal window on screen.
     pub windows: Vec<i64>,
+    /// The windows at the click, front to back (the first few; for the log).
+    pub stack: Vec<String>,
 }
 
 /// What a click at `p` (global coordinates) meets.
@@ -176,7 +178,7 @@ pub fn keyboard_window() -> Option<Win> {
 
 fn scan(p: Option<CGPoint>) -> Before {
     let front = front_pid();
-    let mut out = Before { at: None, keys: None, windows: Vec::new() };
+    let mut out = Before { at: None, keys: None, windows: Vec::new(), stack: Vec::new() };
     let option = CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
     let Some(list) = CGWindowListCopyWindowInfo(option, kCGNullWindowID) else { return out };
     let mut at_done = p.is_none();
@@ -198,7 +200,22 @@ fn scan(p: Option<CGPoint>) -> Before {
         let visible = alpha.is_none_or(|a| a > 0.0);
         // Invisible windows and tiny helpers don't count.
         let normal = layer == Some(0) && visible && bounds.size.width >= 50.0 && bounds.size.height >= 50.0;
-        if !at_done && visible && p.is_some_and(|p| contains(&bounds, p)) {
+        let here = p.is_some_and(|p| contains(&bounds, p));
+        if here && out.stack.len() < 5 {
+            // SAFETY: a valid key; the value, if any, is a CFString.
+            let owner = unsafe { string(dict, kCGWindowOwnerName) }.unwrap_or_default();
+            out.stack.push(format!(
+                "{owner} (layer {}, {:.0}x{:.0}, alpha {:.2})",
+                layer.unwrap_or(-1),
+                bounds.size.width,
+                bounds.size.height,
+                alpha.unwrap_or(1.0)
+            ));
+        }
+        // Small things above everything (the pointer, a recording indicator) aren't what's
+        // clicked; neither are invisible windows.
+        let overlay = bounds.size.width < 50.0 && bounds.size.height < 50.0 && layer != Some(0);
+        if !at_done && visible && here && !overlay {
             at_done = true;
             out.at = normal.then_some(win);
         }

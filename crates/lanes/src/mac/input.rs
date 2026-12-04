@@ -45,6 +45,8 @@ pub struct MacInjector {
     clicks_noted: u32,
     /// ⌘C and ⌘V noted in the log so far.
     copies_noted: u32,
+    /// Clicks whose windows were noted in the log so far.
+    stacks_noted: u32,
 }
 
 // SAFETY: CGEventSource is an immutable CF object; CGEvent calls are thread-safe.
@@ -72,6 +74,7 @@ impl MacInjector {
             display_clicked: None,
             clicks_noted: 0,
             copies_noted: 0,
+            stacks_noted: 0,
             click_count: 1,
         }
     }
@@ -146,18 +149,40 @@ impl MacInjector {
             (_, false) => (CGEventType::OtherMouseUp, other_button(id)),
         };
         // Which window the click is for, and which has the keyboard, before it happens.
-        let watch =
-            if down && button == MouseButton::Left && !self.modifiers.values().any(|m| *m == MacModifier::Command) {
-                let before = window_places::click_target(self.pos);
-                match before.at {
-                    Some(clicked) if before.keys != Some(clicked) && clicked.pid as u32 != std::process::id() => {
-                        Some((clicked, before))
-                    }
-                    _ => None,
+        let watch = if down && button == MouseButton::Left {
+            let before = window_places::click_target(self.pos);
+            let command = self.modifiers.values().any(|m| *m == MacModifier::Command);
+            if self.stacks_noted < 30 {
+                self.stacks_noted += 1;
+                let name = |w: Option<Win>| w.map_or_else(|| "none".into(), |w| window_places::app_name(w.pid));
+                lanes_core::logging::info(format!(
+                    "input: click{} on screen {} at ({:.0}, {:.0}), click count {}: window {}, keyboard with {}; there: {}",
+                    if self.modifiers.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" with {:?}", self.modifiers.values().collect::<Vec<_>>())
+                    },
+                    self.display_now.map_or(0, |d| d + 1),
+                    self.pos.x,
+                    self.pos.y,
+                    self.click_count,
+                    name(before.at),
+                    name(before.keys),
+                    before.stack.join(" > ")
+                ));
+            }
+            match before.at {
+                // ⌘-click: macOS leaves the keyboard where it is on purpose.
+                Some(clicked)
+                    if !command && before.keys != Some(clicked) && clicked.pid as u32 != std::process::id() =>
+                {
+                    Some((clicked, before))
                 }
-            } else {
-                None
-            };
+                _ => None,
+            }
+        } else {
+            None
+        };
         let event = self.mouse_event(kind, cg);
         if let Some(e) = &event {
             CGEvent::set_integer_value_field(Some(e), CGEventField::MouseEventClickState, self.click_count);
