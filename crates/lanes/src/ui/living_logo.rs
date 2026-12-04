@@ -111,8 +111,8 @@ impl LivingLogo {
             let fade = 1.0 - r / g.size.length();
             painter.circle_stroke(Pos2::ZERO + o + *at, *r, Stroke::new(1.5, ACCENT.gamma_multiply(0.35 * fade)));
         }
-        for i in 0..3 {
-            let h = self.bars[i].0 * g.max;
+        for (i, (height, _)) in self.bars.iter().enumerate() {
+            let h = height * g.max;
             let bar = Rect::from_min_max(pos2(g.bar_left(i), g.base - h), pos2(g.bar_left(i) + g.bar_w, g.base));
             painter.rect_filled(bar.translate(o), CornerRadius::ZERO, if i == 2 { ACCENT } else { TEXT });
         }
