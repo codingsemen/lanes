@@ -30,16 +30,12 @@ Rule: fix and harden what exists before starting something new. New ideas go to 
 - Try camera on demand on a real call
 
 **Performance**
-- Reach 60 fps first: lanes measure 51 and 30 fps at 1440p. The host waits for each frame's
-  encode (11 to 15 ms in VideoToolbox) before taking the next. Encode without waiting
 - Draw the other machine's pointer locally (its shape, no delay)
 - Adaptive bitrate from loss and round trip
-- Above 60 fps, in this order, each only offered once measured:
-  1. Mac virtual screens at 120 Hz (the mode takes a refresh rate, untested whether macOS keeps it)
-  2. A probe in Check this Mac that reports the rate a 120 Hz virtual screen really delivers
-  3. A PC as host: hardware encoding (Media Foundation: NVENC, AMF, Quick Sync) instead of
-     openh264, then capture its real monitor at up to its refresh rate (180 Hz here)
-  4. Optional virtual screens on a PC (an IddCx driver such as Virtual Display Driver)
+- Above 60 fps: encoding without waiting, 120 Hz Mac virtual screens, the graphics card's encoder
+  on a PC and "Check this PC/Mac" deciding whether 120 is offered are in. Still to do: measure on
+  real machines, then several lanes at 120 (they share one encoder), optional PC virtual screens
+  (an IddCx driver such as Virtual Display Driver)
 
 **Release**
 - Apple Developer account: own camera and microphone drivers (no OBS or BlackHole), notarized

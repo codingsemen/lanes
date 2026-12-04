@@ -91,6 +91,15 @@ pub fn report(checks: Checks, out: &mut dyn FnMut(&str)) -> bool {
     for line in crate::win::viewer::video_report() {
         say(line);
     }
+    // Also while viewed: it measures on a screen of its own (numbers run lower, the lanes share
+    // the encoder).
+    if !checks.capture {
+        say("frame rate: measured while this PC is viewed, so the encoder numbers run lower".into());
+    }
+    #[cfg(target_os = "macos")]
+    frame_rate_check(!checks.capture, &mut say);
+    #[cfg(windows)]
+    frame_rate_check_windows(!checks.capture, &mut say);
     if !checks.capture {
         say("screen capture: skipped (someone is viewing this PC right now)".into());
         return true;
@@ -157,10 +166,6 @@ pub fn report(checks: Checks, out: &mut dyn FnMut(&str)) -> bool {
         ));
         captured += 1;
     }
-    #[cfg(target_os = "macos")]
-    frame_rate_check(platform.as_ref(), &mut say);
-    #[cfg(windows)]
-    frame_rate_check_windows(&mut say);
     if checks.input {
         // Centre of display 0, then read back where the pointer is.
         let mut inj = platform.input();
@@ -263,8 +268,7 @@ fn network_check(say: &mut dyn FnMut(String)) {
 /// How many frames per second this Mac can really send: how fast the encoder is, and what a
 /// virtual screen at 60 and at 120 Hz delivers while the pointer moves across it.
 #[cfg(target_os = "macos")]
-fn frame_rate_check(platform: &dyn lanes_engine::media::HostPlatform, say: &mut dyn FnMut(String)) {
-    use crate::mac::screens;
+fn frame_rate_check(viewed: bool, say: &mut dyn FnMut(String)) {
     use lanes_core::settings::{BASE_FPS, MAX_FPS};
     let mut encoder_fps = 0.0;
     let mut screen_fps = 0.0;
@@ -279,9 +283,8 @@ fn frame_rate_check(platform: &dyn lanes_engine::media::HostPlatform, say: &mut 
         }
         Err(e) => say(format!("frame rate: encoder check failed: {e:#}")),
     }
-    let before = screens::sizes();
     for hz in [60, 120] {
-        match virtual_screen_rate(platform, hz) {
+        match virtual_screen_rate(hz) {
             Ok((reported, fps)) => {
                 if hz == 120 {
                     screen_fps = fps;
@@ -294,18 +297,12 @@ fn frame_rate_check(platform: &dyn lanes_engine::media::HostPlatform, say: &mut 
             Err(e) => say(format!("frame rate: virtual screen at {hz} Hz: {e:#}")),
         }
     }
-    // Leave the virtual screens as they were.
-    match before.first() {
-        Some(&size) => {
-            let _ = screens::ensure(0, size, 60);
-        }
-        None => {
-            screens::remove_all();
-        }
-    }
     // 120 only with room to spare on both: a lane that can't keep it up stutters.
     let top = if encoder_fps >= 110.0 && screen_fps >= 100.0 { MAX_FPS } else { BASE_FPS };
-    MEASURED_TOP_FPS.store(top, std::sync::atomic::Ordering::Relaxed);
+    // While viewed the lanes share the encoder: a low result there proves nothing.
+    if !viewed || top == MAX_FPS {
+        MEASURED_TOP_FPS.store(top, std::sync::atomic::Ordering::Relaxed);
+    }
     say(format!(
         "frame rate: this Mac sends up to {top} fps{}",
         if top == MAX_FPS {
@@ -318,30 +315,27 @@ fn frame_rate_check(platform: &dyn lanes_engine::media::HostPlatform, say: &mut 
     ));
 }
 
-/// Virtual screen 1 at `hz`: the rate macOS reports for it, and the frames per second capture
+/// A screen of its own at `hz`: the rate macOS reports for it, and the frames per second capture
 /// delivers while the pointer moves across it for two seconds (then the pointer goes back).
 #[cfg(target_os = "macos")]
-fn virtual_screen_rate(
-    platform: &dyn lanes_engine::media::HostPlatform,
-    hz: u32,
-) -> anyhow::Result<(Option<f64>, f32)> {
+fn virtual_screen_rate(hz: u32) -> anyhow::Result<(Option<f64>, f32)> {
     use crate::mac::screens;
+    use lanes_engine::media::Capturer;
     use objc2_core_foundation::CGPoint;
     use objc2_core_graphics::CGEvent;
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
         fn CGWarpMouseCursorPosition(point: CGPoint) -> i32;
     }
-    let size = screens::sizes().first().copied().unwrap_or((1920, 1080));
-    let options = lanes_engine::media::CaptureOptions {
-        fps: hz,
-        show_cursor: true,
-        virtual_size: Some(size),
-        ..Default::default()
-    };
-    let mut cap = platform.open_display(lanes_engine::VIRTUAL_SCREEN, options)?;
-    let id = screens::id(0).ok_or_else(|| anyhow::anyhow!("no virtual screen"))?;
+    let probe = screens::probe((1920, 1080), hz)?;
+    let id = probe.id;
     let reported = screens::refresh_rate(id);
+    let index = crate::mac::capture::displays()
+        .iter()
+        .position(|(d, _)| *d == id)
+        .ok_or_else(|| anyhow::anyhow!("the measuring screen isn't listed"))?;
+    let options = lanes_engine::media::CaptureOptions { fps: hz, show_cursor: true, ..Default::default() };
+    let mut cap = crate::mac::capture::SckCapturer::open(index as u32, options)?;
     let rect = crate::mac::capture::displays()
         .into_iter()
         .find(|(d, _)| *d == id)
@@ -374,7 +368,7 @@ fn virtual_screen_rate(
 /// How many frames per second this PC can really send: how fast the graphics card encodes at the
 /// largest display's size, and how often the displays refresh (capture gets no more).
 #[cfg(windows)]
-fn frame_rate_check_windows(say: &mut dyn FnMut(String)) {
+fn frame_rate_check_windows(viewed: bool, say: &mut dyn FnMut(String)) {
     use lanes_core::settings::{BASE_FPS, MAX_FPS};
     let rects = crate::win::capture::display_rects();
     let rates = crate::win::capture::refresh_rates();
@@ -401,7 +395,10 @@ fn frame_rate_check_windows(say: &mut dyn FnMut(String)) {
     };
     let slowest = rates.iter().copied().filter(|&r| r > 0.0).fold(f32::MAX, f32::min);
     let top = if encoder_fps >= 110.0 && slowest != f32::MAX && slowest >= 119.0 { MAX_FPS } else { BASE_FPS };
-    MEASURED_TOP_FPS.store(top, std::sync::atomic::Ordering::Relaxed);
+    // While viewed the lanes share the encoder: a low result there proves nothing.
+    if !viewed || top == MAX_FPS {
+        MEASURED_TOP_FPS.store(top, std::sync::atomic::Ordering::Relaxed);
+    }
     say(format!(
         "frame rate: this PC sends up to {top} fps{}",
         if top == MAX_FPS {

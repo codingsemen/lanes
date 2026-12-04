@@ -274,6 +274,26 @@ pub fn ensure(slot: usize, size: (u32, u32), hz: u32) -> Result<CGDirectDisplayI
     Ok(id)
 }
 
+/// A virtual screen of its own for measuring, not one of the lanes' (so a session isn't
+/// disturbed). It goes away when dropped.
+pub struct Probe {
+    _screen: Screen,
+    pub id: CGDirectDisplayID,
+}
+
+// SAFETY: as for `Screens`: the display object isn't tied to a thread.
+unsafe impl Send for Probe {}
+
+/// A `w`×`h` screen at `hz`, once macOS lists it among the active displays.
+pub fn probe(size: (u32, u32), hz: u32) -> Result<Probe> {
+    let queue =
+        SCREENS.lock().expect("lock").queue.get_or_insert_with(|| DispatchQueue::new("lanes.screens", None)).clone();
+    let screen = create(MAX, size.0 & !1, size.1 & !1, hz, &queue)?;
+    let id = screen.id;
+    wait_active(id)?;
+    Ok(Probe { _screen: screen, id })
+}
+
 /// Removes every virtual screen (windows on them move to the remaining screens).
 pub fn remove_all() -> usize {
     let mut screens = SCREENS.lock().expect("lock");
@@ -296,7 +316,8 @@ fn create(slot: usize, w: u32, h: u32, hz: u32, queue: &DispatchQueue) -> Result
     let display_class = class(c"CGVirtualDisplay")?;
     // About 110 pixels per inch, like a desktop monitor (macOS uses it for the default scaling).
     let mm = |px: u32| px as f64 * 25.4 / 110.0;
-    let name = NSString::from_str(&format!("Lanes Screen {}", slot + 2));
+    let name =
+        NSString::from_str(&if slot < MAX { format!("Lanes Screen {}", slot + 2) } else { "Lanes Check".into() });
     // SAFETY: CGVirtualDisplayDescriptor/CGVirtualDisplay have these properties and initializer
     // (same use as DeskPad); every argument is a plain value or a valid object.
     unsafe {
