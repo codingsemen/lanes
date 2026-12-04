@@ -52,50 +52,6 @@ jobs:
           gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --generate-notes
           gh release upload "$GITHUB_REF_NAME" target/release/lanes.exe --clobber
 
-  # Checks on a real Apple Silicon Mac: lints, tests, and the app capturing this Mac's screen.
-  # GitHub's Apple Silicon Macs are sometimes all busy, and then this job is cancelled after 15
-  # minutes without running. The Mac app itself comes from macos-build, so that doesn't hold up
-  # the downloads.
-  macos:
-    runs-on: macos-latest # Apple Silicon
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
-
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
-
-      - name: Version
-        run: ./scripts/ci-version.sh >> "$GITHUB_ENV"
-      - run: ./scripts/build-macos-app.sh # signed ad hoc: only for the checks below
-      - name: Diagnose (screen capture on the runner; informational)
-        continue-on-error: true
-        timeout-minutes: 2
-        run: ./dist/Lanes.app/Contents/MacOS/lanes diagnose --input
-      - name: End to end on the Mac (real capture → QUIC → client; informational)
-        continue-on-error: true
-        timeout-minutes: 3
-        run: |
-          lanes=./dist/Lanes.app/Contents/MacOS/lanes
-          export LANES_NO_PIN=1 # both ends on this Mac: 127.0.0.1 isn't on the LAN adapter
-          export LANES_HOME="$RUNNER_TEMP/host"
-          mkdir -p "$LANES_HOME" && echo '{"host":{"port":47900,"name":"CI Mac"}}' > "$LANES_HOME/settings.json"
-          $lanes host --accept-new > "$RUNNER_TEMP/host.log" 2>&1 &
-          sleep 4
-          export LANES_HOME="$RUNNER_TEMP/client"
-          $lanes set-lanes 1
-          $lanes connect 127.0.0.1:47900 --seconds 8 | tee "$RUNNER_TEMP/client.log"
-          kill %1 || true
-          cat "$RUNNER_TEMP/host.log"
-          grep -q "fps" "$RUNNER_TEMP/client.log"
-          ! grep -q "from This PC" "$RUNNER_TEMP/host.log" # the Mac's own name is used
-
-
   # The Mac app (Apple Silicon), built on an Intel Mac: those are free when the Apple Silicon
   # ones are busy. Cross-compiled, so the tests here run the Intel build of the same code.
   macos-build:
@@ -111,7 +67,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - run: cargo clippy --workspace --all-targets --target aarch64-apple-darwin -- -D warnings
-      # The platform-independent tests (the app's own need the Apple Silicon Mac above).
+      # The platform-independent tests (the app's own run in the apple-silicon workflow).
       - run: cargo test -p lanes-core -p lanes-proto -p lanes-engine
 
       - name: Version
