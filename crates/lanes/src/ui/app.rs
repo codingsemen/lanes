@@ -1872,37 +1872,12 @@ impl LanesApp {
                     }
                 }
             });
-            ui.add_space(10.0);
-            ui.label(
-                RichText::new(
-                    "Built with Rust, egui, quinn (QUIC), openh264 and the IBM Plex fonts (SIL Open Font License).",
-                )
-                .size(12.0)
-                .color(FAINT),
-            );
         });
     }
 
     fn help_card(&mut self, ui: &mut Ui) {
         card(ui, |ui| {
             ui.set_width(ui.available_width());
-            section_title(ui, "Getting started");
-            ui.add_space(8.0);
-            let steps = [
-                "Open Lanes on both machines. They find each other on the network.",
-                "On the PCs page, pick the other machine and press Connect.",
-                "The first time, both show a six-digit code. If it's the same, allow it on both.",
-                "Its screens open here as windows, one per lane. Keys and mouse go to it.",
-            ];
-            for (i, step) in steps.iter().enumerate() {
-                ui.horizontal_top(|ui| {
-                    ui.label(RichText::new(format!("{}", i + 1)).font(mono_semibold(13.0)).color(ACCENT_2));
-                    ui.add_space(6.0);
-                    ui.add(egui::Label::new(RichText::new(*step).color(TEXT_2)).wrap());
-                });
-                ui.add_space(4.0);
-            }
-            ui.add_space(10.0);
             section_title(ui, "In a lane");
             ui.add_space(6.0);
             let keys: &[(&str, &str)] = if cfg!(target_os = "macos") {
