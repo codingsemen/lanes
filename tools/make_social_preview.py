@@ -17,10 +17,10 @@ d.text((72,232),'Your PCs, side by side.',font=sans(44),fill=TEXT)
 for i,l in enumerate(['Low-latency remote desktop between your','own PCs and Macs on the local network.']):
     d.text((72,300+i*38),l,font=reg(28),fill=MUTED)
 x=72;y=420
-for t in ['120 FPS','VIRTUAL SCREENS','MIC + CAMERA','NO ACCOUNT']:
+for t in ['LOW LATENCY','VIRTUAL SCREENS','MIC + CAMERA','NO ACCOUNT']:
     w=d.textlength(t,font=mono(16))+24
     d.rectangle([x,y,x+w,y+36],outline=BORDER,width=2)
-    d.text((x+12,y+8),t,font=mono(16),fill=ACC if t=='120 FPS' else TEXT)
+    d.text((x+12,y+8),t,font=mono(16),fill=ACC if t=='LOW LATENCY' else TEXT)
     x+=w+12
 d.text((72,540),'Open source · Rust · Windows and macOS',font=mono(20),fill=MUTED)
 d.rectangle([0,H-6,W,H],fill=ACC)

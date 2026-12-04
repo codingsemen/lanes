@@ -31,7 +31,7 @@ open as windows on your monitors. Each remote screen is a **lane** (1–3, switc
   monitors, so a laptop can fill a three-monitor desk.
 - **Everything goes along.** Sound, clipboard, and your PC's microphone and camera, which a Mac's
   call apps can use.
-- **Feels local.** 30–120 fps over QUIC, hardware video where the machine has it, and your
+- **Feels local.** Around 60 fps over QUIC, hardware video where the machine has it, and your
   Windows shortcuts working on the Mac.
 - **One app, every machine.** Every machine shares and connects at the same time, starts at login
   and updates itself from a paired machine.
@@ -44,7 +44,7 @@ open as windows on your monitors. Each remote screen is a **lane** (1–3, switc
 
 ## Features
 
-- 1–3 lanes at 30–120 fps, windowed or full screen, virtual screens on a Mac
+- 1–3 lanes at up to 60 fps (virtual screens run at 60 Hz), windowed or full screen
 - A PC views a Mac, and a Mac views a PC (new, being tried)
 - Sound both ways, microphone and camera from the PC to a Mac (BlackHole, OBS Virtual Camera)
 - Clipboard text both ways

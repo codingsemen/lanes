@@ -6,7 +6,7 @@ Rule: fix and harden what exists before starting something new. New ideas go to 
 
 - Own engine in Rust: QUIC/TLS 1.3, video datagrams with error correction, end-to-end tests
 - Discovery, pairing confirmed on both sides, pinned certificates, local network only
-- 1–3 lanes at 30–120 fps, overlay menu, full screen, live switching, virtual screens on a Mac
+- 1–3 lanes at up to 60 fps, overlay menu, full screen, live switching, virtual screens on a Mac
 - Mac: ScreenCaptureKit capture, VideoToolbox H.264/HEVC, permissions and firewall checks,
   stable signing, VPN support (remembered PCs, standby connections, LAN-pinned sockets)
 - Windows on the Mac's virtual screens go back there when Lanes makes them again
@@ -27,6 +27,8 @@ Rule: fix and harden what exists before starting something new. New ideas go to 
 - Try camera on demand on a real call
 - The PC's own standby connection to the Mac times out every few seconds (the Mac's works)
 - Mac sends ~30 fps when 60 is asked for: find out why
+- Higher frame rates: virtual screens at 120 Hz (they run at 60 Hz), and encoding faster than
+  ~12 ms per 1440p frame
 - Draw the other machine's pointer locally (its shape, no delay)
 - Adaptive bitrate from loss and round trip
 - Colour: BT.709 for VideoToolbox output
