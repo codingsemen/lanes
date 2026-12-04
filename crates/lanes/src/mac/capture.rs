@@ -47,6 +47,7 @@ impl HostPlatform for MacPlatform {
     /// like the viewer's monitors, next to lane 1's screen.
     fn open_display(&self, index: u32, options: CaptureOptions) -> Result<Box<dyn Capturer>> {
         use super::screens;
+        wake_screens();
         let own = || -> Vec<CGDirectDisplayID> {
             let virtual_ids = screens::ids();
             let mut ids = [0 as CGDirectDisplayID; 16];
@@ -182,6 +183,66 @@ pub fn displays() -> Vec<(CGDirectDisplayID, CGRect)> {
     v.sort_by(|a, b| (a.1.origin.x, a.1.origin.y).partial_cmp(&(b.1.origin.x, b.1.origin.y)).expect("finite"));
     v.extend(virtual_ids.into_iter().filter(|id| active.contains(id)).map(|id| (id, CGDisplayBounds(id))));
     v
+}
+
+/// Wakes the Mac's screens when they're asleep (no screen is active then, nothing to capture),
+/// as a key press would, and waits up to 5 s for them.
+fn wake_screens() {
+    if !displays().is_empty() {
+        return;
+    }
+    let name = objc2_core_foundation::CFString::from_static_str("Lanes: someone views this Mac");
+    let mut id = 0u32;
+    // SAFETY: a valid name and out pointer; the activity assertion ends by itself.
+    unsafe { IOPMAssertionDeclareUserActivity(cf_ptr(&name), 0, &mut id) };
+    let started = std::time::Instant::now();
+    while displays().is_empty() && started.elapsed() < std::time::Duration::from_secs(5) {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    lanes_core::logging::info(format!(
+        "screens were asleep: {} after {} ms",
+        if displays().is_empty() { "still off" } else { "awake" },
+        started.elapsed().as_millis()
+    ));
+}
+
+/// Holds off display sleep while it lives (one per captured screen).
+struct KeepAwake(u32);
+
+impl KeepAwake {
+    fn new() -> Self {
+        let kind = objc2_core_foundation::CFString::from_static_str("PreventUserIdleDisplaySleep");
+        let name = objc2_core_foundation::CFString::from_static_str("Lanes: someone views this Mac");
+        let mut id = 0u32;
+        // SAFETY: valid strings and out pointer; released on drop.
+        unsafe { IOPMAssertionCreateWithName(cf_ptr(&kind), 255, cf_ptr(&name), &mut id) };
+        Self(id)
+    }
+}
+
+impl Drop for KeepAwake {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            // SAFETY: an assertion created by `new`.
+            unsafe { IOPMAssertionRelease(self.0) };
+        }
+    }
+}
+
+fn cf_ptr(s: &objc2_core_foundation::CFRetained<objc2_core_foundation::CFString>) -> *const std::ffi::c_void {
+    objc2_core_foundation::CFRetained::as_ptr(s).as_ptr().cast_const().cast()
+}
+
+#[link(name = "IOKit", kind = "framework")]
+unsafe extern "C" {
+    fn IOPMAssertionDeclareUserActivity(name: *const std::ffi::c_void, kind: u32, id: *mut u32) -> i32;
+    fn IOPMAssertionCreateWithName(
+        kind: *const std::ffi::c_void,
+        level: u32,
+        name: *const std::ffi::c_void,
+        id: *mut u32,
+    ) -> i32;
+    fn IOPMAssertionRelease(id: u32) -> i32;
 }
 
 /// Pixel size of a display, shrunk to fit `MAX_SIZE` (even numbers, aspect kept).
@@ -340,6 +401,8 @@ pub(super) fn shareable_content() -> Result<Retained<SCShareableContent>> {
 }
 
 pub struct SckCapturer {
+    /// Keeps the Mac's screens from going to sleep while they're viewed.
+    _awake: KeepAwake,
     stream: Retained<SCStream>,
     /// Changed when the encoder reads the GPU buffer itself (YUV instead of BGRA).
     config: Retained<SCStreamConfiguration>,
@@ -355,9 +418,10 @@ unsafe impl Send for SckCapturer {}
 impl SckCapturer {
     pub fn open(index: u32, options: CaptureOptions) -> Result<Self> {
         let all = displays();
-        let &(id, bounds) = all
-            .get(index as usize)
-            .ok_or_else(|| anyhow!("display {index} does not exist ({} available)", all.len()))?;
+        let &(id, bounds) = all.get(index as usize).ok_or_else(|| match all.len() {
+            0 => anyhow!("the Mac's screens are off (asleep or the lid is closed) and didn't wake up"),
+            n => anyhow!("display {index} does not exist ({n} available)"),
+        })?;
         if !permissions::status().screen_recording {
             permissions::request_screen_recording();
             bail!(permissions::SCREEN_RECORDING_MISSING);
@@ -415,7 +479,7 @@ impl SckCapturer {
             unsafe { s.0.startCaptureWithCompletionHandler(Some(&block)) };
         })?;
         lanes_core::logging::info(format!("capturing display {index} ({id}) at {}x{}", size.0, size.1));
-        Ok(Self { stream, config, _output: output, _queue: queue, shared, size })
+        Ok(Self { _awake: KeepAwake::new(), stream, config, _output: output, _queue: queue, shared, size })
     }
 }
 
