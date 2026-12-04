@@ -28,6 +28,18 @@ builds `dist/Lanes.app` and `dist/Lanes-macOS.zip` (as CI does).
 
 Signing keeps macOS permissions across builds: always the same self-signed certificate, from the
 repo secrets `MACOS_CERT_P12` / `MACOS_CERT_PASSWORD` in CI. The private key is never in git.
+Without it (forks, pull requests) builds are signed ad hoc and macOS asks for permissions again.
+
+Your own certificate (OpenSSL 3, e.g. `brew install openssl@3`):
+
+```
+openssl req -x509 -newkey rsa:2048 -keyout key.pem -out cert.pem -days 3650 -nodes \
+  -subj "/CN=Lanes Code Signing" -addext "keyUsage=critical,digitalSignature" \
+  -addext "extendedKeyUsage=critical,codeSigning" -addext "basicConstraints=critical,CA:false"
+openssl pkcs12 -export -legacy -inkey key.pem -in cert.pem -name "Lanes Code Signing" -out lanes.p12
+```
+
+Keep `lanes.p12` and its password outside the repo.
 
 ## Versions
 

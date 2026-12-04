@@ -3,6 +3,8 @@ name = "lanes-engine"
 description = "Lanes streaming engine: QUIC sessions, trust, H.264 codec, host and client loops."
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [dependencies]
 lanes-core = { path = "../lanes-core" }

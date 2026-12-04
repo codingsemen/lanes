@@ -71,6 +71,8 @@ Shift still selects. Windows+C stops a command in Terminal.
 - Local network only. Visible on the network: each machine's name, version and fingerprint, and
   the plain-HTTP download page (turn it off once you don't need it).
 
+Details and how to report a vulnerability: [SECURITY.md](SECURITY.md).
+
 ## How it works
 
 Screen capture → H.264/HEVC (hardware on a Mac) → QUIC datagrams with error correction → hardware
@@ -85,5 +87,10 @@ Data: `%APPDATA%\Lanes\` or `~/Library/Application Support/Lanes/`.
 - A Windows PC being viewed: software H.264, no virtual screens.
 - A Mac viewing a PC: no overlay menu yet; ⌘Tab and ⌘Space need the Accessibility permission.
 - Clipboard: text only. AltGr characters may differ on a Mac layout.
+
+## License
+
+MIT or Apache-2.0, at your option ([LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE)).
+The IBM Plex fonts are under the SIL Open Font License ([crates/lanes/assets/fonts](crates/lanes/assets/fonts)).
 
 [Roadmap](docs/ROADMAP.md) · [Building](docs/BUILD.md) · [Design notes](docs/DESIGN.md)

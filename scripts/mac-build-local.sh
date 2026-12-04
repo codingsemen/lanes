@@ -44,7 +44,7 @@ if [ -n "$identity" ]; then
   echo "Signing with Lanes Code Signing ($identity). If macOS asks whether codesign may use the key: Always Allow."
 else
   say "No 'Lanes Code Signing' certificate: signing ad hoc (macOS will ask for its permissions again)."
-  echo "To keep them: copy lanes.p12 from the PC (C:\\Users\\<you>\\git\\lanes-signing) and run"
+  echo "To keep them, sign with your own certificate (docs/BUILD.md) and run once:"
   echo "  scripts/mac-build-local.sh path/to/lanes.p12"
 fi
 

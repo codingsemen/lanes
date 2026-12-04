@@ -6,6 +6,8 @@ members = ["crates/lanes-core", "crates/lanes-proto", "crates/lanes-engine", "cr
 # Placeholder only. Real versions come from CI (LD_VERSION), see crates/lanes/build.rs.
 version = "0.0.0"
 edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/codingsemen/lanes"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
