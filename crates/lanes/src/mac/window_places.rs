@@ -12,8 +12,8 @@ use objc2_core_foundation::{
 };
 use objc2_core_graphics::{
     CGDirectDisplayID, CGDisplayBounds, CGRectMakeWithDictionaryRepresentation, CGWindowListCopyWindowInfo,
-    CGWindowListOption, kCGNullWindowID, kCGWindowBounds, kCGWindowLayer, kCGWindowName, kCGWindowOwnerName,
-    kCGWindowOwnerPID,
+    CGWindowListOption, kCGNullWindowID, kCGWindowAlpha, kCGWindowBounds, kCGWindowLayer, kCGWindowName,
+    kCGWindowNumber, kCGWindowOwnerName, kCGWindowOwnerPID,
 };
 use serde::{Deserialize, Serialize};
 use std::ffi::c_void;
@@ -146,24 +146,107 @@ fn restore(slot: usize, display: CGDirectDisplayID) {
     logging::info(format!("virtual screen {}: {moved} of {} window(s) moved back", slot + 1, wanted.len()));
 }
 
-/// The app (process id) of the frontmost normal window at `p` (global coordinates), if any.
-pub fn owner_at(p: CGPoint) -> Option<i32> {
+/// A normal window on screen: macOS's number for it and its app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Win {
+    pub number: i64,
+    pub pid: i32,
+}
+
+/// What a click meets, read just before it.
+pub struct Before {
+    /// The normal window at the click (None: a menu, the Dock, the menu bar, a panel above
+    /// apps, or the desktop).
+    pub at: Option<Win>,
+    /// The window that has the keyboard (the app in front's frontmost normal window).
+    pub keys: Option<Win>,
+    /// Every normal window on screen.
+    pub windows: Vec<i64>,
+}
+
+/// What a click at `p` (global coordinates) meets.
+pub fn click_target(p: CGPoint) -> Before {
+    scan(Some(p))
+}
+
+/// The window that has the keyboard now.
+pub fn keyboard_window() -> Option<Win> {
+    scan(None).keys
+}
+
+fn scan(p: Option<CGPoint>) -> Before {
+    let front = front_pid();
+    let mut out = Before { at: None, keys: None, windows: Vec::new() };
     let option = CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
-    let list = CGWindowListCopyWindowInfo(option, kCGNullWindowID)?;
-    // Front to back: the first window holding the point is the one clicked.
+    let Some(list) = CGWindowListCopyWindowInfo(option, kCGNullWindowID) else { return out };
+    let mut at_done = p.is_none();
+    // Front to back.
     for i in 0..list.count() {
         // SAFETY: the list holds window dictionaries; keys and value types as documented.
         let dict = unsafe { &*(list.value_at_index(i) as *const CFDictionary) };
-        let (layer, pid, bounds) =
-            unsafe { (number(dict, kCGWindowLayer), number(dict, kCGWindowOwnerPID), rect(dict, kCGWindowBounds)) };
-        let Some(bounds) = bounds else { continue };
-        if !contains(&bounds, p) {
-            continue;
+        let (layer, pid, number_, alpha, bounds) = unsafe {
+            (
+                number(dict, kCGWindowLayer),
+                number(dict, kCGWindowOwnerPID),
+                number(dict, kCGWindowNumber),
+                float(dict, kCGWindowAlpha),
+                rect(dict, kCGWindowBounds),
+            )
+        };
+        let (Some(pid), Some(n), Some(bounds)) = (pid, number_, bounds) else { continue };
+        let win = Win { number: n, pid: pid as i32 };
+        let visible = alpha.is_none_or(|a| a > 0.0);
+        // Invisible windows and tiny helpers don't count.
+        let normal = layer == Some(0) && visible && bounds.size.width >= 50.0 && bounds.size.height >= 50.0;
+        if !at_done && visible && p.is_some_and(|p| contains(&bounds, p)) {
+            at_done = true;
+            out.at = normal.then_some(win);
         }
-        // Menus, the Dock, the menu bar and panels above apps: not a window to switch to.
-        return if layer == Some(0) { pid.map(|p| p as i32) } else { None };
+        if normal {
+            if out.keys.is_none() && Some(win.pid) == front {
+                out.keys = Some(win);
+            }
+            if p.is_some() {
+                out.windows.push(n);
+            }
+        }
     }
-    None
+    out
+}
+
+/// Gives the keyboard to the window at `p` of app `pid`: the app comes to the front and the
+/// window becomes its main window, raised above the app's others (through Accessibility).
+pub fn give_keyboard(pid: i32, p: CGPoint) -> bool {
+    let (window_attr, main, raise) = (attr("AXWindow"), attr("AXMain"), attr("AXRaise"));
+    let front = bring_to_front(pid);
+    // SAFETY: AX elements made or copied here (+1) and released once; attribute names are
+    // CFStrings that live through the calls.
+    unsafe {
+        let app = AXUIElementCreateApplication(pid);
+        if app.is_null() {
+            return front;
+        }
+        // A hung app mustn't hold this up for AX's 6 s default.
+        AXUIElementSetMessagingTimeout(app, 0.5);
+        let mut element: AxElement = std::ptr::null_mut();
+        let mut raised = false;
+        if AXUIElementCopyElementAtPosition(app, p.x as f32, p.y as f32, &mut element) == 0 && !element.is_null() {
+            let mut window: *const c_void = std::ptr::null();
+            let window =
+                if AXUIElementCopyAttributeValue(element, cf(&window_attr), &mut window) == 0 && !window.is_null() {
+                    CFRelease(element.cast_const());
+                    window as AxElement
+                } else {
+                    element // the window itself
+                };
+            let yes = objc2_core_foundation::CFBoolean::new(true);
+            AXUIElementSetAttributeValue(window, cf(&main), (yes as *const objc2_core_foundation::CFBoolean).cast());
+            raised = AXUIElementPerformAction(window, cf(&raise)) == 0;
+            CFRelease(window.cast_const());
+        }
+        CFRelease(app.cast_const());
+        front && raised
+    }
 }
 
 /// The process id of the app in front.
@@ -255,6 +338,20 @@ unsafe fn number(dict: &CFDictionary, key: &CFString) -> Option<i64> {
 }
 
 /// # Safety
+/// `key` must be a valid CFString; the value, if any, must be a CFNumber.
+unsafe fn float(dict: &CFDictionary, key: &CFString) -> Option<f64> {
+    // SAFETY: as the caller ensures.
+    unsafe {
+        let v = dict.value((key as *const CFString).cast());
+        if v.is_null() {
+            return None;
+        }
+        let mut n = 0f64;
+        (*(v as *const CFNumber)).value(CFNumberType::Float64Type, (&mut n as *mut f64).cast()).then_some(n)
+    }
+}
+
+/// # Safety
 /// `key` must be a valid CFString; the value, if any, must be a CFString.
 unsafe fn string(dict: &CFDictionary, key: &CFString) -> Option<String> {
     // SAFETY: as the caller ensures.
@@ -307,6 +404,9 @@ unsafe extern "C" {
     fn AXUIElementSetAttributeValue(element: AxElement, attribute: *const c_void, value: *const c_void) -> i32;
     fn AXValueCreate(kind: u32, value: *const c_void) -> *const c_void;
     fn AXValueGetValue(value: *const c_void, kind: u32, out: *mut c_void) -> bool;
+    fn AXUIElementCopyElementAtPosition(element: AxElement, x: f32, y: f32, out: *mut AxElement) -> i32;
+    fn AXUIElementPerformAction(element: AxElement, action: *const c_void) -> i32;
+    fn AXUIElementSetMessagingTimeout(element: AxElement, seconds: f32) -> i32;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]

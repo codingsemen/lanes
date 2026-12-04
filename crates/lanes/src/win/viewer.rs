@@ -718,11 +718,16 @@ fn key(v: &mut LaneWindow, hwnd: HWND, scancode: u16, extended: bool, down: bool
         (v.shared.wake)();
         return;
     }
-    if matches!(vk, 0x5B | 0x5C | 0x43) {
+    if matches!(vk, 0x5B | 0x5C | 0x43 | 0x56) && (down || vk != 0x56) {
         super::keyhook::trace(format!(
-            "the lane got {} {}",
-            if vk == 0x43 { "C" } else { "Win" },
-            if down { "down" } else { "up" }
+            "the lane got {} {}{}",
+            match vk {
+                0x43 => "C",
+                0x56 => "V",
+                _ => "Win",
+            },
+            if down { "down" } else { "up" },
+            if down && key_down(VK_CONTROL.0) { " with Ctrl" } else { "" }
         ));
     }
     if !super::keyhook::sent_by_hook(vk, down) {
