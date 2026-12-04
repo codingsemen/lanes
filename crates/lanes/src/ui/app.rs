@@ -19,6 +19,7 @@ enum Page {
     Devices,
     Keys,
     Settings,
+    About,
 }
 
 /// Lines of a running "Check this PC" and whether it has finished.
@@ -256,6 +257,7 @@ impl eframe::App for LanesApp {
                         Page::Devices => self.devices_page(ui),
                         Page::Keys => self.keys_page(ui),
                         Page::Settings => self.settings_page(ui),
+                        Page::About => self.about_page(ui),
                     }
                 });
             });
@@ -282,6 +284,7 @@ impl LanesApp {
                 (Page::Devices, "Devices"),
                 (Page::Keys, "Keys"),
                 (Page::Settings, "Settings"),
+                (Page::About, "About"),
             ] {
                 let selected = self.page == page;
                 let text = RichText::new(name.to_uppercase())
@@ -1078,7 +1081,6 @@ impl LanesApp {
         // Two columns 20 px apart (plus the layout's own spacing).
         let sp = ui.spacing().item_spacing.x;
         let col = if two_cols { ((full - 20.0 - sp) / 2.0).floor() } else { full };
-        let full = if two_cols { col * 2.0 + 20.0 + sp } else { full };
         let row = if two_cols { Layout::left_to_right(Align::Min) } else { Layout::top_down(Align::Min) };
         ui.with_layout(row, |ui| {
             ui.vertical(|ui| {
@@ -1090,11 +1092,6 @@ impl LanesApp {
                 ui.set_width(col);
                 self.devices_card(ui);
             });
-        });
-        ui.add_space(20.0);
-        ui.vertical(|ui| {
-            ui.set_width(full);
-            self.about_card(ui);
         });
     }
 
@@ -1790,11 +1787,153 @@ impl LanesApp {
         });
     }
 
-    fn about_card(&mut self, ui: &mut Ui) {
+    // ----- About ---------------------------------------------------------------------------
+
+    /// What Lanes is, who made it, where to get help, and the tools for when something's wrong.
+    fn about_page(&mut self, ui: &mut Ui) {
+        let full = ui.available_width() - 4.0;
+        let two_cols = full >= 760.0;
+        let sp = ui.spacing().item_spacing.x;
+        let col = if two_cols { ((full - 20.0 - sp) / 2.0).floor() } else { full };
+        let row = if two_cols { Layout::left_to_right(Align::Min) } else { Layout::top_down(Align::Min) };
+        ui.with_layout(row, |ui| {
+            ui.vertical(|ui| {
+                ui.set_width(col);
+                self.project_card(ui);
+            });
+            ui.add_space(20.0);
+            ui.vertical(|ui| {
+                ui.set_width(col);
+                self.help_card(ui);
+            });
+        });
+    }
+
+    fn project_card(&mut self, ui: &mut Ui) {
         card(ui, |ui| {
             ui.set_width(ui.available_width());
-            let width = ui.available_width();
-            ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::right_to_left(Align::Center), |ui| {
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(vec2(44.0, 44.0), egui::Sense::hover());
+                paint_logo(ui.painter(), r);
+                ui.add_space(6.0);
+                ui.vertical(|ui| {
+                    ui.label(strong(brand::NAME, 18.0));
+                    ui.label(muted(brand::TAGLINE));
+                });
+            });
+            ui.add_space(12.0);
+            ui.label(
+                RichText::new(
+                    "Low-latency remote desktop between your own PCs and Macs on the local network. No account, \
+                 no cloud: machines find each other and talk directly, encrypted. Free and open source.",
+                )
+                .color(TEXT_2),
+            );
+            ui.add_space(12.0);
+            notice_card(
+                ui,
+                WARNING,
+                "Built entirely by AI",
+                "Every line was written by AI coding agents. The author directed the work and tests it on \
+                 his own machines, but no human has reviewed the code.",
+            );
+            ui.add_space(14.0);
+            let id = short_fingerprint(&self.ctl.fingerprint());
+            for (name, value, link) in [
+                ("Version", crate::cli::VERSION.to_string(), None),
+                ("This PC's ID", id, None),
+                ("Made by", format!("{} ↗", brand::AUTHOR), Some(brand::AUTHOR_URL)),
+                ("License", "MIT or Apache-2.0".to_string(), None),
+            ] {
+                ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(vec2(110.0, 20.0), Layout::left_to_right(Align::Center), |ui| {
+                        ui.set_min_width(110.0);
+                        ui.label(label(name));
+                    });
+                    let text =
+                        RichText::new(value).font(mono(12.5)).color(if link.is_some() { ACCENT_2 } else { TEXT });
+                    let r = ui.add(egui::Label::new(text).truncate().sense(egui::Sense::click()));
+                    if let Some(url) = link
+                        && r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(url).clicked()
+                    {
+                        open_url(url);
+                    }
+                });
+            }
+            ui.add_space(14.0);
+            ui.horizontal_wrapped(|ui| {
+                for (text, url) in [
+                    ("Code on GitHub", brand::REPO_URL.to_string()),
+                    ("Report a problem", format!("{}/issues/new/choose", brand::REPO_URL)),
+                    ("Roadmap", format!("{}/blob/main/docs/ROADMAP.md", brand::REPO_URL)),
+                ] {
+                    if secondary_button(ui, text).on_hover_text(&url).clicked() {
+                        open_url(&url);
+                    }
+                }
+            });
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new(
+                    "Built with Rust, egui, quinn (QUIC), openh264 and the IBM Plex fonts (SIL Open Font License).",
+                )
+                .size(12.0)
+                .color(FAINT),
+            );
+        });
+    }
+
+    fn help_card(&mut self, ui: &mut Ui) {
+        card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            section_title(ui, "Getting started");
+            ui.add_space(8.0);
+            let steps = [
+                "Open Lanes on both machines. They find each other on the network.",
+                "On the PCs page, pick the other machine and press Connect.",
+                "The first time, both show a six-digit code. If it's the same, allow it on both.",
+                "Its screens open here as windows, one per lane. Keys and mouse go to it.",
+            ];
+            for (i, step) in steps.iter().enumerate() {
+                ui.horizontal_top(|ui| {
+                    ui.label(RichText::new(format!("{}", i + 1)).font(mono_semibold(13.0)).color(ACCENT_2));
+                    ui.add_space(6.0);
+                    ui.add(egui::Label::new(RichText::new(*step).color(TEXT_2)).wrap());
+                });
+                ui.add_space(4.0);
+            }
+            ui.add_space(10.0);
+            section_title(ui, "In a lane");
+            ui.add_space(6.0);
+            let keys: &[(&str, &str)] = if cfg!(target_os = "macos") {
+                &[("⌃⌥⇧F", "Full screen on and off"), ("⌃⌥⇧Q", "Disconnect")]
+            } else {
+                &[
+                    ("Ctrl+Alt+Shift+F", "Full screen on and off"),
+                    ("Ctrl+Alt+Shift+Q", "Disconnect"),
+                    ("Lanes button, top left", "Lanes, quality, sound and more"),
+                ]
+            };
+            for (k, what) in keys {
+                ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(vec2(170.0, 20.0), Layout::left_to_right(Align::Center), |ui| {
+                        ui.set_min_width(170.0);
+                        ui.label(RichText::new(*k).font(mono(12.5)).color(TEXT));
+                    });
+                    ui.label(RichText::new(*what).color(TEXT_2));
+                });
+            }
+            ui.add_space(4.0);
+            ui.label(muted("All the keys: Keys page."));
+            ui.add_space(14.0);
+            section_title(ui, "Something not working?");
+            ui.add_space(6.0);
+            ui.label(muted(
+                "Check this PC tests the network, screen capture and permissions. The log helps with a problem \
+                 report (it holds machine names and addresses, so look through it first).",
+            ));
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
                 let what = if cfg!(target_os = "macos") { "Check this Mac" } else { "Check this PC" };
                 if secondary_button(ui, what).clicked() {
                     self.start_check(ui.ctx());
@@ -1805,24 +1944,13 @@ impl LanesApp {
                 if secondary_button(ui, "Open data folder").clicked() {
                     open_path(&lanes_core::store::data_dir());
                 }
-                ui.add_space(8.0);
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    let (r, _) = ui.allocate_exact_size(vec2(36.0, 36.0), egui::Sense::hover());
-                    paint_logo(ui.painter(), r);
-                    ui.add_space(4.0);
-                    ui.vertical(|ui| {
-                        ui.label(strong(brand::NAME, 15.0));
-                        let id = short_fingerprint(&self.ctl.fingerprint());
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(format!("Version {}", crate::cli::VERSION)).size(12.0).color(MUTED),
-                            )
-                            .truncate(),
-                        )
-                        .on_hover_text(format!("Version {} · This PC's ID {id}", crate::cli::VERSION));
-                    });
-                });
             });
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new("Ports: UDP 47800 (connections), UDP 47801 (finding PCs), TCP 47800 (download page).")
+                    .size(12.0)
+                    .color(FAINT),
+            );
         });
     }
 
@@ -2068,6 +2196,16 @@ fn combo(
 ) {
     // Truncated: a long choice doesn't make the box wider than asked (rows stay aligned).
     egui::ComboBox::from_id_salt(id).selected_text(selected).width(width).truncate().show_ui(ui, add);
+}
+
+/// Opens a web page in the default browser.
+fn open_url(url: &str) {
+    #[cfg(windows)]
+    let _ = std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", url]).spawn();
+    #[cfg(not(windows))]
+    let _ = std::process::Command::new(if cfg!(target_os = "macos") { "/usr/bin/open" } else { "xdg-open" })
+        .arg(url)
+        .spawn();
 }
 
 fn open_path(path: &std::path::Path) {

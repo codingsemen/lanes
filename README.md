@@ -38,8 +38,8 @@ open as windows on your monitors. Each remote screen is a **lane** (1–3, switc
 | First connection | Lanes |
 |---|---|
 | ![Pairing](docs/screenshots/pairing.png) | ![Lanes](docs/screenshots/lanes.png) |
-| **Keys** | **Settings** |
-| ![Keys](docs/screenshots/keys.png) | ![Settings](docs/screenshots/settings.png) |
+| **Keys** | **About** |
+| ![Keys](docs/screenshots/keys.png) | ![About](docs/screenshots/about.png) |
 
 ## Features
 
