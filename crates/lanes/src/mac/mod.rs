@@ -3,6 +3,7 @@
 
 pub mod audio;
 pub mod blackhole;
+pub mod camera_clients;
 pub mod capture;
 pub mod decode;
 pub mod encode;

@@ -15,6 +15,7 @@
 use anyhow::{Result, anyhow, bail};
 use lanes_core::logging;
 use lanes_engine::media::{BgraFrame, VideoSink};
+use std::collections::HashSet;
 use std::ffi::{c_char, c_void};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -263,8 +264,12 @@ static FEEDS: AtomicU64 = AtomicU64::new(0);
 
 /// The first look at whether an app still uses the camera, after the feed starts.
 const FIRST_CHECK: Duration = Duration::from_secs(20);
-/// The next looks, while an app uses it (each pause shows the app OBS's placeholder briefly).
-const CHECK_IN_USE: Duration = Duration::from_secs(300);
+/// The next looks, while an app uses it, when the log can't tell (each pause shows the app
+/// OBS's placeholder briefly).
+const CHECK_IN_USE: Duration = Duration::from_secs(600);
+/// After the last app watching (as the log shows) lets go, how long before the check: an app
+/// stopping and starting its camera again (Zoom does) stays a watcher.
+const LET_GO: Duration = Duration::from_secs(3);
 /// How long a paused feed waits for the device to stop. It stops within a few dozen
 /// milliseconds when no app reads; if it hasn't by then, an app reads and the feed goes on at
 /// once (a slow stop only means the camera stays on until the next look).
@@ -353,6 +358,16 @@ pub struct ObsCamera {
     av_tells: Option<bool>,
     /// The app last seen recording sound (a call), if any.
     recording: Option<String>,
+    /// When the feed started: processes starting a camera stream from shortly before on watch it.
+    active_since: Instant,
+    /// When an app made the camera run while Lanes didn't feed it.
+    arrived: Option<Instant>,
+    /// The processes watching the camera (from the log).
+    clients: HashSet<i32>,
+    /// Since when no watcher has a camera stream.
+    idle_since: Option<Instant>,
+    /// After a check found a watcher the log didn't show: how long until the next check.
+    backoff: Duration,
     /// When the device's state was logged last.
     logged: Instant,
     queue: Ref,
@@ -366,6 +381,7 @@ unsafe impl Send for ObsCamera {}
 
 impl ObsCamera {
     pub fn open() -> Result<Self> {
+        super::camera_clients::start();
         let (device, stream) = find().ok_or_else(|| {
             anyhow!(
                 "not found{} (start OBS's virtual camera once so macOS installs it; Lanes needs the camera \
@@ -410,6 +426,11 @@ impl ObsCamera {
                 check_at: now,
                 av_tells: None,
                 recording: None,
+                active_since: Instant::now(),
+                arrived: None,
+                clients: HashSet::new(),
+                idle_since: None,
+                backoff: Duration::ZERO,
                 logged: now,
                 queue,
                 format,
@@ -436,6 +457,8 @@ impl ObsCamera {
         }
         self.feeding = true;
         self.check_at = Instant::now() + FIRST_CHECK;
+        self.active_since = self.arrived.take().unwrap_or_else(Instant::now);
+        self.idle_since = None;
         true
     }
 
@@ -445,6 +468,44 @@ impl ObsCamera {
             // SAFETY: stops the stream this feed started.
             unsafe { CMIODeviceStopStream(self.device, self.stream) };
         }
+    }
+
+    /// Whether an app still watches, from the log: while one that started a camera stream since
+    /// the feed began still has it, no check (and no OBS picture). When the last one lets go,
+    /// the pause check confirms (nobody watches then).
+    fn watched(&mut self) -> bool {
+        let now = Instant::now();
+        let since = self.active_since.checked_sub(Duration::from_secs(5)).unwrap_or(self.active_since);
+        for pid in super::camera_clients::started_since(since) {
+            if self.clients.insert(pid) {
+                logging::info(format!("camera: {} watches OBS Virtual Camera", super::window_places::app_name(pid)));
+            }
+        }
+        self.clients.retain(|&pid| super::camera_clients::has_stream(pid));
+        if !self.clients.is_empty() {
+            self.idle_since = None;
+            return true;
+        }
+        if now < self.check_at && !self.backoff.is_zero() {
+            return true; // a check found a watcher the log didn't show: look again later
+        }
+        let idle = *self.idle_since.get_or_insert(now);
+        if now.duration_since(idle) < LET_GO {
+            return true;
+        }
+        let reads = self.app_reads();
+        logging::info(format!("camera: the last app watching let go; an app still reads it: {reads}"));
+        if reads {
+            // One the log didn't show: feed on, check again later and later (up to 10 minutes).
+            self.start();
+            self.backoff = (self.backoff * 2).clamp(Duration::from_secs(15), CHECK_IN_USE);
+            self.check_at = Instant::now() + self.backoff;
+        } else {
+            self.backoff = Duration::ZERO;
+            self.clients.clear();
+        }
+        self.want = reads;
+        reads
     }
 
     /// Pauses the feed and looks whether the device still runs (then an app reads it).
@@ -507,12 +568,21 @@ impl VideoSink for ObsCamera {
         if !self.feeding {
             // Only apps make it run now (or OBS itself, feeding its own picture).
             self.want = running(self.device).0;
+            if self.want {
+                // The app that just started it watches (the PC's camera takes a few seconds).
+                self.arrived.get_or_insert_with(Instant::now);
+            } else {
+                self.arrived = None;
+            }
             return Some(self.want);
+        }
+        if super::camera_clients::works() {
+            return Some(self.watched());
         }
         if Instant::now() < self.check_at {
             return Some(true);
         }
-        // An app recording sound (a call) is the sign that it still uses the camera too: then
+        // Without the log: an app recording sound (a call) is the sign that it still uses the camera too: then
         // there's no pause, and no OBS picture flashing up in the call. Looked at again in 30 s,
         // so the camera goes off soon after the call ends.
         if let Some(app) = recording_app() {
