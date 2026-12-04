@@ -22,15 +22,31 @@ Rule: fix and harden what exists before starting something new. New ideas go to 
 
 ## Next
 
-- Try a Mac viewing the PC: picture, keys (⌘Tab), mouse, scrolling speed, sound
-- Mac lane windows: overlay menu, remembered placement, lane switching while connected
-- Try camera on demand on a real call
+**Reliability**
+- Switching windows and screens on the Mac needs one click, and the keyboard follows (logging
+  is in, waiting for logs from daily use)
+- Copy and paste between Mac windows and between the machines, every time
 - The PC's own standby connection to the Mac times out every few seconds (the Mac's works)
+- Try camera on demand on a real call
+
+**Performance**
 - Mac sends ~30 fps when 60 is asked for: find out why
-- Higher frame rates: virtual screens at 120 Hz (they run at 60 Hz), and encoding faster than
-  ~12 ms per 1440p frame
 - Draw the other machine's pointer locally (its shape, no delay)
 - Adaptive bitrate from loss and round trip
+- Higher frame rates: virtual screens at 120 Hz (they run at 60 Hz), and encoding faster than
+  ~12 ms per 1440p frame. Only offered once it's measured
+
+**Release**
+- Apple Developer account: own camera and microphone drivers (no OBS or BlackHole), notarized
+  Mac builds without the Gatekeeper warning
+- Windows code signing (SignPath Foundation, free for open source)
+- A tagged release instead of only the latest main build
+
+**Mac viewing a PC**
+- Try it: picture, keys (⌘Tab), mouse, scrolling speed, sound
+- Lane windows: overlay menu, remembered placement, lane switching while connected
+
+**Smaller**
 - Colour: BT.709 for VideoToolbox output
 - Microphone: echo cancellation, clock drift handled by rate, not trimming
 
@@ -49,4 +65,4 @@ Rule: fix and harden what exists before starting something new. New ideas go to 
 - AV1 where the host has a hardware encoder
 - Kick a single viewer, light theme, the other machine's real screen count in lane settings
 - Wake-on-LAN, paired PCs on other subnets, Linux client
-- Code signing for Windows, firewall rule on first start, Apple Developer ID for own drivers
+- Firewall rule on first start
