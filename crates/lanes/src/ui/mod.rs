@@ -1,6 +1,7 @@
 //! The Lanes window.
 
 mod app;
+mod living_logo;
 #[cfg(windows)]
 mod preview;
 pub mod theme;

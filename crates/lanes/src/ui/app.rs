@@ -35,6 +35,8 @@ pub struct LanesApp {
     check: Option<CheckState>,
     /// Newest pairing request the window was brought forward for.
     surfaced_request: Option<u64>,
+    /// The moving logo on the About page.
+    living_logo: super::living_logo::LivingLogo,
     /// The PC picked in the list (its route and choices show under it).
     selected: Option<lanes_engine::trust::Fingerprint>,
     /// Frames per second of the session, once a second (the last minute).
@@ -137,6 +139,7 @@ impl LanesApp {
             quitting: false,
             check: None,
             surfaced_request: None,
+            living_logo: Default::default(),
             selected: None,
             fps: Default::default(),
             sampled: None,
@@ -1804,6 +1807,15 @@ impl LanesApp {
             ui.add_space(20.0);
             ui.vertical(|ui| {
                 ui.set_width(col);
+                // Only animates while it can be seen (a hidden window gets no frames from it).
+                let minimized = ui.input(|i| i.viewport().minimized.unwrap_or(false));
+                if !self.hidden && !minimized {
+                    card(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        self.living_logo.show(ui, 190.0);
+                    });
+                    ui.add_space(16.0);
+                }
                 self.help_card(ui);
             });
         });
