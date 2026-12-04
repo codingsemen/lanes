@@ -1,6 +1,6 @@
 <p align="center"><img src="crates/lanes/assets/logo-512.png" width="96" alt="Lanes logo"></p>
 <h1 align="center">Lanes</h1>
-<p align="center"><b>Your PCs, side by side.</b><br>Low-latency remote desktop between your own PCs and Macs on the LAN.</p>
+<p align="center"><b>Your PCs, side by side.</b><br>A software KVM for your home network: your other PCs and Macs open as windows on the monitors you already have.<br>No extra hardware, no account, no cloud.</p>
 <p align="center">
   <a href="https://github.com/codingsemen/lanes/actions/workflows/ci.yml"><img src="https://github.com/codingsemen/lanes/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="#license"><img src="https://img.shields.io/badge/license-MIT%20or%20Apache--2.0-blue" alt="License: MIT or Apache-2.0"></a>
@@ -24,30 +24,50 @@ open as windows on your monitors. Each remote screen is a **lane** (1–3, switc
 
 ## Why Lanes
 
-- **Your machines only.** No account, no cloud, no subscription. Machines find each other on the
-  LAN and talk directly, encrypted.
-- **More screens than you have.** A Mac without enough screens gets virtual ones, sized like your
-  monitors, so a laptop can fill a three-monitor desk.
-- **Everything goes along.** Sound, clipboard, and your PC's microphone and camera, which a Mac's
-  call apps can use.
-- **Feels local.** Around 60 fps over QUIC, hardware video where the machine has it, and your
-  Windows shortcuts working on the Mac.
-- **One app, every machine.** Every machine shares and connects at the same time, starts at login
-  and updates itself from a paired machine.
+### No KVM switch, no second set of cables
+
+Two computers on one desk usually means a KVM switch, a tangle of cables and pressing a button to
+flip between them. Lanes needs none of that. The other machine's screens open as windows next to
+your own, so you see both at once and move between them with a click. A laptop even gets
+virtual screens, so it can fill a three-monitor desk it was never plugged into.
+
+### Your work machine, from anywhere at home
+
+Leave the work laptop in its corner and use it from the PC you actually sit at, or the other way
+around. Sound, clipboard, your microphone and your camera come along, so calls work from there
+too. Your Windows shortcuts keep working on a Mac.
+
+### Fully local, nothing leaves your network
+
+No account, no sign-up, no subscription, no telemetry. There is no Lanes server: machines find
+each other on your network and talk directly, encrypted, and nothing is uploaded or stored
+anywhere but on your own machines. Lanes even updates itself from a paired machine instead of the
+internet.
+
+| | Lanes | KVM switch | Cloud remote desktop |
+|---|---|---|---|
+| Extra hardware | None | Switch and cables | None |
+| Both machines at once | Yes, side by side | No, you switch | Usually one window |
+| Account | None | None | Usually required |
+| Your screen travels through | Your network only | Cables | Often the vendor's servers |
+| Works away from home | No, local network only | No | Yes |
+
+## Features
+
+- **Feels local:** 1–3 lanes at up to 60 fps (virtual screens run at 60 Hz) over QUIC, with
+  hardware video where the machine has it, windowed or full screen
+- **Everything goes along:** sound both ways, clipboard text both ways, microphone and camera from
+  the PC to a Mac (BlackHole, OBS Virtual Camera)
+- **Full keyboard:** Windows key, Alt+Tab and Ctrl+Esc go to the other machine
+- **One app, every machine:** every machine shares and connects at the same time, starts at login
+  and updates itself from a paired machine
+- A PC views a Mac, and a Mac views a PC (new, being tried)
 
 | First connection | Lanes |
 |---|---|
 | ![Pairing](docs/screenshots/pairing.png) | ![Lanes](docs/screenshots/lanes.png) |
 | **Keys** | **About** |
 | ![Keys](docs/screenshots/keys.png) | ![About](docs/screenshots/about.png) |
-
-## Features
-
-- 1–3 lanes at up to 60 fps (virtual screens run at 60 Hz), windowed or full screen
-- A PC views a Mac, and a Mac views a PC (new, being tried)
-- Sound both ways, microphone and camera from the PC to a Mac (BlackHole, OBS Virtual Camera)
-- Clipboard text both ways
-- Full keyboard: Windows key, Alt+Tab and Ctrl+Esc go to the other machine
 
 ## Install
 
@@ -100,6 +120,8 @@ Shift still selects. Windows+C stops a command in Terminal.
   every session.
 - Every machine has its own certificate. Paired machines are pinned, so a spoofed IP or name gets
   nowhere. A new machine needs the same code confirmed on both sides.
+- No internet: Lanes itself never contacts anything outside your network. The only exception is
+  Homebrew, when you ask a Mac to install the microphone or camera driver.
 - Local network only. Visible on the network: each machine's name, version and fingerprint, and
   the plain-HTTP download page (turn it off once you don't need it).
 
