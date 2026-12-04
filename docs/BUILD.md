@@ -21,25 +21,27 @@ From Linux: `scripts/build-windows-on-linux.sh` (mingw-w64, `rust-1.97-src`) →
 
 ## Mac (Apple Silicon)
 
-`scripts/mac-build-local.sh` builds, signs and replaces the installed Lanes.app, then starts it.
-The first time, pass the signing certificate: `scripts/mac-build-local.sh path/to/lanes.p12`
-(imported into the login keychain, never copied into the repo). `scripts/build-macos-app.sh`
-builds `dist/Lanes.app` and `dist/Lanes-macOS.zip` (as CI does).
+`scripts/mac-build-local.sh` builds, replaces the installed Lanes.app and starts it.
+`scripts/build-macos-app.sh` only builds `dist/Lanes.app` and `dist/Lanes-macOS.zip` (as CI does).
+No certificate is needed: without one, builds are signed ad hoc. That works, but macOS asks for
+its permissions again after every build.
 
-Signing keeps macOS permissions across builds: always the same self-signed certificate, from the
-repo secrets `MACOS_CERT_P12` / `MACOS_CERT_PASSWORD` in CI. The private key is never in git.
-Without it (forks, pull requests) builds are signed ad hoc and macOS asks for permissions again.
-
-Your own certificate (OpenSSL 3, e.g. `brew install openssl@3`):
+To keep the permissions, make a signing certificate of your own once (OpenSSL 3, e.g.
+`brew install openssl@3`) and pass it the first time:
 
 ```
 openssl req -x509 -newkey rsa:2048 -keyout key.pem -out cert.pem -days 3650 -nodes \
   -subj "/CN=Lanes Code Signing" -addext "keyUsage=critical,digitalSignature" \
   -addext "extendedKeyUsage=critical,codeSigning" -addext "basicConstraints=critical,CA:false"
 openssl pkcs12 -export -legacy -inkey key.pem -in cert.pem -name "Lanes Code Signing" -out lanes.p12
+scripts/mac-build-local.sh path/to/lanes.p12
 ```
 
-Keep `lanes.p12` and its password outside the repo.
+It goes into your login keychain. Keep `lanes.p12` and its password out of the repo.
+
+The official builds are signed in CI with the maintainer's certificate, kept as the GitHub
+secrets `MACOS_CERT_P12` and `MACOS_CERT_PASSWORD`. Forks and pull requests don't get them and
+are signed ad hoc.
 
 ## Versions
 

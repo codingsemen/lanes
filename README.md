@@ -14,16 +14,13 @@
 > [!WARNING]
 > **Built entirely by AI. I have not reviewed a single line of this code, and I don't know any Rust.**
 > Every line in this repository was written by AI coding agents. My part was the idea, the product
-> decisions, testing on my own machines and directing the work. This project shows what one
-> person can build with AI. The code has not been reviewed or audited by a human, so read it
-> before you rely on it.
+> decisions, testing on my own machines and directing the work. The code has not been reviewed
+> or audited by a human, so read it before you rely on it.
 
 Open Lanes on two machines and they find each other. Pair once, and the other machine's screens
 open as windows on your monitors. Each remote screen is a **lane** (1–3, switch any time).
 
 ![Lanes: connecting from a Windows PC and working on the Mac](docs/media/demo.gif)
-
-[Full demo video (MP4, 43 s)](docs/media/demo.mp4)
 
 ## Why Lanes
 
