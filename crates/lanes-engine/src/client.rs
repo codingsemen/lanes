@@ -215,12 +215,15 @@ pub async fn run(
         // letting go of it) is tried again every 2 s for as long as the session runs.
         threads.push(std::thread::Builder::new().name("camera-send".into()).spawn(move || {
             let mut told: Option<String> = None;
+            let mut packetizer =
+                lanes_proto::video::Packetizer::new(lanes_proto::video::CAMERA, lanes_proto::video::DEFAULT_FEC_GROUP)
+                    .with_stream(stream_tag);
             while !stop.load(Ordering::Relaxed) && conn.close_reason().is_none() {
                 if !wanted.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_millis(100));
                     continue;
                 }
-                match make().and_then(|camera| send_camera(&conn, camera, stream_tag, &stop, &wanted)) {
+                match make().and_then(|camera| send_camera(&conn, camera, &mut packetizer, &stop, &wanted)) {
                     Ok(()) if !wanted.load(Ordering::Relaxed) => logging::info("camera: off"),
                     Ok(()) => break,
                     Err(e) => {
@@ -434,17 +437,18 @@ pub async fn run(
 /// Camera → H.264 → datagrams (`video::CAMERA`), until `stop` or the connection ends. A keyframe
 /// every second: the host has no way to ask for one, and a lost picture heals within a second.
 /// Also returns when the camera isn't `wanted` any more (it's let go of, so its light goes off).
+/// Sends the camera until it's not wanted any more. `packetizer` lives as long as the session:
+/// the host drops pictures numbered below the last it got, so a camera turned on again must go
+/// on counting where it stopped.
 fn send_camera(
     conn: &quinn::Connection,
     mut camera: Box<dyn Capturer>,
-    tag: u16,
+    packetizer: &mut lanes_proto::video::Packetizer,
     stop: &AtomicBool,
     wanted: &AtomicBool,
 ) -> Result<()> {
-    use lanes_proto::video::{CAMERA, DEFAULT_FEC_GROUP, Packetizer};
     let (w, h) = camera.size();
     let mut encoder = H264Encoder::new(w & !1, h & !1, CAMERA_FPS, camera_kbps(w, h))?;
-    let mut packetizer = Packetizer::new(CAMERA, DEFAULT_FEC_GROUP).with_stream(tag);
     logging::info(format!("camera: sending {w}x{h} with {}", encoder.name()));
     let mut n = 0u32;
     while !stop.load(Ordering::Relaxed) && wanted.load(Ordering::Relaxed) && conn.close_reason().is_none() {

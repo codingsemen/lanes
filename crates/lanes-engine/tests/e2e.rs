@@ -348,8 +348,12 @@ async fn the_camera_goes_on_only_while_an_app_on_the_host_uses_it() {
     assert_eq!(host.camera_seen.load(Ordering::Relaxed), 0);
 
     host.camera_used.store(true, Ordering::Relaxed);
+    let first = std::time::Instant::now();
     wait_for("camera pictures", Duration::from_secs(15), || host.camera_seen.load(Ordering::Relaxed) >= 10).await;
+    let first = first.elapsed();
     assert_eq!(opened.load(Ordering::Relaxed), 1);
+    // Long enough on that the picture numbers are well past where a restarted count would begin.
+    tokio::time::sleep(Duration::from_secs(4)).await;
 
     host.camera_used.store(false, Ordering::Relaxed);
     tokio::time::sleep(Duration::from_secs(3)).await; // it's let go of
@@ -358,7 +362,13 @@ async fn the_camera_goes_on_only_while_an_app_on_the_host_uses_it() {
     assert_eq!(host.camera_seen.load(Ordering::Relaxed), seen, "no pictures once no app uses it");
 
     host.camera_used.store(true, Ordering::Relaxed);
+    let again = std::time::Instant::now();
     wait_for("camera again", Duration::from_secs(15), || host.camera_seen.load(Ordering::Relaxed) >= seen + 10).await;
+    assert!(
+        again.elapsed() <= first + Duration::from_secs(2),
+        "pictures again as quickly as the first time ({:?}, first {first:?})",
+        again.elapsed()
+    );
     assert_eq!(opened.load(Ordering::Relaxed), 2);
     stop.send(true).unwrap();
     assert_eq!(client.await.unwrap().unwrap(), Ended::Local);
