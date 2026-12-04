@@ -1,0 +1,34 @@
+name: Bug report
+description: Something doesn't work as it should
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected and what happened instead.
+    validations:
+      required: true
+  - type: input
+    id: viewing
+    attributes:
+      label: Viewing machine
+      description: Windows or macOS version, and the Lanes build (bottom right of the window, or `lanes --version`).
+      placeholder: Windows 11 24H2, 0.0.0-ci.123+abc1234
+    validations:
+      required: true
+  - type: input
+    id: viewed
+    attributes:
+      label: Machine being viewed
+      placeholder: macOS 15.2, 0.0.0-ci.123+abc1234
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: |
+        `lanes.log` from both machines: `%APPDATA%\Lanes\logs\` on Windows, `~/Library/Application Support/Lanes/logs/` on a Mac.
+        They hold machine names, addresses and app names. Look through them before you post.
+      render: text
