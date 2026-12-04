@@ -1,11 +1,33 @@
 <p align="center"><img src="crates/lanes/assets/logo-512.png" width="96" alt="Lanes logo"></p>
 <h1 align="center">Lanes</h1>
 <p align="center"><b>Your PCs, side by side.</b><br>Low-latency remote desktop between your own PCs and Macs on the LAN.</p>
+<p align="center">
+  <a href="https://github.com/codingsemen/lanes/actions/workflows/ci.yml"><img src="https://github.com/codingsemen/lanes/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="#license"><img src="https://img.shields.io/badge/license-MIT%20or%20Apache--2.0-blue" alt="License: MIT or Apache-2.0"></a>
+  <img src="https://img.shields.io/badge/platforms-Windows%20%7C%20macOS-lightgrey" alt="Windows and macOS">
+</p>
+<p align="center">
+  <a href="https://github.com/codingsemen/lanes/releases/download/latest/lanes.exe"><b>Download for Windows</b></a> ·
+  <a href="https://github.com/codingsemen/lanes/releases/download/latest/Lanes-macOS.zip"><b>Download for Mac</b></a>
+</p>
 
 Open Lanes on two machines and they find each other. Pair once, and the other machine's screens
 open as windows on your monitors. Each remote screen is a **lane** (1–3, switch any time).
 
 ![PCs on the network](docs/screenshots/pcs.png)
+
+## Why Lanes
+
+- **Your machines only.** No account, no cloud, no subscription. Machines find each other on the
+  LAN and talk directly, encrypted.
+- **More screens than you have.** A Mac without enough screens gets virtual ones, sized like your
+  monitors, so a laptop can fill a three-monitor desk.
+- **Everything goes along.** Sound, clipboard, and your PC's microphone and camera, which a Mac's
+  call apps can use.
+- **Feels local.** 30–120 fps over QUIC, hardware video where the machine has it, and your
+  Windows shortcuts working on the Mac.
+- **One app, every machine.** Every machine shares and connects at the same time, starts at login
+  and updates itself from a paired machine.
 
 | First connection | Lanes |
 |---|---|
@@ -15,24 +37,28 @@ open as windows on your monitors. Each remote screen is a **lane** (1–3, switc
 
 ## Features
 
-- 1–3 lanes at 30–120 fps, windowed or full screen; a Mac adds virtual screens when it has too few
+- 1–3 lanes at 30–120 fps, windowed or full screen, virtual screens on a Mac
 - A PC views a Mac, and a Mac views a PC (new, being tried)
-- Sound both ways; microphone and camera from the PC to a Mac (BlackHole, OBS Virtual Camera)
+- Sound both ways, microphone and camera from the PC to a Mac (BlackHole, OBS Virtual Camera)
 - Clipboard text both ways
 - Full keyboard: Windows key, Alt+Tab and Ctrl+Esc go to the other machine
-- Every machine shares and connects at the same time
-- Starts at login in the background; updates itself from a paired PC
 
 ## Install
 
-Every Lanes on Windows serves a download page (**Settings → Download page**, e.g.
-`http://192.168.1.20:47800`). Open it on the other machine and paste the line it shows:
+Download Lanes for [Windows](https://github.com/codingsemen/lanes/releases/download/latest/lanes.exe)
+or [Mac](https://github.com/codingsemen/lanes/releases/download/latest/Lanes-macOS.zip) (built
+from `main` on every push). Windows builds aren't code-signed yet, so SmartScreen asks once.
+Mac builds aren't notarized: after the first try to open it, allow it under **System Settings →
+Privacy & Security → Open Anyway**.
+
+Once one machine has it, the others can get it from there: every Lanes on Windows serves a
+download page (**Settings → Download page**, e.g. `http://192.168.1.20:47800`). Open it on the
+other machine and paste the line it shows:
 
 - **Windows:** `irm http://…/install.ps1 | iex` (no admin rights needed)
 - **Mac:** `curl -fsSL http://…/install-mac.sh | sh`
 
-Builds of `main` are also on the [Latest main build](https://github.com/codingsemen/lanes/releases/tag/latest)
-pre-release. Building: [docs/BUILD.md](docs/BUILD.md).
+Building it yourself: [docs/BUILD.md](docs/BUILD.md).
 
 ## Use
 
@@ -66,7 +92,7 @@ Shift still selects. Windows+C stops a command in Terminal.
 
 - QUIC with TLS 1.3: picture, sound, input, clipboard, mic and camera are encrypted, with new keys
   every session.
-- Every machine has its own certificate; paired machines are pinned, so a spoofed IP or name gets
+- Every machine has its own certificate. Paired machines are pinned, so a spoofed IP or name gets
   nowhere. A new machine needs the same code confirmed on both sides.
 - Local network only. Visible on the network: each machine's name, version and fingerprint, and
   the plain-HTTP download page (turn it off once you don't need it).
@@ -75,9 +101,28 @@ Details and how to report a vulnerability: [SECURITY.md](SECURITY.md).
 
 ## How it works
 
-Screen capture → H.264/HEVC (hardware on a Mac) → QUIC datagrams with error correction → hardware
-decode and Direct3D on the viewing PC. Input, control and clipboard on a reliable stream. Ports:
-UDP 47800 (connections), UDP 47801 (discovery), TCP 47800 (download page).
+```mermaid
+flowchart LR
+  subgraph Shared["Machine being viewed"]
+    C["Screen capture<br>ScreenCaptureKit · DXGI"] --> E["H.264 / HEVC<br>VideoToolbox · openh264"]
+  end
+  subgraph Viewer["Viewing machine"]
+    D["Hardware decode<br>Media Foundation · VideoToolbox"] --> W["Lane windows<br>Direct3D 11 · Core Animation"]
+  end
+  E -- "QUIC datagrams<br>with parity" --> D
+  W -. "input, clipboard, sound,<br>mic, camera (QUIC streams)" .-> Shared
+```
+
+One QUIC connection (TLS 1.3, both sides pinned) per session: the picture as datagrams with
+parity per group, so a lost packet doesn't wait for a resend, and everything else on reliable
+streams. Ports: UDP 47800 (connections), UDP 47801 (discovery), TCP 47800 (download page).
+
+| Crate | What's in it |
+|---|---|
+| [`lanes-proto`](crates/lanes-proto) | Wire protocol: control messages, video packetization with parity |
+| [`lanes-engine`](crates/lanes-engine) | QUIC sessions, discovery, pairing and trust, host and client loops, end-to-end tests |
+| [`lanes-core`](crates/lanes-core) | Settings, logging, display geometry |
+| [`lanes`](crates/lanes) | The app: egui interface, Windows and macOS capture, codecs, input, sound, camera |
 
 `lanes --help` lists the command-line tools (host, discover, connect, devices, diagnose, …).
 Data: `%APPDATA%\Lanes\` or `~/Library/Application Support/Lanes/`.
@@ -85,12 +130,18 @@ Data: `%APPDATA%\Lanes\` or `~/Library/Application Support/Lanes/`.
 ## Limitations
 
 - A Windows PC being viewed: software H.264, no virtual screens.
-- A Mac viewing a PC: no overlay menu yet; ⌘Tab and ⌘Space need the Accessibility permission.
+- A Mac viewing a PC: no overlay menu yet, and ⌘Tab and ⌘Space need the Accessibility permission.
 - Clipboard: text only. AltGr characters may differ on a Mac layout.
+
+## Status
+
+Early, and used every day by its author between a Windows PC and a Mac. Bug reports with logs
+are very welcome ([CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ## License
 
 MIT or Apache-2.0, at your option ([LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE)).
 The IBM Plex fonts are under the SIL Open Font License ([crates/lanes/assets/fonts](crates/lanes/assets/fonts)).
 
-[Roadmap](docs/ROADMAP.md) · [Building](docs/BUILD.md) · [Design notes](docs/DESIGN.md)
+Made by [Semen](https://github.com/codingsemen) · [Roadmap](docs/ROADMAP.md) ·
+[Building](docs/BUILD.md) · [Design notes](docs/DESIGN.md)

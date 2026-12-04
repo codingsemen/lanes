@@ -6,18 +6,18 @@ Rule: fix and harden what exists before starting something new. New ideas go to 
 
 - Own engine in Rust: QUIC/TLS 1.3, video datagrams with error correction, end-to-end tests
 - Discovery, pairing confirmed on both sides, pinned certificates, local network only
-- 1–3 lanes at 30–120 fps, overlay menu, full screen, live switching; virtual screens on a Mac
+- 1–3 lanes at 30–120 fps, overlay menu, full screen, live switching, virtual screens on a Mac
 - Mac: ScreenCaptureKit capture, VideoToolbox H.264/HEVC, permissions and firewall checks,
   stable signing, VPN support (remembered PCs, standby connections, LAN-pinned sockets)
 - Windows on the Mac's virtual screens go back there when Lanes makes them again
 - Viewing PC: Media Foundation hardware decoding, Direct3D 11 lane windows
-- Sound from a Mac; microphone (BlackHole) and camera (OBS Virtual Camera) to a Mac; camera only
-  while an app uses it; clipboard text both ways
-- Keyboard: Windows key and its shortcuts, Alt+Tab, Ctrl+Esc; Ctrl → ⌘, Windows → ⌃, Alt → ⌥;
+- Sound from a Mac, microphone (BlackHole) and camera (OBS Virtual Camera) to a Mac, camera only
+  while an app uses it, clipboard text both ways
+- Keyboard: Windows key and its shortcuts, Alt+Tab, Ctrl+Esc, Ctrl → ⌘, Windows → ⌃, Alt → ⌥,
   Windows shortcuts on a Mac
 - Mac views a PC: VideoToolbox decoding into IOSurfaces, lane windows, keys through an event
-  tap (⌘ → Ctrl, ⌃ → Windows, ⌥ → Alt), mouse and scrolling; sound from a PC (WASAPI loopback)
-- Download page with one-line installers; updates between paired PCs; start at login
+  tap (⌘ → Ctrl, ⌃ → Windows, ⌥ → Alt), mouse and scrolling, sound from a PC (WASAPI loopback)
+- Download page with one-line installers, updates between paired PCs, start at login
 - "Signal" design
 
 ## Next
@@ -30,21 +30,21 @@ Rule: fix and harden what exists before starting something new. New ideas go to 
 - Draw the other machine's pointer locally (its shape, no delay)
 - Adaptive bitrate from loss and round trip
 - Colour: BT.709 for VideoToolbox output
-- Microphone: echo cancellation; clock drift handled by rate, not trimming
+- Microphone: echo cancellation, clock drift handled by rate, not trimming
 
 ## Ideas
 
-- Over the internet: paired machines only; Tailscale addresses first, then built in with iroh
-  (hole punching, relay fallback); needs real congestion control and adaptive bitrate
+- Over the internet: paired machines only. Tailscale addresses first, then built in with iroh
+  (hole punching, relay fallback). Needs real congestion control and adaptive bitrate
 - Windows PC as host: GPU encoding (NVENC/AMF/QSV), virtual displays (IddCx)
 - Mac viewing a PC: Mac shortcuts turned into Windows' (⌘← → Home, …), microphone and camera to the PC
 - Windows shortcuts: plain keys in the Mac's Terminal (needs the front app), AltGr characters,
   Win+E, Win+D, Alt+←/→
-- Pairing: code bound to the connection (TLS exporter), or typed instead of compared;
+- Pairing: code bound to the connection (TLS exporter), or typed instead of compared,
   standby connections only from paired devices
-- Clipboard pictures and files; send the camera without viewing
+- Clipboard pictures and files, send the camera without viewing
 - Run as a service (UAC prompts, lock screen)
 - AV1 where the host has a hardware encoder
-- Kick a single viewer; light theme; the other machine's real screen count in lane settings
-- Wake-on-LAN; paired PCs on other subnets; Linux client
-- Code signing for Windows; firewall rule on first start; Apple Developer ID for own drivers
+- Kick a single viewer, light theme, the other machine's real screen count in lane settings
+- Wake-on-LAN, paired PCs on other subnets, Linux client
+- Code signing for Windows, firewall rule on first start, Apple Developer ID for own drivers

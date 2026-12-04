@@ -16,8 +16,8 @@ None covers everything, so Lanes is its own engine (Parsec-style) with these as 
 
 ## Decisions
 
-- **Rust**, one native program per platform; the `windows` crate for Win32/COM/Media Foundation.
-- **QUIC** (TLS 1.3): video as datagrams with parity, everything else on streams; one connection
+- **Rust**, one native program per platform, the `windows` crate for Win32/COM/Media Foundation.
+- **QUIC** (TLS 1.3): video as datagrams with parity, everything else on streams, one connection
   per session, encrypted and mutually authenticated.
 - **Lanes = screens:** each remote screen is its own stream and window. A Mac adds virtual
   screens (CGVirtualDisplay) when it has too few. Separate Windows sessions (several logins) need
@@ -27,7 +27,7 @@ None covers everything, so Lanes is its own engine (Parsec-style) with these as 
   dongles and the like.
 - **No drivers of our own:** only signed third-party ones (writing Mac audio/camera drivers would
   need an Apple Developer ID).
-- **Keys by position**, translated to the Mac's modifiers; Windows shortcuts are turned into the
+- **Keys by position**, translated to the Mac's modifiers. Windows shortcuts are turned into the
   Mac's on the PC.
 
 ## Sources
