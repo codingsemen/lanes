@@ -269,6 +269,74 @@ const CHECK_IN_USE: Duration = Duration::from_secs(300);
 /// milliseconds when no app reads; if it hasn't by then, an app reads and the feed goes on at
 /// once (a slow stop only means the camera stays on until the next look).
 const PAUSE: Duration = Duration::from_millis(250);
+/// How often to look whether an app still records sound (no pause needed for that).
+const RECORDING_CHECK: Duration = Duration::from_secs(30);
+
+/// An app (not a part of macOS) recording sound right now, by name: macOS 14.4 and later list
+/// each process's audio input. `None` when none does, or when macOS can't tell.
+fn recording_app() -> Option<String> {
+    #[repr(C)]
+    struct Address {
+        selector: u32,
+        scope: u32,
+        element: u32,
+    }
+    #[link(name = "CoreAudio", kind = "framework")]
+    unsafe extern "C" {
+        fn AudioObjectGetPropertyDataSize(id: u32, a: *const Address, qs: u32, q: *const c_void, size: *mut u32)
+        -> i32;
+        fn AudioObjectGetPropertyData(
+            id: u32,
+            a: *const Address,
+            qs: u32,
+            q: *const c_void,
+            size: *mut u32,
+            data: *mut c_void,
+        ) -> i32;
+    }
+    let addr =
+        |sel: &[u8; 4]| Address { selector: u32::from_be_bytes(*sel), scope: u32::from_be_bytes(*b"glob"), element: 0 };
+    let read_u32 = |object: u32, sel: &[u8; 4]| -> Option<u32> {
+        let mut v = 0u32;
+        let mut size = 4u32;
+        // SAFETY: a 4-byte value for a 4-byte property.
+        let err = unsafe {
+            AudioObjectGetPropertyData(object, &addr(sel), 0, std::ptr::null(), &mut size, (&mut v as *mut u32).cast())
+        };
+        (err == 0).then_some(v)
+    };
+    let list = addr(b"prs#"); // kAudioHardwarePropertyProcessObjectList
+    let mut size = 0u32;
+    // SAFETY: the system object (1) and a valid address.
+    if unsafe { AudioObjectGetPropertyDataSize(1, &list, 0, std::ptr::null(), &mut size) } != 0 {
+        return None;
+    }
+    let mut ids = vec![0u32; size as usize / 4];
+    // SAFETY: a buffer of the size CoreAudio gave.
+    if unsafe { AudioObjectGetPropertyData(1, &list, 0, std::ptr::null(), &mut size, ids.as_mut_ptr().cast()) } != 0 {
+        return None;
+    }
+    let own = std::process::id();
+    for id in ids.into_iter().take(size as usize / 4) {
+        if read_u32(id, b"piri") != Some(1) {
+            continue; // kAudioProcessPropertyIsRunningInput
+        }
+        let Some(pid) = read_u32(id, b"ppid") else { continue }; // kAudioProcessPropertyPID
+        if pid == own {
+            continue;
+        }
+        // Apps only: macOS's own listeners (Siri and the like) record all the time.
+        let Some(app) = objc2_app_kit::NSRunningApplication::runningApplicationWithProcessIdentifier(pid as i32) else {
+            continue;
+        };
+        let path = app.executableURL().and_then(|u| u.path()).map(|p| p.to_string()).unwrap_or_default();
+        if path.is_empty() || path.starts_with("/System/") || path.starts_with("/usr/") {
+            continue;
+        }
+        return Some(app.localizedName().map_or(path, |n| n.to_string()));
+    }
+    None
+}
 
 pub struct ObsCamera {
     /// This feed's number (see `FEEDER`).
@@ -283,6 +351,8 @@ pub struct ObsCamera {
     check_at: Instant,
     /// Whether AVFoundation's "in use by another app" proved right while feeding.
     av_tells: Option<bool>,
+    /// The app last seen recording sound (a call), if any.
+    recording: Option<String>,
     /// When the device's state was logged last.
     logged: Instant,
     queue: Ref,
@@ -339,6 +409,7 @@ impl ObsCamera {
                 want: true,
                 check_at: now,
                 av_tells: None,
+                recording: None,
                 logged: now,
                 queue,
                 format,
@@ -441,6 +512,18 @@ impl VideoSink for ObsCamera {
         if Instant::now() < self.check_at {
             return Some(true);
         }
+        // An app recording sound (a call) is the sign that it still uses the camera too: then
+        // there's no pause, and no OBS picture flashing up in the call. Looked at again in 30 s,
+        // so the camera goes off soon after the call ends.
+        if let Some(app) = recording_app() {
+            if self.recording.as_deref() != Some(app.as_str()) {
+                logging::info(format!("camera: {app} records sound: the camera stays on without checking"));
+                self.recording = Some(app);
+            }
+            self.check_at = Instant::now() + RECORDING_CHECK;
+            return Some(true);
+        }
+        self.recording = None;
         let av = in_use_by_others();
         if self.av_tells == Some(true) && av == Some(true) {
             self.check_at = Instant::now() + CHECK_IN_USE;
