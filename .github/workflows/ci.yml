@@ -52,6 +52,10 @@ jobs:
           gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --generate-notes
           gh release upload "$GITHUB_REF_NAME" target/release/lanes.exe --clobber
 
+  # Checks on a real Apple Silicon Mac: lints, tests, and the app capturing this Mac's screen.
+  # GitHub's Apple Silicon Macs are sometimes all busy, and then this job is cancelled after 15
+  # minutes without running. The Mac app itself comes from macos-build, so that doesn't hold up
+  # the downloads.
   macos:
     runs-on: macos-latest # Apple Silicon
     steps:
@@ -65,6 +69,50 @@ jobs:
 
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+
+      - name: Version
+        run: ./scripts/ci-version.sh >> "$GITHUB_ENV"
+      - run: ./scripts/build-macos-app.sh # signed ad hoc: only for the checks below
+      - name: Diagnose (screen capture on the runner; informational)
+        continue-on-error: true
+        timeout-minutes: 2
+        run: ./dist/Lanes.app/Contents/MacOS/lanes diagnose --input
+      - name: End to end on the Mac (real capture → QUIC → client; informational)
+        continue-on-error: true
+        timeout-minutes: 3
+        run: |
+          lanes=./dist/Lanes.app/Contents/MacOS/lanes
+          export LANES_NO_PIN=1 # both ends on this Mac: 127.0.0.1 isn't on the LAN adapter
+          export LANES_HOME="$RUNNER_TEMP/host"
+          mkdir -p "$LANES_HOME" && echo '{"host":{"port":47900,"name":"CI Mac"}}' > "$LANES_HOME/settings.json"
+          $lanes host --accept-new > "$RUNNER_TEMP/host.log" 2>&1 &
+          sleep 4
+          export LANES_HOME="$RUNNER_TEMP/client"
+          $lanes set-lanes 1
+          $lanes connect 127.0.0.1:47900 --seconds 8 | tee "$RUNNER_TEMP/client.log"
+          kill %1 || true
+          cat "$RUNNER_TEMP/host.log"
+          grep -q "fps" "$RUNNER_TEMP/client.log"
+          ! grep -q "from This PC" "$RUNNER_TEMP/host.log" # the Mac's own name is used
+
+
+  # The Mac app (Apple Silicon), built on an Intel Mac: those are free when the Apple Silicon
+  # ones are busy. Cross-compiled, so the tests here run the Intel build of the same code.
+  macos-build:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+
+      - run: cargo clippy --workspace --all-targets --target aarch64-apple-darwin -- -D warnings
+      # The platform-independent tests (the app's own need the Apple Silicon Mac above).
+      - run: cargo test -p lanes-core -p lanes-proto -p lanes-engine
 
       - name: Version
         run: ./scripts/ci-version.sh >> "$GITHUB_ENV"
@@ -106,80 +154,6 @@ jobs:
           ./scripts/macos-signing-keychain.sh "$RUNNER_TEMP/lanes.p12" "$MACOS_CERT_PASSWORD" "$RUNNER_TEMP/lanes.keychain-db" >> "$GITHUB_ENV"
           rm "$RUNNER_TEMP/lanes.p12"
 
-      - run: ./scripts/build-macos-app.sh
-      - name: Smoke test
-        run: |
-          ./dist/Lanes.app/Contents/MacOS/lanes --version
-          plutil -lint dist/Lanes.app/Contents/Info.plist
-      - name: Diagnose (screen capture on the runner; informational)
-        continue-on-error: true
-        timeout-minutes: 2
-        run: ./dist/Lanes.app/Contents/MacOS/lanes diagnose --input
-      - name: End to end on the Mac (real capture → QUIC → client; informational)
-        continue-on-error: true
-        timeout-minutes: 3
-        run: |
-          lanes=./dist/Lanes.app/Contents/MacOS/lanes
-          export LANES_NO_PIN=1 # both ends on this Mac: 127.0.0.1 isn't on the LAN adapter
-          export LANES_HOME="$RUNNER_TEMP/host"
-          mkdir -p "$LANES_HOME" && echo '{"host":{"port":47900,"name":"CI Mac"}}' > "$LANES_HOME/settings.json"
-          $lanes host --accept-new > "$RUNNER_TEMP/host.log" 2>&1 &
-          sleep 4
-          export LANES_HOME="$RUNNER_TEMP/client"
-          $lanes set-lanes 1
-          $lanes connect 127.0.0.1:47900 --seconds 8 | tee "$RUNNER_TEMP/client.log"
-          kill %1 || true
-          cat "$RUNNER_TEMP/host.log"
-          grep -q "fps" "$RUNNER_TEMP/client.log"
-          ! grep -q "from This PC" "$RUNNER_TEMP/host.log" # the Mac's own name is used
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: Lanes-macOS-${{ env.LD_VERSION }}
-          path: dist/Lanes-macOS.zip
-
-      - name: Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          sleep 20 # let the Windows job create the release first
-          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --generate-notes
-          gh release upload "$GITHUB_REF_NAME" dist/Lanes-macOS.zip --clobber
-
-  # GitHub's Apple Silicon Macs are sometimes all busy, and the job above is cancelled after 15
-  # minutes without running. Then an Intel Mac builds the same Apple Silicon app (cross-compiled,
-  # signed the same way). The tests that run the app are left out: it can't run on Intel.
-  macos-intel:
-    needs: macos
-    if: always() && needs.macos.result == 'cancelled'
-    runs-on: macos-15-intel
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Version
-        run: ./scripts/ci-version.sh >> "$GITHUB_ENV"
-
-      - name: Signing certificate
-        timeout-minutes: 3
-        env:
-          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
-          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
-        run: |
-          if [ -z "$MACOS_CERT_P12" ]; then
-            echo "::warning::No MACOS_CERT_P12 secret: ad-hoc signature, macOS will ask for its permissions again"
-            exit 0
-          fi
-          echo "$MACOS_CERT_P12" | base64 --decode > "$RUNNER_TEMP/lanes.p12"
-          ./scripts/macos-signing-keychain.sh "$RUNNER_TEMP/lanes.p12" "$MACOS_CERT_PASSWORD" "$RUNNER_TEMP/lanes.keychain-db" >> "$GITHUB_ENV"
-          rm "$RUNNER_TEMP/lanes.p12"
-
       - run: LANES_TARGET=aarch64-apple-darwin ./scripts/build-macos-app.sh
       - name: Smoke test
         run: |
@@ -196,16 +170,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          sleep 20 # let the Windows job create the release first
           gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --generate-notes
           gh release upload "$GITHUB_REF_NAME" dist/Lanes-macOS.zip --clobber
 
   # "Latest main build": a pre-release that always carries the newest builds of main (not a
   # version; versions only come from v* tags).
   latest:
-    if: >-
-      always() && github.ref == 'refs/heads/main' && needs.windows.result == 'success' &&
-      (needs.macos.result == 'success' || needs['macos-intel'].result == 'success')
-    needs: [windows, macos, macos-intel]
+    if: github.ref == 'refs/heads/main'
+    needs: [windows, macos-build]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
