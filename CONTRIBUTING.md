@@ -1,6 +1,8 @@
 # Contributing
 
-Lanes is a personal project, maintained in spare time. Bug reports, ideas and pull requests are
+Lanes is a personal project, maintained in spare time and written entirely by AI. Its author
+doesn't review code line by line and doesn't know Rust, so pull requests are tested, not reviewed
+in depth. Bug reports, ideas and pull requests are
 welcome. Answers may take a while.
 
 ## Reporting a bug

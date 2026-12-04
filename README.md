@@ -11,6 +11,13 @@
   <a href="https://github.com/codingsemen/lanes/releases/download/latest/Lanes-macOS.zip"><b>Download for Mac</b></a>
 </p>
 
+> [!WARNING]
+> **Built entirely by AI. I have not reviewed a single line of this code, and I don't know any Rust.**
+> Every line in this repository was written by AI coding agents. My part was the idea, the product
+> decisions, testing on my own machines and directing the work. This project shows what one
+> person can build with AI. The code has not been reviewed or audited by a human, so read it
+> before you rely on it.
+
 Open Lanes on two machines and they find each other. Pair once, and the other machine's screens
 open as windows on your monitors. Each remote screen is a **lane** (1–3, switch any time).
 
@@ -135,7 +142,8 @@ Data: `%APPDATA%\Lanes\` or `~/Library/Application Support/Lanes/`.
 
 ## Status
 
-Early, and used every day by its author between a Windows PC and a Mac. Bug reports with logs
+Early, and used every day by its author between a Windows PC and a Mac. Written entirely by AI
+and not reviewed by a human (see the warning at the top). Bug reports with logs
 are very welcome ([CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ## License

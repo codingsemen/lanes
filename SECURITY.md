@@ -21,7 +21,7 @@ sound, microphone and camera. Pair only machines you own.
 - A paired machine is fully trusted, including the Lanes builds it hands out as updates.
 - Self-signed builds: Windows builds aren't code-signed, and Mac builds use a self-signed
   certificate.
-- No one has audited the code.
+- The code was written entirely by AI and no human has reviewed or audited it.
 
 ## Reporting a vulnerability
 
