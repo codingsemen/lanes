@@ -212,9 +212,12 @@ fn scan(p: Option<CGPoint>) -> Before {
                 alpha.unwrap_or(1.0)
             ));
         }
-        // Small things above everything (the pointer, a recording indicator) aren't what's
-        // clicked; neither are invisible windows.
-        let overlay = bounds.size.width < 50.0 && bounds.size.height < 50.0 && layer != Some(0);
+        // Not what's clicked: small things above everything (the pointer, a recording
+        // indicator), and windows above apps that cover a whole screen but let clicks through
+        // (the Dock's, BetterDisplay's, screen dimmers). Menus and the menu bar are smaller.
+        let small = bounds.size.width < 50.0 && bounds.size.height < 50.0;
+        let screen_sized = bounds.size.width >= 1000.0 && bounds.size.height >= 700.0;
+        let overlay = layer != Some(0) && (small || screen_sized);
         if !at_done && visible && here && !overlay {
             at_done = true;
             out.at = normal.then_some(win);
