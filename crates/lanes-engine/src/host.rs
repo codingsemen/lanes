@@ -533,9 +533,11 @@ async fn session_on(
                         }
                     }
                     _ = tick.tick() => {
-                        if let Some(text) = report.every_5s() {
-                            logging::info(&text);
-                            let _ = notices.send(text);
+                        if let Some(line) = report.every_5s() {
+                            logging::info(&line.text);
+                            if line.tell_viewer {
+                                let _ = notices.send(line.text);
+                            }
                         }
                     }
                 }
@@ -771,19 +773,28 @@ fn show_camera(
     }
 }
 
-/// How the viewer's microphone sounds here, told every so often: once when it starts, then
-/// when it changes between silence and sound.
+/// How the viewer's microphone sounds here, checked every few seconds. Every change between
+/// silence and sound goes to the log. The viewer only hears about problems: no sound arriving at
+/// all, or nothing but silence since it started (muted).
 struct MicReport {
     name: Option<String>,
     samples: usize,
     peak: i16,
-    /// What was said last: Some(true) sound, Some(false) silence.
+    /// What was logged last: Some(true) sound, Some(false) silence or nothing.
     said: Option<bool>,
+    /// Whether any sound has arrived yet.
+    ever_heard: bool,
+}
+
+/// A line for the log, and whether the viewer should see it too.
+struct MicLine {
+    text: String,
+    tell_viewer: bool,
 }
 
 impl MicReport {
     fn new(name: Option<String>) -> Self {
-        Self { name, samples: 0, peak: 0, said: None }
+        Self { name, samples: 0, peak: 0, said: None, ever_heard: false }
     }
 
     fn heard(&mut self, samples: &[i16]) {
@@ -791,22 +802,30 @@ impl MicReport {
         self.peak = samples.iter().fold(self.peak, |p, &s| p.max(s.saturating_abs()));
     }
 
-    fn every_5s(&mut self) -> Option<String> {
+    fn every_5s(&mut self) -> Option<MicLine> {
         let name = self.name.clone()?;
         let (samples, peak) = (std::mem::take(&mut self.samples), std::mem::take(&mut self.peak));
         let sound = peak > 64; // about −54 dBFS
-        let text = if samples == 0 {
-            (self.said != Some(false)).then(|| format!("Microphone: nothing arrives (for {name})"))
+        let line = if samples == 0 {
+            (self.said != Some(false))
+                .then(|| MicLine { text: format!("Microphone: nothing arrives (for {name})"), tell_viewer: true })
         } else if sound {
             let db = 20.0 * (peak as f32 / i16::MAX as f32).log10();
-            (self.said != Some(true)).then(|| format!("Microphone: you're heard in {name} (peak {db:.0} dB)"))
+            (self.said != Some(true)).then(|| MicLine {
+                text: format!("Microphone: you're heard in {name} (peak {db:.0} dB)"),
+                tell_viewer: false,
+            })
         } else {
-            (self.said != Some(false)).then(|| format!("Microphone: only silence arrives in {name} (muted?)"))
+            (self.said != Some(false)).then(|| MicLine {
+                text: format!("Microphone: only silence arrives in {name} (muted?)"),
+                tell_viewer: !self.ever_heard,
+            })
         };
-        if text.is_some() {
+        self.ever_heard |= samples > 0 && sound;
+        if line.is_some() {
             self.said = Some(samples > 0 && sound);
         }
-        text
+        line
     }
 }
 
@@ -911,4 +930,26 @@ fn stream_loop(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tells(r: &mut MicReport, samples: &[i16]) -> Option<bool> {
+        r.heard(samples);
+        r.every_5s().map(|l| l.tell_viewer)
+    }
+
+    #[test]
+    fn mic_report_only_tells_the_viewer_about_problems() {
+        let (loud, quiet) = ([4000i16; 480], [0i16; 480]);
+        let mut r = MicReport::new(Some("BlackHole 2ch".into()));
+        assert_eq!(tells(&mut r, &quiet), Some(true), "silence from the start: muted?");
+        assert_eq!(tells(&mut r, &loud), Some(false), "talking is logged, not shown");
+        assert_eq!(tells(&mut r, &loud), None);
+        assert_eq!(tells(&mut r, &quiet), Some(false), "a pause after talking is not a problem");
+        assert_eq!(tells(&mut r, &loud), Some(false));
+        assert_eq!(tells(&mut r, &[]), Some(true), "nothing arriving is");
+    }
 }
