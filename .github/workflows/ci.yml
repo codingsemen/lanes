@@ -147,11 +147,65 @@ jobs:
           gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --generate-notes
           gh release upload "$GITHUB_REF_NAME" dist/Lanes-macOS.zip --clobber
 
+  # GitHub's Apple Silicon Macs are sometimes all busy, and the job above is cancelled after 15
+  # minutes without running. Then an Intel Mac builds the same Apple Silicon app (cross-compiled,
+  # signed the same way). The tests that run the app are left out: it can't run on Intel.
+  macos-intel:
+    needs: macos
+    if: always() && needs.macos.result == 'cancelled'
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Version
+        run: ./scripts/ci-version.sh >> "$GITHUB_ENV"
+
+      - name: Signing certificate
+        timeout-minutes: 3
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          if [ -z "$MACOS_CERT_P12" ]; then
+            echo "::warning::No MACOS_CERT_P12 secret: ad-hoc signature, macOS will ask for its permissions again"
+            exit 0
+          fi
+          echo "$MACOS_CERT_P12" | base64 --decode > "$RUNNER_TEMP/lanes.p12"
+          ./scripts/macos-signing-keychain.sh "$RUNNER_TEMP/lanes.p12" "$MACOS_CERT_PASSWORD" "$RUNNER_TEMP/lanes.keychain-db" >> "$GITHUB_ENV"
+          rm "$RUNNER_TEMP/lanes.p12"
+
+      - run: LANES_TARGET=aarch64-apple-darwin ./scripts/build-macos-app.sh
+      - name: Smoke test
+        run: |
+          file dist/Lanes.app/Contents/MacOS/lanes | grep -q arm64
+          plutil -lint dist/Lanes.app/Contents/Info.plist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Lanes-macOS-${{ env.LD_VERSION }}
+          path: dist/Lanes-macOS.zip
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --generate-notes
+          gh release upload "$GITHUB_REF_NAME" dist/Lanes-macOS.zip --clobber
+
   # "Latest main build": a pre-release that always carries the newest builds of main (not a
   # version; versions only come from v* tags).
   latest:
-    if: github.ref == 'refs/heads/main'
-    needs: [windows, macos]
+    if: >-
+      always() && github.ref == 'refs/heads/main' && needs.windows.result == 'success' &&
+      (needs.macos.result == 'success' || needs['macos-intel'].result == 'success')
+    needs: [windows, macos, macos-intel]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

@@ -4,13 +4,21 @@
 # Not notarized: a browser download needs `xattr -dr com.apple.quarantine`. See docs/BUILD.md.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-cargo build --release -p lanes
-version="$(./target/release/lanes --version | awk '{print $2}')"
+# LANES_TARGET: build for another architecture (CI's Intel Macs build the Apple Silicon app).
+if [ -n "${LANES_TARGET:-}" ]; then
+  cargo build --release -p lanes --target "$LANES_TARGET"
+  bin="target/$LANES_TARGET/release/lanes"
+else
+  cargo build --release -p lanes
+  bin=target/release/lanes
+fi
+# The binary can't run here when it's for another architecture: CI's version then.
+version="${LD_VERSION:-$("$bin" --version | awk '{print $2}')}"
 
 app=dist/Lanes.app
 rm -rf "$app" dist/Lanes-macOS.zip
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp target/release/lanes "$app/Contents/MacOS/lanes"
+cp "$bin" "$app/Contents/MacOS/lanes"
 sed "s/__VERSION__/${version%%+*}/" packaging/macos/Info.plist > "$app/Contents/Info.plist"
 
 # Icon from the 512 px logo.
