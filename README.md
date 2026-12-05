@@ -163,6 +163,9 @@ are very welcome ([CONTRIBUTING.md](CONTRIBUTING.md)).
 
 MIT or Apache-2.0, at your option ([LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE)).
 The IBM Plex fonts are under the SIL Open Font License ([crates/lanes/assets/fonts](crates/lanes/assets/fonts)).
+Lanes builds openh264 (Cisco, BSD-2-Clause) from source. Cisco's H.264 patent license covers
+only the binaries Cisco ships itself, so as with most open-source H.264 code, patent terms may
+apply where you live.
 
 Made by [Semen](https://github.com/codingsemen) · [Roadmap](docs/ROADMAP.md) ·
 [Building](docs/BUILD.md) · [Design notes](docs/DESIGN.md)

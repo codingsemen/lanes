@@ -1,3 +1,10 @@
 /target
 /dist
 *.log
+
+# Never commit signing material or secrets
+*.p12
+*.pfx
+*.pem
+*.key
+.env
