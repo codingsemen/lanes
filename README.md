@@ -46,8 +46,8 @@ internet.
 
 ## Features
 
-- **Feels local:** 1–3 lanes at up to 60 fps (virtual screens run at 60 Hz) over QUIC, with
-  hardware video where the machine has it, windowed or full screen
+- **Feels local:** 1–3 lanes at 60 fps, 120 where "Check this PC" measured the machine keeps up,
+  over QUIC, with hardware video where the machine has it, windowed or full screen
 - **Everything goes along:** sound both ways, clipboard text both ways, microphone and camera from
   the PC to a Mac (BlackHole, OBS Virtual Camera)
 - **Full keyboard:** Windows key, Alt+Tab and Ctrl+Esc go to the other machine
@@ -124,7 +124,7 @@ Details and how to report a vulnerability: [SECURITY.md](SECURITY.md).
 ```mermaid
 flowchart LR
   subgraph Shared["Machine being viewed"]
-    C["Screen capture<br>ScreenCaptureKit · DXGI"] --> E["H.264 / HEVC<br>VideoToolbox · openh264"]
+    C["Screen capture<br>ScreenCaptureKit · DXGI"] --> E["H.264 / HEVC<br>VideoToolbox · Media Foundation · openh264"]
   end
   subgraph Viewer["Viewing machine"]
     D["Hardware decode<br>Media Foundation · VideoToolbox"] --> W["Lane windows<br>Direct3D 11 · Core Animation"]
