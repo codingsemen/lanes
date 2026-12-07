@@ -427,6 +427,42 @@ unsafe extern "C" {
     fn AXUIElementCopyElementAtPosition(element: AxElement, x: f32, y: f32, out: *mut AxElement) -> i32;
     fn AXUIElementPerformAction(element: AxElement, action: *const c_void) -> i32;
     fn AXUIElementSetMessagingTimeout(element: AxElement, seconds: f32) -> i32;
+    fn AXUIElementCreateSystemWide() -> AxElement;
+}
+
+/// Whether the focused element takes typed text (a text field, a text area, a search box): there
+/// Home and End go to the line's ends, elsewhere to the top and bottom. Asks the app at most
+/// 50 ms (an app that doesn't answer counts as "not typing").
+pub fn typing() -> bool {
+    let (focused, role, subrole) = (attr("AXFocusedUIElement"), attr("AXRole"), attr("AXSubrole"));
+    // SAFETY: AX copies return +1 references, each released below.
+    unsafe {
+        let system = AXUIElementCreateSystemWide();
+        if system.is_null() {
+            return false;
+        }
+        AXUIElementSetMessagingTimeout(system, 0.05);
+        let mut element: *const c_void = std::ptr::null();
+        let found = AXUIElementCopyAttributeValue(system, cf(&focused), &mut element) == 0 && !element.is_null();
+        CFRelease(system.cast_const());
+        if !found {
+            return false;
+        }
+        let read = |name: &CFRetained<CFString>| {
+            let mut v: *const c_void = std::ptr::null();
+            if AXUIElementCopyAttributeValue(element as AxElement, cf(name), &mut v) == 0 && !v.is_null() {
+                let s = (*(v as *const CFString)).to_string();
+                CFRelease(v);
+                s
+            } else {
+                String::new()
+            }
+        };
+        let (r, sr) = (read(&role), read(&subrole));
+        CFRelease(element);
+        matches!(r.as_str(), "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField")
+            || matches!(sr.as_str(), "AXSearchField" | "AXSecureTextField")
+    }
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]

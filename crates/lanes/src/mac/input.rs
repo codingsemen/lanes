@@ -37,6 +37,8 @@ pub struct MacInjector {
     modifiers: BTreeMap<u16, MacModifier>,
     last_click: Option<(MouseButton, Instant, CGPoint, i64)>,
     click_count: i64,
+    /// Smart Home / End keys held: the Mac key each went down as, and whether with ⌘.
+    smart: BTreeMap<u16, (u16, bool)>,
     /// The display the pointer is on, and the one clicked last (a click on another display has
     /// to make that display's window the one typed into).
     display_now: Option<usize>,
@@ -76,7 +78,25 @@ impl MacInjector {
             copies_noted: 0,
             stacks_noted: 0,
             click_count: 1,
+            smart: BTreeMap::new(),
         }
+    }
+
+    /// Home or End from Windows shortcuts: in a text field the line's start or end (⌘← / ⌘→),
+    /// elsewhere a real Home or End (a page's top or bottom). Decided when the key goes down, and
+    /// let go the same way.
+    fn smart_key(&mut self, scancode: u16, (arrow, plain): (u16, u16), down: bool) {
+        let (code, command) = if down {
+            let pick = if window_places::typing() { (arrow, true) } else { (plain, false) };
+            self.smart.insert(scancode, pick);
+            pick
+        } else {
+            self.smart.remove(&scancode).unwrap_or((plain, false))
+        };
+        let Some(e) = CGEvent::new_keyboard_event(self.source.as_deref(), code, down) else { return };
+        let flags = if command { self.flags() | CGEventFlags::MaskCommand } else { self.flags() };
+        CGEvent::set_flags(Some(&e), flags);
+        CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&e));
     }
 
     fn flags(&self) -> CGEventFlags {
@@ -283,6 +303,10 @@ impl MacInjector {
     }
 
     fn key(&mut self, scancode: u16, extended: bool, down: bool) {
+        if extended && let Some(line_key) = smart_line_key(scancode) {
+            self.smart_key(scancode, line_key, down);
+            return;
+        }
         let Some(k) = keymap::pc_to_mac(scancode, extended) else { return };
         if let Some(m) = k.modifier {
             if down {
@@ -364,4 +388,14 @@ fn front_app() -> String {
         .frontmostApplication()
         .and_then(|a| a.localizedName())
         .map_or_else(|| "?".into(), |n| n.to_string())
+}
+
+/// The Mac keys for a smart Home / End scan code (see `keys::SMART_HOME`): the arrow for the
+/// line's end in a text field, and the plain key elsewhere.
+fn smart_line_key(scancode: u16) -> Option<(u16, u16)> {
+    match (scancode, true) {
+        crate::keys::SMART_HOME => Some((0x7B, 0x73)), // ← or Home
+        crate::keys::SMART_END => Some((0x7C, 0x77)),  // → or End
+        _ => None,
+    }
 }

@@ -1,5 +1,5 @@
 //! Windows shortcuts on a Mac: the viewer turns the Windows habits it knows into the Mac's own
-//! shortcuts before the keys leave this PC (Home → start of the line, Ctrl+← → a word back,
+//! shortcuts before the keys leave this PC (Ctrl+← → a word back,
 //! Alt+Tab → the app switcher, the Windows key alone → Spotlight, …). Off, or when the other PC
 //! isn't a Mac, keys go as they are.
 //!
@@ -36,6 +36,10 @@ const TAB: Key = (0x0F, false);
 const SPACE: Key = (0x39, false);
 const F4: Key = (0x3E, false);
 const PRINT: Key = (0x37, true);
+/// Home and End where the Mac decides: the start or end of the line in a text field (⌘← / ⌘→),
+/// else a real Home or End (the top or bottom of a page). Codes no keyboard sends.
+pub const SMART_HOME: Key = (0x147, true);
+pub const SMART_END: Key = (0x14F, true);
 
 /// The modifier kind of a PC key, if it is one.
 fn kind(key: Key) -> Option<u8> {
@@ -86,8 +90,8 @@ const fn rule(key: Is, held: u8, out: Is, with: u8, keep_shift: bool, label: (&'
 }
 
 static RULES: [Rule; 17] = [
-    rule(Is::At(HOME), 0, Is::At(LEFT), CTRL, true, ("Home / End", "Start / end of the line")),
-    rule(Is::At(END), 0, Is::At(RIGHT), CTRL, true, ("", "")),
+    rule(Is::At(HOME), 0, Is::At(SMART_HOME), 0, true, ("Home / End", "Line start / end, page top / bottom")),
+    rule(Is::At(END), 0, Is::At(SMART_END), 0, true, ("", "")),
     rule(Is::At(HOME), CTRL, Is::At(UP), CTRL, true, ("Ctrl + Home / End", "Start / end of the text")),
     rule(Is::At(END), CTRL, Is::At(DOWN), CTRL, true, ("", "")),
     rule(Is::At(LEFT), CTRL, Is::At(LEFT), ALT, true, ("Ctrl + ← / →", "Word by word")),
@@ -385,11 +389,11 @@ mod tests {
     }
 
     #[test]
-    fn home_and_end_go_to_the_line_ends_and_select_with_shift() {
+    fn home_and_end_let_the_mac_decide_and_select_with_shift() {
         let mut t = on();
-        assert_eq!(tap(&mut t, HOME, 0x24), vec![d(LCTRL), d(LEFT), u(LEFT), u(LCTRL)]);
+        assert_eq!(tap(&mut t, HOME, 0x24), vec![d(SMART_HOME), u(SMART_HOME)]);
         assert_eq!(t.key(LSHIFT, 0x10, true), vec![d(LSHIFT)]);
-        assert_eq!(tap(&mut t, END, 0x23), vec![d(LCTRL), d(RIGHT), u(RIGHT), u(LCTRL)], "Shift stays held");
+        assert_eq!(tap(&mut t, END, 0x23), vec![d(SMART_END), u(SMART_END)], "Shift stays held");
     }
 
     #[test]
