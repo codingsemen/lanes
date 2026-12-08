@@ -3,6 +3,7 @@
 <p align="center"><b>Your PCs, side by side.</b><br>A software KVM for your home network: your other PCs and Macs open as windows on the monitors you already have.<br>No extra hardware, no account, no cloud.</p>
 <p align="center">
   <a href="https://github.com/codingsemen/lanes/actions/workflows/ci.yml"><img src="https://github.com/codingsemen/lanes/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/codingsemen/lanes/releases/latest"><img src="https://img.shields.io/github/v/release/codingsemen/lanes" alt="Latest release"></a>
   <a href="#license"><img src="https://img.shields.io/badge/license-MIT%20or%20Apache--2.0-blue" alt="License: MIT or Apache-2.0"></a>
   <img src="https://img.shields.io/badge/platforms-Windows%20%7C%20macOS-lightgrey" alt="Windows and macOS">
 </p>
