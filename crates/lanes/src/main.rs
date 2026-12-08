@@ -8,6 +8,7 @@ mod clipboard;
 mod controller;
 mod diagnose;
 mod download;
+mod frame_rate;
 #[cfg(any(test, target_os = "macos"))]
 mod keymap;
 mod keys;

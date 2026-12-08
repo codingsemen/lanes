@@ -46,6 +46,8 @@ pub struct HostConfig {
     pub updates: Option<Arc<dyn crate::update::UpdateFiles>>,
     /// The most frames per second sent (`HostSettings::top_fps`); may change while serving.
     pub top_fps: Arc<std::sync::atomic::AtomicU32>,
+    /// How fast the encoder measured (0: not measured): lanes above 60 fps share it.
+    pub encoder_fps: Arc<std::sync::atomic::AtomicU32>,
 }
 
 /// Standby connections from other PCs, by their ID (see `net::ALPN_STANDBY`).
@@ -356,8 +358,13 @@ async fn session_on(
     let top = cfg.top_fps.load(Ordering::Relaxed).clamp(1, MAX_FPS);
     let mut desktops = Vec::new();
     let mut infos = Vec::new();
-    let requests: Vec<DesktopRequest> =
-        hello.desktops.iter().map(|r| DesktopRequest { fps: r.fps.clamp(1, top), ..r.clone() }).collect();
+    let encoder_fps = cfg.encoder_fps.load(Ordering::Relaxed);
+    let lanes = hello.desktops.len();
+    let requests: Vec<DesktopRequest> = hello
+        .desktops
+        .iter()
+        .map(|r| DesktopRequest { fps: lanes_core::settings::lane_fps(r.fps, top, encoder_fps, lanes), ..r.clone() })
+        .collect();
     for req in &requests {
         let p = platform.clone();
         let (display, options) = (
@@ -911,7 +918,8 @@ fn stream_loop(
         if let Some(f) = captured {
             last = Some(f);
         } else if !force_key {
-            continue; // screen unchanged: send nothing
+            encoder.idle(); // screen unchanged: send nothing (but what the encoder holds)
+            continue;
         }
         if let Some(early) = last_sent.map(|t| t + min_gap).filter(|t| *t > Instant::now()) {
             std::thread::sleep(early - Instant::now());

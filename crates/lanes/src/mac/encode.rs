@@ -41,8 +41,61 @@ use std::sync::mpsc;
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-/// Frames in the media engine at once while streaming. More would only add delay.
+/// Frames in the media engine at once while streaming (one more where the encoder may hold a
+/// frame back). More would only add delay.
 const IN_FLIGHT: usize = 2;
+
+/// How VideoToolbox is set up. Measuring at startup (`crate::frame_rate`) picks the one with the
+/// least delay that reaches the highest frame rate.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Tuning {
+    /// The encoder may hold one frame back (more frames at once, up to a frame more delay).
+    pub hold_one: bool,
+    /// Without low-latency rate control.
+    pub plain_rate_control: bool,
+    /// Without real-time mode (the encoder doesn't pace itself).
+    pub not_real_time: bool,
+}
+
+/// The setups to try, least delay first.
+pub const TUNINGS: [Tuning; 4] = [
+    Tuning { hold_one: false, plain_rate_control: false, not_real_time: false },
+    Tuning { hold_one: true, plain_rate_control: false, not_real_time: false },
+    Tuning { hold_one: true, plain_rate_control: true, not_real_time: false },
+    Tuning { hold_one: true, plain_rate_control: true, not_real_time: true },
+];
+
+impl Tuning {
+    pub fn bits(self) -> u8 {
+        self.hold_one as u8 | (self.plain_rate_control as u8) << 1 | (self.not_real_time as u8) << 2
+    }
+
+    pub fn from_bits(b: u8) -> Self {
+        Self { hold_one: b & 1 != 0, plain_rate_control: b & 2 != 0, not_real_time: b & 4 != 0 }
+    }
+
+    pub fn describe(self) -> String {
+        let mut parts = vec![if self.hold_one { "holds a frame" } else { "frame by frame" }];
+        if self.plain_rate_control {
+            parts.push("plain rate control");
+        }
+        if self.not_real_time {
+            parts.push("not real-time");
+        }
+        parts.join(", ")
+    }
+}
+
+static TUNING: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// The setup new encoders use from now on.
+pub fn set_tuning(t: Tuning) {
+    TUNING.store(t.bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn tuning() -> Tuning {
+    Tuning::from_bits(TUNING.load(std::sync::atomic::Ordering::Relaxed))
+}
 
 /// What the output callback leaves for `encode`.
 #[derive(Default)]
@@ -50,6 +103,8 @@ struct Slot {
     hevc: bool,
     /// Waiting for its own output: where it's left.
     result: Mutex<Option<Result<Option<EncodedUnit>, String>>>,
+    /// Frames the encoder may hold back (see `Tuning::hold_one`).
+    hold: usize,
     /// Finishing in the background: where each frame goes.
     finished: Mutex<Option<mpsc::Sender<Finished>>>,
     /// Frames handed over and not yet finished.
@@ -76,9 +131,13 @@ unsafe impl Send for VtEncoder {}
 
 impl VtEncoder {
     pub fn new(width: u32, height: u32, fps: u32, bitrate_kbps: u32, codec: Codec) -> Result<Self> {
+        Self::with_tuning(width, height, fps, bitrate_kbps, codec, tuning())
+    }
+
+    pub fn with_tuning(width: u32, height: u32, fps: u32, bitrate_kbps: u32, codec: Codec, t: Tuning) -> Result<Self> {
         let (width, height) = (width & !1, height & !1);
         ensure!(width >= 16 && height >= 16, "frame too small: {width}x{height}");
-        let slot = Box::new(Slot { hevc: codec == Codec::Hevc, ..Default::default() });
+        let slot = Box::new(Slot { hevc: codec == Codec::Hevc, hold: t.hold_one as usize, ..Default::default() });
         let yes = CFBoolean::new(true);
         // SAFETY: the statics are valid CFStrings for the process' lifetime.
         let (low_latency, plain, source) = unsafe {
@@ -132,7 +191,7 @@ impl VtEncoder {
             (status, raw)
         };
         // Low-latency rate control where the system offers it for this codec.
-        let (mut status, mut raw) = create(&low_latency);
+        let (mut status, mut raw) = if t.plain_rate_control { (-1, null_mut()) } else { create(&low_latency) };
         if status != 0 || raw.is_null() {
             (status, raw) = create(&plain);
         }
@@ -149,7 +208,7 @@ impl VtEncoder {
         let no = CFBoolean::new(false);
         // SAFETY: the statics are valid CFStrings.
         unsafe {
-            set(kVTCompressionPropertyKey_RealTime, yes.as_ref())?;
+            set(kVTCompressionPropertyKey_RealTime, if t.not_real_time { no.as_ref() } else { yes.as_ref() })?;
             let profile = if codec == Codec::Hevc {
                 kVTProfileLevel_HEVC_Main_AutoLevel
             } else {
@@ -168,7 +227,7 @@ impl VtEncoder {
                 CFNumber::new_i32(fps.saturating_mul(10) as i32).as_ref(),
             )?;
             // Optional tuning: older systems may not know these.
-            let _ = set(kVTCompressionPropertyKey_MaxFrameDelayCount, CFNumber::new_i32(0).as_ref());
+            let _ = set(kVTCompressionPropertyKey_MaxFrameDelayCount, CFNumber::new_i32(t.hold_one as i32).as_ref());
             let _ = set(kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, yes.as_ref());
             session.prepare_to_encode_frames();
         }
@@ -204,13 +263,13 @@ impl VtEncoder {
     }
 }
 
-/// How fast VideoToolbox encodes `w`×`h` here: milliseconds per frame when waiting for each, and
-/// frames per second when they finish in the background. From the GPU, like while streaming (the
-/// pictures are made once up front).
-pub fn speed(w: u32, h: u32) -> Result<(f32, f32)> {
+/// How fast VideoToolbox set up as `t` encodes `w`×`h` here, frames finishing in the
+/// background: frames per second, and milliseconds from handing a frame over to its output.
+/// From the GPU, like while streaming (the pictures are made once up front).
+pub fn measure(w: u32, h: u32, t: Tuning) -> Result<(f32, f32)> {
     use lanes_engine::media::{Capturer, NativeImage, SyntheticCapturer};
     let mut cap = SyntheticCapturer::new(w, h);
-    let maker = VtEncoder::new(w, h, 120, 40_000, Codec::H264)?;
+    let maker = VtEncoder::with_tuning(w, h, 120, 40_000, Codec::H264, t)?;
     let mut frames = Vec::new();
     for _ in 0..8 {
         let f = cap.capture(Duration::ZERO)?.ok_or_else(|| anyhow!("no test picture"))?;
@@ -222,30 +281,26 @@ pub fn speed(w: u32, h: u32) -> Result<(f32, f32)> {
             native: Some(NativeImage(std::sync::Arc::new(MacPixelBuffer(pb)))),
         });
     }
-    // Waiting for each frame.
-    let mut enc = VtEncoder::new(w, h, 120, 40_000, Codec::H264)?;
-    enc.encode(&frames[0], true)?; // the first frame also sets it up
-    let n = 60;
-    let started = Instant::now();
-    for i in 0..n {
-        enc.encode(&frames[i % frames.len()], false)?;
-    }
-    let waiting_ms = started.elapsed().as_secs_f32() * 1000.0 / n as f32;
-    // In the background.
-    let mut enc = VtEncoder::new(w, h, 120, 40_000, Codec::H264)?;
+    let mut enc = VtEncoder::with_tuning(w, h, 120, 40_000, Codec::H264, t)?;
     let finished = enc.finished().expect("VideoToolbox works in the background");
-    enc.encode(&frames[0], true)?;
+    enc.encode(&frames[0], true)?; // the first frame also sets it up
+    enc.idle();
     finished.recv_timeout(Duration::from_secs(2)).map_err(|_| anyhow!("no first frame"))?;
     let n = 120;
     let started = Instant::now();
-    let collector =
-        std::thread::spawn(move || (0..n).filter(|_| finished.recv_timeout(Duration::from_secs(2)).is_ok()).count());
+    let collector = std::thread::spawn(move || {
+        let took: Vec<Duration> =
+            (0..n).filter_map(|_| finished.recv_timeout(Duration::from_secs(2)).ok().map(|f| f.took)).collect();
+        (took.len(), took.iter().sum::<Duration>())
+    });
     for i in 0..n {
         enc.encode(&frames[i % frames.len()], false)?;
     }
-    let got = collector.join().map_err(|_| anyhow!("collector failed"))?;
+    enc.idle(); // the frame held back, if any
+    let (got, took) = collector.join().map_err(|_| anyhow!("collector failed"))?;
     let fps = got as f32 / started.elapsed().as_secs_f32();
-    Ok((waiting_ms, fps))
+    let latency_ms = took.as_secs_f32() * 1000.0 / got.max(1) as f32;
+    Ok((fps, latency_ms))
 }
 
 impl VideoEncoder for VtEncoder {
@@ -263,6 +318,17 @@ impl VideoEncoder for VtEncoder {
 
     fn codec(&self) -> Codec {
         self.codec
+    }
+
+    fn idle(&mut self) {
+        // A frame held back would otherwise wait for the next change on screen.
+        if self.slot.hold > 0 && *self.slot.in_flight.lock().unwrap_or_else(|e| e.into_inner()) > 0 {
+            let all = CMTime { value: 0, timescale: 0, flags: objc2_core_media::CMTimeFlags(0), epoch: 0 };
+            // SAFETY: valid session; an invalid time stamp means "all frames".
+            unsafe {
+                self.session.complete_frames(all);
+            }
+        }
     }
 
     fn finished(&mut self) -> Option<mpsc::Receiver<Finished>> {
@@ -299,7 +365,7 @@ impl VideoEncoder for VtEncoder {
             // picture meanwhile).
             let until = Instant::now() + Duration::from_secs(2);
             let mut n = self.slot.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-            while *n >= IN_FLIGHT {
+            while *n >= IN_FLIGHT + self.slot.hold {
                 let left = until.saturating_duration_since(Instant::now());
                 ensure!(!left.is_zero(), "VideoToolbox stopped finishing frames");
                 n = self.slot.done.wait_timeout(n, left).unwrap_or_else(|e| e.into_inner()).0;

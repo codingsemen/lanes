@@ -26,6 +26,8 @@ pub trait VideoEncoder: Send {
     fn codec(&self) -> Codec {
         Codec::H264
     }
+    /// Nothing new to encode for now: an encoder that holds frames back lets them out.
+    fn idle(&mut self) {}
     /// Encoders that work on several frames at once hand each finished frame out here, the moment
     /// it's done, and `encode` returns None. Asked once, before the first frame. None (the
     /// default): `encode` returns each frame's output itself.

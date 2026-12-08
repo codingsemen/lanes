@@ -243,7 +243,9 @@ fn execute(cmd: Command) -> Result<()> {
 }
 
 fn diagnose(input: bool) -> Result<()> {
-    let ok = crate::diagnose::report(crate::diagnose::Checks { capture: true, input }, &mut |line| println!("{line}"));
+    let ok = crate::diagnose::report(crate::diagnose::Checks { capture: true, input, top_fps: 0 }, &mut |line| {
+        println!("{line}")
+    });
     anyhow::ensure!(ok, "no display could be captured");
     Ok(())
 }

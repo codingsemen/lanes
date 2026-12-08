@@ -116,7 +116,33 @@ pub const BASE_FPS: u32 = 60;
 /// The most Lanes asks for and sends, from a PC that measured it can.
 pub const MAX_FPS: u32 = 120;
 /// Frame rates offered, each only up to what the PC being viewed can send.
-pub const FRAME_RATES: [u32; 3] = [30, BASE_FPS, MAX_FPS];
+pub const FRAME_RATES: [u32; 4] = [30, BASE_FPS, 90, MAX_FPS];
+/// Room an encoder keeps above the frames it's given: a rate counts as served only if the
+/// measured encoder speed is this much faster.
+pub const ENCODER_HEADROOM: f32 = 1.1;
+
+/// The frames per second one of `lanes` lanes gets when `asked`, from a PC that sends at most
+/// `top` and whose encoder measured `encoder_fps` (0: not measured). Up to `BASE_FPS` every lane
+/// gets what it asks. Above that the lanes share the encoder, so a rate needs room for all of
+/// them, else the next lower one that fits.
+pub fn lane_fps(asked: u32, top: u32, encoder_fps: u32, lanes: usize) -> u32 {
+    let fps = asked.clamp(1, top.max(1));
+    let fits = |f: u32| f as f32 * lanes.max(1) as f32 * ENCODER_HEADROOM <= encoder_fps as f32;
+    if fps <= BASE_FPS || encoder_fps == 0 || fits(fps) {
+        return fps;
+    }
+    FRAME_RATES.iter().rev().copied().find(|&f| f > BASE_FPS && f < fps && fits(f)).unwrap_or(BASE_FPS)
+}
+
+/// The highest rate an encoder `encoder_fps` fast serves one lane at, up to `limit`.
+pub fn top_for(encoder_fps: f32, limit: u32) -> u32 {
+    FRAME_RATES
+        .iter()
+        .copied()
+        .filter(|&f| f > BASE_FPS && f <= limit && f as f32 * ENCODER_HEADROOM <= encoder_fps)
+        .max()
+        .unwrap_or(BASE_FPS)
+}
 
 /// Finding other PCs beyond broadcasts.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -182,8 +208,12 @@ pub struct HostSettings {
     pub port: u16,
     /// Shown to other PCs. Empty = computer name.
     pub name: String,
-    /// The most frames per second this PC sends: `BASE_FPS` until "Check this PC" measured more.
+    /// The most frames per second this PC sends: `BASE_FPS` until measuring showed more.
     pub top_fps: u32,
+    /// How many frames per second the encoder managed when measured (0: not yet).
+    pub encoder_fps: u32,
+    /// The encoder setup measuring picked (platform-specific, 0: the default).
+    pub encoder_tuning: u8,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -241,7 +271,14 @@ impl Default for DesktopProfile {
 
 impl Default for HostSettings {
     fn default() -> Self {
-        Self { enabled: true, port: DEFAULT_PORT, name: String::new(), top_fps: BASE_FPS }
+        Self {
+            enabled: true,
+            port: DEFAULT_PORT,
+            name: String::new(),
+            top_fps: BASE_FPS,
+            encoder_fps: 0,
+            encoder_tuning: 0,
+        }
     }
 }
 
@@ -510,5 +547,26 @@ mod tests {
         assert_eq!(s.hosts["wild"], HostPrefs { lanes: Some(3), max_height: 4320, fps: Some(5), ..Default::default() });
         assert_eq!(s.hosts["mac"].fps, Some(120), "120 fps stays (the PC being viewed sends what it can)");
         assert!(!s.client.show_host_cursor, "the other PC's pointer is hidden by default");
+    }
+
+    #[test]
+    fn lanes_above_sixty_need_room_in_the_encoder() {
+        // Not measured, or up to 60: as asked (within the top).
+        assert_eq!(lane_fps(120, 120, 0, 3), 120);
+        assert_eq!(lane_fps(60, 120, 70, 3), 60);
+        assert_eq!(lane_fps(120, 60, 400, 1), 60, "never above the PC's top");
+        // 355 fps: one lane at 120, two at 120 (264 needed), three only at 90 (297 needed).
+        assert_eq!(lane_fps(120, 120, 355, 1), 120);
+        assert_eq!(lane_fps(120, 120, 355, 2), 120);
+        assert_eq!(lane_fps(120, 120, 355, 3), 90);
+        assert_eq!(lane_fps(120, 120, 150, 2), 60, "nothing above 60 fits: 60");
+    }
+
+    #[test]
+    fn the_top_rate_follows_the_encoder_and_the_limit() {
+        assert_eq!(top_for(68.0, 120), BASE_FPS);
+        assert_eq!(top_for(100.0, 120), 90);
+        assert_eq!(top_for(355.0, 120), 120);
+        assert_eq!(top_for(355.0, 100), 90, "a 100 Hz display allows 90");
     }
 }

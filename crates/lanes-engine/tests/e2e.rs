@@ -144,6 +144,7 @@ async fn start_host_with(
         pin_to_lan: false,
         updates: Some(Arc::new(TestUpdates(dir.join("update.bin")))),
         top_fps: Arc::new(std::sync::atomic::AtomicU32::new(60)),
+        encoder_fps: Arc::new(std::sync::atomic::AtomicU32::new(0)),
     };
     let mut cfg = cfg;
     tweak(&mut cfg);

@@ -263,6 +263,12 @@ pub struct Controller {
     announce: watch::Sender<Announcement>,
     /// The most frames per second this PC sends, shared with the running host.
     top_fps: Arc<std::sync::atomic::AtomicU32>,
+    /// How fast the encoder measured, shared with the running host (lanes share it).
+    encoder_fps: Arc<std::sync::atomic::AtomicU32>,
+    /// Measuring the encoder after start: when Lanes started, and the result on its way.
+    started: Instant,
+    measuring: Option<std::sync::mpsc::Receiver<anyhow::Result<crate::frame_rate::Calibration>>>,
+    measured: bool,
     discovery_stop: watch::Sender<bool>,
     discovery_error: Option<String>,
 
@@ -371,6 +377,8 @@ impl Controller {
             top_fps: settings.host.top_fps,
         });
         let top_fps = Arc::new(std::sync::atomic::AtomicU32::new(settings.host.top_fps));
+        let encoder_fps = Arc::new(std::sync::atomic::AtomicU32::new(settings.host.encoder_fps));
+        crate::frame_rate::use_tuning(settings.host.encoder_tuning);
         let (direct_tx, direct_rx) = watch::channel(direct_addresses(&settings));
         let (discovery_stop, stop_rx) = watch::channel(false);
         let peers: PeerTable = Arc::default();
@@ -426,6 +434,10 @@ impl Controller {
             peers,
             announce,
             top_fps,
+            encoder_fps,
+            started: Instant::now(),
+            measuring: None,
+            measured: false,
             discovery_stop,
             discovery_error,
             host: None,
@@ -603,6 +615,7 @@ impl Controller {
         let direct = direct_addresses(&self.settings);
         self.direct_tx.send_if_modified(|d| std::mem::replace(d, direct.clone()) != direct);
         self.top_fps.store(self.settings.host.top_fps, std::sync::atomic::Ordering::Relaxed);
+        self.encoder_fps.store(self.settings.host.encoder_fps, std::sync::atomic::Ordering::Relaxed);
         self.apply_host();
         self.apply_page();
         self.announce.send_if_modified(|a| {
@@ -781,7 +794,51 @@ impl Controller {
     // ----- background work -------------------------------------------------------------------
 
     /// Call often (every UI frame and on every wake). Cheap when nothing happened.
+    /// Keeps what measuring found: the rates offered from now on and the encoder setup.
+    pub fn apply_calibration(&mut self, c: &crate::frame_rate::Calibration) {
+        for line in &c.lines {
+            logging::info(line);
+        }
+        crate::frame_rate::use_tuning(c.tuning);
+        self.update_settings(|s| {
+            s.host.top_fps = c.top_fps;
+            s.host.encoder_fps = c.encoder_fps;
+            s.host.encoder_tuning = c.tuning;
+        });
+    }
+
+    /// Measures the encoder once, a few seconds after start while no one is viewing (a viewer's
+    /// lanes would share the encoder and make it look slower).
+    fn measure_when_quiet(&mut self) {
+        if let Some(rx) = &self.measuring {
+            match rx.try_recv() {
+                Ok(Ok(c)) => {
+                    self.measuring = None;
+                    self.apply_calibration(&c);
+                }
+                Ok(Err(e)) => {
+                    self.measuring = None;
+                    logging::info(format!("frame rate: not measured ({e:#})"));
+                }
+                Err(_) => {}
+            }
+            return;
+        }
+        if self.measured || self.started.elapsed() < Duration::from_secs(8) || !self.guests.is_empty() {
+            return;
+        }
+        self.measured = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new().name("lanes-measure".into()).spawn(move || {
+            let _ = tx.send(crate::frame_rate::calibrate());
+        });
+        if spawned.is_ok() {
+            self.measuring = Some(rx);
+        }
+    }
+
     pub fn tick(&mut self) {
+        self.measure_when_quiet();
         if self.store.changed_on_disk() {
             match self.store.reload() {
                 Ok((s, _)) if s != self.settings => {
@@ -1066,6 +1123,7 @@ impl Controller {
                 pin_to_lan: self.pin_to_lan,
                 updates: Some(Arc::new(LocalUpdates)),
                 top_fps: self.top_fps.clone(),
+                encoder_fps: self.encoder_fps.clone(),
             };
             let (stop, stop_rx) = watch::channel(false);
             let (ready_tx, ready_rx) = oneshot::channel();

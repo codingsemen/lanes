@@ -7,12 +7,20 @@ use std::time::{Duration, Instant};
 
 const VERSION: &str = crate::cli::VERSION;
 
-/// The most frames per second the last check measured this PC can send (0: not measured).
-static MEASURED_TOP_FPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// What the last check measured (once): the window keeps it like the measuring at startup.
+static MEASURED: std::sync::Mutex<Option<crate::frame_rate::Calibration>> = std::sync::Mutex::new(None);
 
-/// What the last check measured (once): the window saves it as `HostSettings::top_fps`.
-pub fn take_measured_top_fps() -> Option<u32> {
-    Some(MEASURED_TOP_FPS.swap(0, std::sync::atomic::Ordering::Relaxed)).filter(|&f| f > 0)
+pub fn take_measured() -> Option<crate::frame_rate::Calibration> {
+    MEASURED.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+/// Keeps a check's measurement, unless the PC was viewed and it came out lower than before (the
+/// viewer's lanes share the encoder, so such a result proves nothing).
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+fn keep(c: crate::frame_rate::Calibration, viewed: bool, before: u32) {
+    if !viewed || c.top_fps > before {
+        *MEASURED.lock().unwrap_or_else(|e| e.into_inner()) = Some(c);
+    }
 }
 
 /// What to check besides the basics.
@@ -22,6 +30,9 @@ pub struct Checks {
     pub capture: bool,
     /// Move the pointer to the middle of display 0 and read it back.
     pub input: bool,
+    /// The frame rate this PC offers now (a viewed check only keeps a higher one).
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+    pub top_fps: u32,
 }
 
 /// What sharing this PC needs, checked step by step: permissions and firewall (Mac), network
@@ -97,9 +108,9 @@ pub fn report(checks: Checks, out: &mut dyn FnMut(&str)) -> bool {
         say("frame rate: measured while this PC is viewed, so the encoder numbers run lower".into());
     }
     #[cfg(target_os = "macos")]
-    frame_rate_check(!checks.capture, &mut say);
+    frame_rate_check(!checks.capture, checks.top_fps, &mut say);
     #[cfg(windows)]
-    frame_rate_check_windows(!checks.capture, &mut say);
+    frame_rate_check_windows(!checks.capture, checks.top_fps, &mut say);
     if !checks.capture {
         say("screen capture: skipped (someone is viewing this PC right now)".into());
         return true;
@@ -268,21 +279,9 @@ fn network_check(say: &mut dyn FnMut(String)) {
 /// How many frames per second this Mac can really send: how fast the encoder is, and what a
 /// virtual screen at 60 and at 120 Hz delivers while the pointer moves across it.
 #[cfg(target_os = "macos")]
-fn frame_rate_check(viewed: bool, say: &mut dyn FnMut(String)) {
-    use lanes_core::settings::{BASE_FPS, MAX_FPS};
-    let mut encoder_fps = 0.0;
-    let mut screen_fps = 0.0;
-    match crate::mac::encode::speed(2560, 1440) {
-        Ok((waiting_ms, background_fps)) => {
-            encoder_fps = background_fps;
-            say(format!(
-                "frame rate: VideoToolbox at 2560x1440 takes {waiting_ms:.1} ms a frame (up to {:.0} fps waiting \
-             for each), {background_fps:.0} fps in the background",
-                1000.0 / waiting_ms.max(0.1)
-            ))
-        }
-        Err(e) => say(format!("frame rate: encoder check failed: {e:#}")),
-    }
+fn frame_rate_check(viewed: bool, before: u32, say: &mut dyn FnMut(String)) {
+    use lanes_core::settings::{BASE_FPS, FRAME_RATES};
+    let mut screen_fps = 0.0f32;
     for hz in [60, 120] {
         match virtual_screen_rate(hz) {
             Ok((reported, fps)) => {
@@ -297,22 +296,21 @@ fn frame_rate_check(viewed: bool, say: &mut dyn FnMut(String)) {
             Err(e) => say(format!("frame rate: virtual screen at {hz} Hz: {e:#}")),
         }
     }
-    // 120 only with room to spare on both: a lane that can't keep it up stutters.
-    let top = if encoder_fps >= 110.0 && screen_fps >= 100.0 { MAX_FPS } else { BASE_FPS };
-    // While viewed the lanes share the encoder: a low result there proves nothing.
-    if !viewed || top == MAX_FPS {
-        MEASURED_TOP_FPS.store(top, std::sync::atomic::Ordering::Relaxed);
-    }
-    say(format!(
-        "frame rate: this Mac sends up to {top} fps{}",
-        if top == MAX_FPS {
-            " (one lane at 120, more lanes share the encoder)".to_string()
-        } else if encoder_fps < 110.0 {
-            format!(" (120 needs the encoder at 110 fps or more, it managed {encoder_fps:.0})")
-        } else {
-            format!(" (120 needs a 120 Hz virtual screen to deliver 100 fps or more, it gave {screen_fps:.0})")
+    match crate::frame_rate::calibrate() {
+        Ok(mut c) => {
+            c.lines.iter().for_each(|l| say(l.clone()));
+            // No more than the virtual screen delivered (with room for how roughly moving the
+            // pointer measures it).
+            let screen_top = FRAME_RATES.iter().copied().filter(|&f| f as f32 <= screen_fps * 1.15).max();
+            let limited = c.top_fps.min(screen_top.unwrap_or(BASE_FPS).max(BASE_FPS));
+            if limited < c.top_fps {
+                c.top_fps = limited;
+                say(format!("frame rate: the virtual screen allows {limited} fps, so the Mac offers that"));
+            }
+            keep(c, viewed, before);
         }
-    ));
+        Err(e) => say(format!("frame rate: encoder not measured: {e:#}")),
+    }
 }
 
 /// A screen of its own at `hz`: the rate macOS reports for it, and the frames per second capture
@@ -368,45 +366,12 @@ fn virtual_screen_rate(hz: u32) -> anyhow::Result<(Option<f64>, f32)> {
 /// How many frames per second this PC can really send: how fast the graphics card encodes at the
 /// largest display's size, and how often the displays refresh (capture gets no more).
 #[cfg(windows)]
-fn frame_rate_check_windows(viewed: bool, say: &mut dyn FnMut(String)) {
-    use lanes_core::settings::{BASE_FPS, MAX_FPS};
-    let rects = crate::win::capture::display_rects();
-    let rates = crate::win::capture::refresh_rates();
-    for (i, hz) in rates.iter().enumerate() {
-        say(format!("frame rate: display {i} refreshes at {hz:.0} Hz"));
+fn frame_rate_check_windows(viewed: bool, before: u32, say: &mut dyn FnMut(String)) {
+    match crate::frame_rate::calibrate() {
+        Ok(c) => {
+            c.lines.iter().for_each(|l| say(l.clone()));
+            keep(c, viewed, before);
+        }
+        Err(e) => say(format!("frame rate: encoder not measured: {e:#}")),
     }
-    let (w, h) = rects
-        .iter()
-        .map(|r| (r.width() as u32 & !1, r.height() as u32 & !1))
-        .max_by_key(|(w, h)| w * h)
-        .unwrap_or((1920, 1080));
-    let encoder_fps = match crate::win::encode::speed(w, h) {
-        Ok((waiting_ms, background_fps)) => {
-            say(format!(
-                "frame rate: the graphics card encodes {w}x{h} in {waiting_ms:.1} ms a frame, {background_fps:.0} fps \
-                 in the background"
-            ));
-            background_fps
-        }
-        Err(e) => {
-            say(format!("frame rate: the graphics card can't encode here ({e:#}), openh264 sends up to {BASE_FPS}"));
-            0.0
-        }
-    };
-    let slowest = rates.iter().copied().filter(|&r| r > 0.0).fold(f32::MAX, f32::min);
-    let top = if encoder_fps >= 110.0 && slowest != f32::MAX && slowest >= 119.0 { MAX_FPS } else { BASE_FPS };
-    // While viewed the lanes share the encoder: a low result there proves nothing.
-    if !viewed || top == MAX_FPS {
-        MEASURED_TOP_FPS.store(top, std::sync::atomic::Ordering::Relaxed);
-    }
-    say(format!(
-        "frame rate: this PC sends up to {top} fps{}",
-        if top == MAX_FPS {
-            " (one lane at 120, more lanes share the encoder)".to_string()
-        } else if encoder_fps < 110.0 {
-            format!(" (120 needs the encoder at 110 fps or more, it managed {encoder_fps:.0})")
-        } else {
-            " (120 needs every display at 120 Hz or more)".to_string()
-        }
-    ));
 }

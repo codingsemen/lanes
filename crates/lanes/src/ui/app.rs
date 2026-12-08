@@ -1975,8 +1975,9 @@ impl LanesApp {
         let state = std::sync::Arc::new(std::sync::Mutex::new((lines, false)));
         let (shared, ctx) = (state.clone(), ctx.clone());
         let capture = self.ctl.guests().is_empty();
+        let top_fps = self.ctl.settings().host.top_fps;
         std::thread::spawn(move || {
-            let checks = crate::diagnose::Checks { capture, input: false };
+            let checks = crate::diagnose::Checks { capture, input: false, top_fps };
             crate::diagnose::report(checks, &mut |line| {
                 shared.lock().unwrap_or_else(|e| e.into_inner()).0.push(line.to_string());
                 ctx.request_repaint();
@@ -1991,8 +1992,8 @@ impl LanesApp {
         let Some(state) = self.check.clone() else { return };
         let (lines, done) = state.lock().unwrap_or_else(|e| e.into_inner()).clone();
         // What the check measured this PC can send is what it offers from now on.
-        if done && let Some(top) = crate::diagnose::take_measured_top_fps() {
-            self.ctl.update_settings(|s| s.host.top_fps = top);
+        if done && let Some(c) = crate::diagnose::take_measured() {
+            self.ctl.apply_calibration(&c);
         }
         let text = lines.join("\n");
         let mut close = false;
