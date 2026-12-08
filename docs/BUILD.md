@@ -50,9 +50,12 @@ are signed ad hoc.
 
 ## Versions
 
-Never set by hand (`Cargo.toml` stays `0.0.0`). Tag `vX.Y.Z` → release `X.Y.Z`, other CI builds →
-`<tag>-ci.<run>+<hash>`, local builds → `<tag>-local+<hash>.<time>` (never offered as updates).
-Green pushes to `main` refresh the **Latest main build** pre-release.
+Never set by hand (`Cargo.toml` stays `0.0.0`). release-please reads the conventional commits on
+`main` and keeps a release pull request open with the next version and its changelog (`feat` →
+minor, `fix` → patch, before 1.0). Merging it tags `vX.Y.Z`, publishes the release, and CI attaches
+the Windows and Mac builds. Other CI builds → `<tag>-ci.<run>+<hash>`, local builds →
+`<tag>-local+<hash>.<time>` (never offered as updates). Green pushes to `main` refresh the
+**Newest main build** pre-release.
 
 ## Try it on one machine
 

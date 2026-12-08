@@ -41,7 +41,6 @@ Rule: fix and harden what exists before starting something new. New ideas go to 
 - Apple Developer account: own camera and microphone drivers (no OBS or BlackHole), notarized
   Mac builds without the Gatekeeper warning
 - Windows code signing (SignPath Foundation, free for open source)
-- A tagged release instead of only the latest main build
 
 **Mac viewing a PC**
 - Try it: picture, keys (⌘Tab), mouse, scrolling speed, sound

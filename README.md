@@ -7,8 +7,8 @@
   <img src="https://img.shields.io/badge/platforms-Windows%20%7C%20macOS-lightgrey" alt="Windows and macOS">
 </p>
 <p align="center">
-  <a href="https://github.com/codingsemen/lanes/releases/download/latest/lanes.exe"><b>Download for Windows</b></a> ·
-  <a href="https://github.com/codingsemen/lanes/releases/download/latest/Lanes-macOS.zip"><b>Download for Mac</b></a>
+  <a href="https://github.com/codingsemen/lanes/releases/latest/download/lanes.exe"><b>Download for Windows</b></a> ·
+  <a href="https://github.com/codingsemen/lanes/releases/latest/download/Lanes-macOS.zip"><b>Download for Mac</b></a>
 </p>
 
 > [!WARNING]
@@ -63,9 +63,10 @@ internet.
 
 ## Install
 
-Download Lanes for [Windows](https://github.com/codingsemen/lanes/releases/download/latest/lanes.exe)
-or [Mac](https://github.com/codingsemen/lanes/releases/download/latest/Lanes-macOS.zip) (built
-from `main` on every push). Windows builds aren't code-signed yet, so SmartScreen asks once.
+Download Lanes for [Windows](https://github.com/codingsemen/lanes/releases/latest/download/lanes.exe)
+or [Mac](https://github.com/codingsemen/lanes/releases/latest/download/Lanes-macOS.zip), the
+newest release. What changed is in the [changelog](CHANGELOG.md), and the newest build of `main`
+is under [Releases](https://github.com/codingsemen/lanes/releases) as "Newest main build". Windows builds aren't code-signed yet, so SmartScreen asks once.
 Mac builds aren't notarized: after the first try to open it, allow it under **System Settings →
 Privacy & Security → Open Anyway**.
 

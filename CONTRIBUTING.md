@@ -32,7 +32,7 @@ Security problems go privately, not into an issue: see [SECURITY.md](SECURITY.md
    ```
 
 3. Commits follow [Conventional Commits](https://www.conventionalcommits.org) (`fix(mac): …`,
-   `feat: …`), one feature per commit. No version numbers: versions come from tags in CI.
+   `feat: …`), one feature per commit. No version numbers: release-please works them out from the commits.
 4. Bigger changes: open an issue first, so we can agree on the approach.
 
 Contributions are licensed as MIT or Apache-2.0, like the rest of Lanes.
