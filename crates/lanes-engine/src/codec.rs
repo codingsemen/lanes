@@ -36,6 +36,31 @@ pub trait VideoEncoder: Send {
     }
 }
 
+/// Counts finished frames for a speed measurement: up to `n`, until none comes for `quiet`.
+/// Returns how many came, their summed encode time, and when the last arrived. A frame the
+/// encoder skipped for a newer one (as it does when busy) never comes, and doesn't hold it up.
+pub fn collect(
+    finished: &std::sync::mpsc::Receiver<Finished>,
+    n: usize,
+    quiet: std::time::Duration,
+) -> (usize, std::time::Duration, Option<std::time::Instant>) {
+    let (mut got, mut took, mut last) = (0, std::time::Duration::ZERO, None);
+    while got < n {
+        let Ok(f) = finished.recv_timeout(quiet) else { break };
+        if matches!(f.unit, Ok(Some(_))) {
+            got += 1;
+            took += f.took;
+            last = Some(std::time::Instant::now());
+        }
+    }
+    (got, took, last)
+}
+
+/// Frames per second from `collect`'s result, counted from `started`.
+pub fn rate(got: usize, started: std::time::Instant, last: Option<std::time::Instant>) -> f32 {
+    last.map_or(0.0, |l| got as f32 / l.duration_since(started).as_secs_f32().max(1e-3))
+}
+
 /// A frame an encoder finished in the background.
 pub struct Finished {
     /// The output (None if the encoder dropped the frame), or what went wrong.
@@ -217,5 +242,27 @@ mod tests {
         assert!(!enc.encode(&f, false).unwrap().unwrap().keyframe);
         let f = cap.capture(Duration::ZERO).unwrap().unwrap();
         assert!(enc.encode(&f, true).unwrap().unwrap().keyframe);
+    }
+}
+
+#[cfg(test)]
+mod collect_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn skipped_frames_dont_slow_the_count() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let started = Instant::now();
+        for _ in 0..90 {
+            let unit = EncodedUnit { data: vec![0; 10], keyframe: false };
+            tx.send(Finished { unit: Ok(Some(unit)), took: Duration::from_millis(3) }).unwrap();
+        }
+        // 120 handed over, 30 skipped: the count ends 50 ms after the last instead of 30 x 2 s.
+        let (got, took, last) = collect(&rx, 120, Duration::from_millis(50));
+        assert_eq!(got, 90);
+        assert_eq!(took, Duration::from_millis(270));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(rate(got, started, last) > 90.0);
     }
 }

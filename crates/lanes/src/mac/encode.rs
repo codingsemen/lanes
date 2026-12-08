@@ -288,17 +288,13 @@ pub fn measure(w: u32, h: u32, t: Tuning) -> Result<(f32, f32)> {
     finished.recv_timeout(Duration::from_secs(2)).map_err(|_| anyhow!("no first frame"))?;
     let n = 120;
     let started = Instant::now();
-    let collector = std::thread::spawn(move || {
-        let took: Vec<Duration> =
-            (0..n).filter_map(|_| finished.recv_timeout(Duration::from_secs(2)).ok().map(|f| f.took)).collect();
-        (took.len(), took.iter().sum::<Duration>())
-    });
+    let collector = std::thread::spawn(move || lanes_engine::codec::collect(&finished, n, Duration::from_millis(500)));
     for i in 0..n {
         enc.encode(&frames[i % frames.len()], false)?;
     }
     enc.idle(); // the frame held back, if any
-    let (got, took) = collector.join().map_err(|_| anyhow!("collector failed"))?;
-    let fps = got as f32 / started.elapsed().as_secs_f32();
+    let (got, took, last) = collector.join().map_err(|_| anyhow!("collector failed"))?;
+    let fps = lanes_engine::codec::rate(got, started, last);
     let latency_ms = took.as_secs_f32() * 1000.0 / got.max(1) as f32;
     Ok((fps, latency_ms))
 }

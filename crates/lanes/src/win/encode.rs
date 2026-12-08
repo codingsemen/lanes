@@ -264,13 +264,12 @@ pub fn speed(w: u32, h: u32) -> Result<(f32, f32)> {
     finished.recv_timeout(Duration::from_secs(2)).map_err(|_| anyhow!("no first frame"))?;
     let n = 120;
     let started = Instant::now();
-    let collector =
-        std::thread::spawn(move || (0..n).filter(|_| finished.recv_timeout(Duration::from_secs(2)).is_ok()).count());
+    let collector = std::thread::spawn(move || lanes_engine::codec::collect(&finished, n, Duration::from_millis(500)));
     for i in 0..n {
         enc.encode(&frames[i % frames.len()], false)?;
     }
-    let got = collector.join().map_err(|_| anyhow!("collector failed"))?;
-    Ok((waiting_ms, got as f32 / started.elapsed().as_secs_f32()))
+    let (got, _, last) = collector.join().map_err(|_| anyhow!("collector failed"))?;
+    Ok((waiting_ms, lanes_engine::codec::rate(got, started, last)))
 }
 
 impl VideoEncoder for MfEncoder {
