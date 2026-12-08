@@ -44,7 +44,7 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MT_MAJOR_TYPE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
     MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType,
     MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFSTARTUP_NOSOCKET, MFSampleExtension_CleanPoint,
-    MFStartup, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
+    MFStartup, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
     MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_STREAMING,
     MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
     MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx,
@@ -201,27 +201,20 @@ impl MfEncoder {
     /// back to software before the first frame.
     pub fn new(spec: &EncoderSpec) -> Result<Self> {
         let codec = spec.codec;
-        let activate = encoders(codec)?
-            .into_iter()
-            .next()
-            .ok_or_else(|| anyhow!("this PC's graphics card has no {} encoder", codec.name()))?;
-        let name = friendly_name(&activate);
         let size = (spec.width & !1, spec.height & !1);
         ensure!(size.0 >= 64 && size.1 >= 64, "picture too small: {}x{}", size.0, size.1);
         // Try it out on a device of our own (the real one comes with the first picture).
-        let device = own_device()?;
-        drop(Session::new(&activate, &device, spec, size).with_context(|| format!("{name} refused"))?);
+        let (session, name) = open(&own_device()?, spec, size)?;
+        session.end();
         lanes_core::logging::info(format!("encoder: {name} ({}, {}x{})", codec.name(), size.0, size.1));
 
         let (to_worker, from_encoder) = mpsc::channel();
         let (done, finished) = mpsc::channel();
         let in_flight = Arc::new((Mutex::new(0usize), Condvar::new()));
         let (spec, events_to, flight) = (*spec, to_worker.clone(), in_flight.clone());
-        let activate = SendActivate(activate);
         std::thread::Builder::new().name("lanes-encode".into()).spawn(move || {
             startup();
-            let activate = activate;
-            if let Err(e) = work(activate.0, spec, size, from_encoder, events_to, &done, &flight) {
+            if let Err(e) = work(spec, size, from_encoder, events_to, &done, &flight) {
                 let _ = done.send(Finished { unit: Err(format!("{e:#}")), took: Duration::ZERO });
             }
         })?;
@@ -344,7 +337,6 @@ impl Drop for MfEncoder {
 /// The encoder thread: sets up on the first picture's device, then feeds the encoder as it asks
 /// and sends each frame out as it's done.
 fn work(
-    activate: IMFActivate,
     spec: EncoderSpec,
     size: (u32, u32),
     from_encoder: mpsc::Receiver<Msg>,
@@ -370,7 +362,8 @@ fn work(
                         Picture::Texture(t) => t.device()?,
                         Picture::Pixels(_) => own_device()?,
                     };
-                    let s = Session::new(&activate, &device, &spec, size)?;
+                    let (s, name) = open(&device, &spec, size)?;
+                    lanes_core::logging::info(format!("encoder: streaming with {name}"));
                     s.listen(events_to.clone())?;
                     session = Some(s);
                 }
@@ -406,8 +399,53 @@ fn work(
     Ok(())
 }
 
+/// The graphics card a Direct3D device runs on.
+fn adapter_of(device: &ID3D11Device) -> Option<(u32, i32)> {
+    use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+    // SAFETY: plain getters.
+    unsafe {
+        let desc = device.cast::<IDXGIDevice>().ok()?.GetAdapter().ok()?.GetDesc().ok()?;
+        Some((desc.AdapterLuid.LowPart, desc.AdapterLuid.HighPart))
+    }
+}
+
+/// The graphics card an encoder belongs to (a PC can have two: one in the processor, one card).
+fn adapter_of_encoder(activate: &IMFActivate) -> Option<(u32, i32)> {
+    let mut luid = [0u8; 8];
+    // SAFETY: an 8-byte buffer for the 8-byte LUID.
+    unsafe { activate.GetBlob(&MFT_ENUM_ADAPTER_LUID, &mut luid, None).ok()? };
+    let low = u32::from_le_bytes(luid[..4].try_into().ok()?);
+    let high = i32::from_le_bytes(luid[4..].try_into().ok()?);
+    Some((low, high))
+}
+
+/// An encoder session on `device`: the encoders of that graphics card first, then any other that
+/// takes it. Each one that refuses is shut down before the next is tried.
+fn open(device: &ID3D11Device, spec: &EncoderSpec, size: (u32, u32)) -> Result<(Session, String)> {
+    let mut list = encoders(spec.codec)?;
+    ensure!(!list.is_empty(), "this PC's graphics card has no {} encoder", spec.codec.name());
+    let ours = adapter_of(device);
+    list.sort_by_key(|a| adapter_of_encoder(a) != ours || ours.is_none());
+    let mut refused = Vec::new();
+    for activate in list {
+        let name = friendly_name(&activate);
+        match Session::new(&activate, device, spec, size) {
+            Ok(s) => return Ok((s, name)),
+            Err(e) => {
+                // SAFETY: releases what activating may have made.
+                unsafe {
+                    let _ = activate.ShutdownObject();
+                }
+                refused.push(format!("{name} refused: {e:#}"));
+            }
+        }
+    }
+    bail!(refused.join(", "))
+}
+
 /// One encoder on one device, with the video processor that feeds it.
 struct Session {
+    activate: IMFActivate,
     mft: IMFTransform,
     codec_api: Option<ICodecAPI>,
     _manager: IMFDXGIDeviceManager,
@@ -497,6 +535,7 @@ impl Session {
             let video_context: ID3D11VideoContext = context.cast()?;
             let (enumerator, processor) = processor(&video, size, size, fps)?;
             let mut this = Self {
+                activate: activate.clone(),
                 mft,
                 codec_api,
                 _manager: manager,
@@ -736,13 +775,10 @@ impl Session {
             if let Ok(s) = self.mft.cast::<IMFShutdown>() {
                 let _ = s.Shutdown();
             }
+            let _ = self.activate.ShutdownObject();
         }
     }
 }
-
-struct SendActivate(IMFActivate);
-// SAFETY: activation objects are free-threaded; the encoder thread is the only user.
-unsafe impl Send for SendActivate {}
 
 struct SendEvents(IMFMediaEventGenerator);
 // SAFETY: Media Foundation's event generators are free-threaded.

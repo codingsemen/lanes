@@ -1810,15 +1810,14 @@ impl LanesApp {
             ui.add_space(20.0);
             ui.vertical(|ui| {
                 ui.set_width(col);
-                // Only animates while it can be seen (a hidden window gets no frames from it).
+                // Animates only while the window can be seen (a hidden one asks for no frames).
                 let minimized = ui.input(|i| i.viewport().minimized.unwrap_or(false));
-                if !self.hidden && !minimized {
-                    card(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        self.living_logo.show(ui, 190.0);
-                    });
-                    ui.add_space(16.0);
-                }
+                let animate = !self.hidden && !minimized;
+                card(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    self.living_logo.show(ui, 190.0, animate);
+                });
+                ui.add_space(16.0);
                 self.help_card(ui);
             });
         });

@@ -43,8 +43,9 @@ impl Default for LivingLogo {
 }
 
 impl LivingLogo {
-    /// Draws it across the available width and asks for the next frame.
-    pub fn show(&mut self, ui: &mut Ui, height: f32) {
+    /// Draws it across the available width, and asks for the next frame if `animate` (the window
+    /// can be seen). Still, it moves whenever the window redraws anyway (the pointer over it).
+    pub fn show(&mut self, ui: &mut Ui, height: f32, animate: bool) {
         let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
         let pointer = response.hover_pos().map(|p| p - rect.min);
         if response.clicked()
@@ -61,7 +62,9 @@ impl LivingLogo {
             self.step(&geo, pointer);
         }
         self.paint(ui.painter(), &geo);
-        ui.ctx().request_repaint();
+        if animate {
+            ui.ctx().request_repaint();
+        }
     }
 
     fn step(&mut self, g: &Geometry, pointer: Option<Vec2>) {
