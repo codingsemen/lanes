@@ -162,7 +162,10 @@ jobs:
   # "Newest main build": a pre-release that always carries the newest builds of main, for
   # trying what's not released yet (not a version; those come from the release job).
   main-build:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    # Runs when both builds passed, even if the release job didn't (it doesn't build anything).
+    if: >-
+      !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      needs.windows.result == 'success' && needs.macos-build.result == 'success'
     needs: [windows, macos-build]
     runs-on: ubuntu-latest
     permissions:
